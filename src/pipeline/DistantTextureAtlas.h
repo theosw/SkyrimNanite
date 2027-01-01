@@ -48,6 +48,8 @@ struct AtlasOptions
     std::function<void(size_t, size_t)> progress{};
     // Textures prepared side by side. Zero uses every logical processor.
     unsigned threads = 0;
+    // Dedicated Virtual Terrain atlas. Its shader consumes RGB only, independent of path.
+    bool terrainRGB = false;
 };
 // Optional cooker-only record of indirect inputs and staged overrides.
 // Accumulates across bakes for one profile. SATL and the runtime stay unchanged.

@@ -2,6 +2,7 @@
 #include "core/Quantization.h"
 #include "pipeline/GrassCacheBuilder.h"
 #include "pipeline/GroundNoise.h"
+#include "pipeline/VirtualTerrainMaterials.h"
 #include "core/Parallel.h"
 #include "world/CgidGrassLoader.h"
 #include "world/Mo2Profile.h"
@@ -4937,6 +4938,54 @@ TEST_CASE("Only registered landscapes with verified original consumers opt into 
     CHECK(OpaqueLandscapeUses(bindings, scene, manifest).size() == 3);
     other.status = CookStatus::Failed;
     CHECK(OpaqueLandscapeUses(bindings, scene, manifest).empty());
+}
+
+TEST_CASE("Virtual terrain bakes opaque RGB even when ground alpha looks like cutouts",
+          "[synthetic][virtual-terrain][terrain-rgb]")
+{
+    Scratch temp;
+    const std::string path = "textures\\pbr\\landscape\\earth.dds";
+    fs::create_directories((temp.path / path).parent_path());
+    const unsigned size = GENERATE(16u, 128u);
+    std::vector<uint32_t> data(size * size);
+    for (unsigned y = 0; y < size; ++y)
+        for (unsigned x = 0; x < size; ++x)
+            data[y * size + x] = ((x + y) & 1) ? 0xff00ff00u : 0x000000ffu;
+    writeDds(temp.path / path, false, size, data);
+
+    world::LandSurface land;
+    land.materials.emplace();
+    land.diffuse[1] = path;
+    auto &tile = land.tiles[{0, 0}];
+    for (auto &s : tile.samples) {
+        s.height = 32768;
+        s.normal = {0, 0, 127};
+    }
+    for (auto &q : tile.quads) q.layers[0] = 1;
+    const auto terrain = world::BuildVirtualTerrain(land, 60, 1);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    TerrainMaterialStats stats;
+    std::vector<std::string> sources;
+    const auto baked = BakeTerrainMaterials(vfs, nullptr, land, terrain, size, 1, sources, stats);
+    REQUIRE(stats.bases == 4);
+    const auto color = baked.pages.at(0).color[144];
+    // Both colors contribute to the resident RGB. Alpha here encodes snow.
+    CHECK((color & 255) > 105);
+    CHECK(((color >> 8) & 255) < 150);
+    CHECK((color >> 24) == 0);
+
+    const auto green = [&](const SnanTextureAtlas &a) {
+        const auto slice = a.FindSlice(path);
+        REQUIRE(slice != 0);
+        const auto *mip = a.pixels.data() + slice * a.pixels.size() / a.paths.size() + size * size;
+        return greenAlpha(mip, size / 2, 0, 0, a.format)[0];
+    };
+    CHECK(green(baked.diffuse) > 105);
+    CHECK(green(baked.diffuse) < 150);
+    // The identical path used outside this dedicated atlas retains the cutout policy.
+    AtlasOptions options{size, 10, AtlasKind::Diffuse, AtlasFormat::BC3};
+    CHECK(green(BakeDistantTextureAtlas(vfs, std::array{path}, options)) > 220);
 }
 
 TEST_CASE("Opaque landscape RGB ignores unrelated alpha only with complete proof, including reuse",

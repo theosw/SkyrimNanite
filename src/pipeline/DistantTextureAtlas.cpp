@@ -679,8 +679,9 @@ struct CutoutFit
     bool mixed{};
     size_t consumers{}, foliage{}, opaqueLandscapeUses{};
     bool anyTest{};
-    bool opaqueLandscape(bool grassCandidate) const
+    bool opaqueLandscape(bool grassCandidate, bool terrainRGB) const
     {
+        if (terrainRGB && !consumers && !foliage && !grassCandidate) return true;
         // A zero cutoff can also mean an unsupported opacity function. Count
         // independently proven opaque uses, including repeats within one NIF.
         return !grassCandidate && !foliage && !anyTest && consumers && consumers == opaqueLandscapeUses;
@@ -1830,7 +1831,7 @@ class Baker
         bool generated = false;
         // Opaque surfaces ignore alpha. Filtering their RGB by an unrelated
         // fourth channel changes the albedo of the distant mip chain.
-        if (!tail && options_.kind == AtlasKind::Diffuse && !fit.opaqueLandscape(grassCandidate))
+        if (!tail && options_.kind == AtlasKind::Diffuse && !fit.opaqueLandscape(grassCandidate, options_.terrainRGB))
         {
             auto mip = readBaseMip(probe);
             // Match Community Shaders RunGrass.hlsl by checking exact mip-0 texel (0, h - 1)
@@ -2321,7 +2322,7 @@ SnanTextureAtlas BakeDistantTextureAtlas(const world::VirtualFileSystem &vfs, st
             const auto &fit = job.fit;
             // Keep both reuse paths byte-identical for all unaffected slices.
             const auto foliageRecipe = fit.sourceEligible() && !job.grassCandidate ? 0x4c45414600000001ull : 0ull;
-            const auto opaqueRecipe = fit.opaqueLandscape(job.grassCandidate) ? 0x4f50415100000001ull : 0ull;
+            const auto opaqueRecipe = fit.opaqueLandscape(job.grassCandidate, diffuse && options.terrainRGB) ? 0x4f50415100000001ull : 0ull;
             job.policy = fit.salt() ^ (job.grassCandidate ? grassRecipe : 0ull) ^ foliageRecipe ^ opaqueRecipe ^ adapter.salt;
             job.sheet = options.cityBuildings && diffuse && !job.grassCandidate && !fit.foliage
                 ? city::findSheet(path, options.sliceSize) : nullptr;

@@ -582,7 +582,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     key.Text(kBuildFormat);
     key.Text(Name(plan.detail));
     key.Number(plan.snow);
-    if (plan.virtualTerrain) key.Text("virtual-terrain-3");
+    if (plan.virtualTerrain) key.Text("virtual-terrain-4");
     if (plan.discover) {
         key.Text("auto-worlds-1");
         key.Number(plan.visited);

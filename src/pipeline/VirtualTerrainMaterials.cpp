@@ -329,7 +329,9 @@ TerrainMaterials BakeTerrainMaterials(const world::VirtualFileSystem& vfs, const
     options.threads = threads;
     options.format = AtlasFormat::BC3;
     AtlasDependencies dependencies;
+    options.terrainRGB = true;
     auto color = BakeDistantTextureAtlas(vfs, colors, options, fallback, nullptr, &dependencies);
+    options.terrainRGB = false;
     options.kind = AtlasKind::Normal;
     auto normal = BakeDistantTextureAtlas(vfs, normals, options, fallback, nullptr, &dependencies);
     dependencies.UpdateProfilePaths(sources);
