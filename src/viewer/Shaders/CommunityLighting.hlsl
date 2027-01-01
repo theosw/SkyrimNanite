@@ -189,8 +189,8 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
-    const float3 offset = FrameBuffer::CameraPosAdjust[0].xyz;
-    const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust[0].xyz;
+    const float3 offset = FrameBuffer::CameraPosAdjust[NaniteEyeIndex].xyz;
+    const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust[NaniteEyeIndex].xyz;
 #else
     const float3 offset = FrameBuffer::CameraPosAdjust.xyz;
     const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust.xyz;
@@ -419,7 +419,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
-    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView[0], n);
+    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView[NaniteEyeIndex], n);
 #else
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
@@ -445,9 +445,9 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_WORLD_SHADOW_4ARG
-    sun *= ShadowSampling::GetWorldShadow(p.rel, length(p.rel), float3(0.0f, 0.0f, 0.0f), 0u);
+    sun *= ShadowSampling::GetWorldShadow(p.rel, length(p.rel), float3(0.0f, 0.0f, 0.0f), NaniteEyeIndex);
 #elif defined(SNAN_EYE_ARRAY)
-    sun *= ShadowSampling::GetWorldShadow(p.rel, offset, 0);
+    sun *= ShadowSampling::GetWorldShadow(p.rel, offset, NaniteEyeIndex);
 #else
     sun *= ShadowSampling::GetWorldShadow(p.rel, offset);
 #endif
@@ -541,7 +541,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     precise float3 originDelta = offset - previousOffset;
     if (landscape) previous = p.rel + originDelta;
 #endif
+#if defined(SNAN_EYE_ARRAY) && defined(VR)
+    o.motion = float4(MotionBlur::GetSSMotionVector(float4(p.rel, 1), float4(previous, 1), NaniteEyeIndex), 0, 1);
+#else
     o.motion = float4(MotionBlur::GetSSMotionVector(float4(p.rel, 1), float4(previous, 1)), 0, 1);
+#endif
     o.normal = float4(GBuffer::EncodeNormal(viewNormal), grass ? 0 : snowGloss, 1);
     o.albedo = float4(albedo, 1);
 #ifdef SNAN_VIRTUAL_TERRAIN

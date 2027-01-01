@@ -51,6 +51,33 @@ namespace GBuffer { float2 EncodeNormal(float3 n) { return n.xy; } }
 )";
 }
 
+// A host with one camera per eye. Its motion vector tells the eye and the camera position it was called with.
+[[maybe_unused]] static void WriteStereoHost(const std::filesystem::path& common)
+{
+    std::ofstream(common / "FrameBuffer.hlsli") << R"(
+namespace FrameBuffer {
+#if defined(VR)
+    static const float4 CameraPosAdjust[2] = { float4(20,0,0,0), float4(40,0,0,0) };
+    static const float4 CameraPreviousPosAdjust[2] = { float4(0,0,0,0), float4(0,0,0,0) };
+    static const row_major float4x4 CameraView[2] = { float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1), float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1) };
+#endif
+}
+)";
+    std::ifstream in(common / "SharedData.hlsli");
+    std::string text{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    const auto replace = [&](std::string_view from, std::string_view to) {
+        const auto at = text.find(from);
+        if (at != text.npos) text.replace(at, from.size(), to);
+    };
+    replace("    static const float3 CameraPosAdjust = 0, CameraPreviousPosAdjust = 0;\n"
+            "    static const float3x3 CameraView = float3x3(1,0,0, 0,1,0, 0,0,1);\n", "");
+    replace("float GetWorldShadow(float3 pos, float3 offset) { return 1; }", "float GetWorldShadow(float3 pos, float3 offset, uint eye) { return 1; }");
+    replace("float2 GetSSMotionVector(float4 a, float4 b) { return 0; }",
+            "float2 GetSSMotionVector(float4 a, float4 b, uint eye = 0) { return float2(eye + 1, round(b.x - a.x)); }");
+    std::ofstream(common / "SharedData.hlsli") << "#include \"Common/FrameBuffer.hlsli\"\n" << text;
+}
+
 // The structure of Open Shaders 2.29.0. It has the file names of Community Shaders 2.x, but Color.hlsli holds the
 // conversions and defines ENABLE_LL as a setting in b5. ColorManagement.hlsli is a thin adapter without
 // DiffuseToWorking or a scalar SRGBToWorking, and Color::BRDFScale does not exist.

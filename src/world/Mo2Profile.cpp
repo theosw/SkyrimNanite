@@ -363,6 +363,23 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
         const auto* path = resolvePlugin(name, rawIt != rawNames.end() ? std::string_view(rawIt->second) : std::string_view{});
         return path != nullptr && master(*path, name);
     });
+    if (o.vrOrder) {
+        auto masters = VrMasters(*o.vrOrder);
+        std::erase_if(masters, [&](const auto& name) { return !resolvePlugin(name); });
+        std::erase_if(order, [&](const auto& name) { return std::ranges::contains(masters, name); });
+        order.insert_range(order.begin(), masters);
+        active.insert_range(masters);
+        // The game leaves out a plugin without its masters, and then those that need it.
+        while (std::erase_if(active, [&](const std::string& name) {
+            const auto* path = resolvePlugin(name);
+            return path && std::ranges::any_of(readPluginMasters(*path), [&](const auto& raw) {
+                const auto needed = pluginNames.Match(trim(raw));
+                if (needed == name || (active.contains(needed) && resolvePlugin(needed, trim(raw)))) return false;
+                result.skipped.push_back("Not loaded by the game: " + name + " needs " + needed);
+                return true;
+            });
+        })) {}
+    }
     std::vector<std::string> stems;
     for (const auto& name : order) {
         if (!active.erase(name)) continue;
@@ -432,6 +449,18 @@ std::string PluginNames::Match(std::string_view bytes) const {
         if (const auto it = nonAscii_.find(ansi); it != nonAscii_.end()) return it->second;
     const auto text = fs::path(utf8.empty() ? ansi : utf8).u8string();
     return NormalizeVirtualPath({reinterpret_cast<const char*>(text.data()), text.size()});
+}
+
+std::vector<std::string> VrMasters(const fs::path& loadedList) {
+    std::vector<std::string> usual{"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm", "skyrimvr.esm"};
+    std::vector<std::string> found;
+    if (std::error_code ec; fs::is_regular_file(loadedList, ec))
+        for (const auto& line : lines(loadedList))
+            if (const auto name = NormalizeVirtualPath(line); std::ranges::contains(usual, name) && !std::ranges::contains(found, name))
+                found.push_back(name);
+    for (auto& name : usual)
+        if (!std::ranges::contains(found, name)) found.push_back(std::move(name));
+    return found;
 }
 
 Mo2Profile MountMo2Profile(VirtualFileSystem& vfs, const Mo2Options& o, const std::function<void(const Mo2Profile&)>& ready) {

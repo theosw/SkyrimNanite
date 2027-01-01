@@ -7,6 +7,7 @@ import unittest
 from zipfile import ZipFile
 
 import package_mod
+import package_preview
 
 
 class PackageModTests(unittest.TestCase):
@@ -74,6 +75,40 @@ class PackageModTests(unittest.TestCase):
         # No scripts, bakes or game data.
         self.assertFalse([n for n in names if n.endswith((".py", ".cmd", ".cso", ".snan", ".satl", ".ssrc",
                                                         ".svt", ".svm", ".dds"))])
+
+    def test_vr_cache_and_preview_guard(self):
+        for value in ("On", "1", "true", "YeS", "Y", "2", "-1", "+0.5", ".25", "1e-3", "0x10"):
+            with self.subTest(value=value):
+                (self.build / "CMakeCache.txt").write_text(f"SNAN_VR:BOOL={value}\n")
+                self.assertTrue(package_mod.is_vr_build(self.build))
+                with self.assertRaisesRegex(ValueError, "SNAN_VR=OFF"):
+                    package_preview.files(self.build)
+        (self.build / "CMakeCache.txt").write_text("SNAN_VR:BOOL=OFF\n")
+        self.assertFalse(package_mod.is_vr_build(self.build))
+
+    def test_zero_and_invalid_vr_values(self):
+        for value in ("0", "-0.0", "0e2", "0x0", "NO", "FALSE", "2junk", ""):
+            with self.subTest(value=value):
+                (self.build / "CMakeCache.txt").write_text(f"SNAN_VR:BOOL={value}\n")
+                self.assertFalse(package_mod.is_vr_build(self.build))
+
+    def test_vr_optional_file(self):
+        (self.build / "CMakeCache.txt").write_text("SNAN_VR:BOOL=ON\n")
+        name = package_mod.NAME + "-VR-Experimental"
+        with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
+            self.assertEqual(Path(archive.filename).name, name + ".zip")
+            folder = "SKSE/Plugins/SkyrimNanite/"
+            self.assertIn(name, archive.read(folder + "SOURCE.txt").decode())
+            self.assertEqual(archive.read(folder + "SKYRIM_VR.md"), (package_mod.ROOT / "docs/SKYRIM_VR.md").read_bytes())
+            self.assertIn(folder + "Shaders/StereoCommon.hlsli", archive.namelist())
+            ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode().splitlines()
+            for option in ("PreserveNativeDepthTies", "SceneDepthHiZ", "MatchImageFog", "ENBLighting",
+                           "SoftwareRaster", "SoftwareRasterMasked", "ForceSM5Raster", "UnifiedVisBuffer",
+                           "GpuBvhCull", "CompactStreamingPool", "StreamedMaterials", "NaniteShadowLod",
+                           "NaniteShadowSwRaster", "NaniteVsmPageCache", "MultiViewCull", "ActiveCellWhitelist",
+                           "ActiveCellWhitelistCensus", "ActiveCellWhitelistAllowEnvMap",
+                           "FreezeHandoffOnLoad", "ActiveCellWhitelistAllowTwoSided", *package_mod.VR_DEFAULTS):
+                self.assertIn(option + "=false", ini)
 
     def test_two_sided_canopy_snow(self):
         shaders = package_mod.ROOT / "src/viewer/Shaders"

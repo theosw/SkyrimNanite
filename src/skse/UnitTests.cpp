@@ -51,6 +51,7 @@
 #include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "TerrainOwnership.h"
+#include "VrStereo.h"
 #include "WaterReflection.h"
 #include "WorldMapPolicy.h"
 #include "viewer/NativeLighting.h"
@@ -226,12 +227,12 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
     WriteOpenShadersHost(host);
     std::string error, warnings;
-    UINT mipBiasRow = 36;
+    UINT mipBiasIndex = 0;
     // The macros of the real build, checked in front of the real shader.
     const auto compile = [&](std::string_view contract) {
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
         error = warnings = {};
-        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value();
+        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value();
     };
     constexpr auto dynamic = R"(
 #if !defined(SNAN_DYNAMIC_LL) || !defined(SNAN_COLOR_MANAGEMENT) || !defined(SNAN_TONEMAP_OWNER) || !defined(GRASS_LIGHTING) || !defined(IBL)
@@ -249,7 +250,7 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
         REQUIRE(compiled);
         CHECK(warnings == "");
         CHECK(error == "");
-        CHECK(mipBiasRow == 0);
+        CHECK(mipBiasIndex == 3);
     }
     // Before 2.27 there was no adapter.
     fs::rename(host / "Common/ColorManagement.hlsli", host / "adapter");
@@ -274,6 +275,17 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     const bool community = compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected Community Shaders\n#endif");
     INFO(error);
     CHECK(community);
+    CHECK(mipBiasIndex == 3);
+    // CSX for Skyrim VR has it in the middle of a row.
+    std::string shared{std::istreambuf_iterator<char>(std::ifstream(host / "Common/SharedData.hlsli").rdbuf()), {}};
+    const std::string_view usual = "float3 DirLightDirection; float MipBias;";
+    REQUIRE(shared.find(usual) != shared.npos);
+    std::ofstream(host / "Common/SharedData.hlsli")
+        << shared.replace(shared.find(usual), usual.size(), "float3 DirLightDirection; uint InMapMenu; bool HideSky; uint pad1; float MipBias; float pad2;");
+    const bool expanded = compile("");
+    INFO(error);
+    CHECK(expanded);
+    CHECK(mipBiasIndex == 6);
 }
 
 TEST_CASE("Community Shaders 1.0.0 headers compile cleanly without MipBias or newer Color helpers", "[community-lighting]") {
@@ -416,13 +428,13 @@ namespace GBuffer {
         << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
 
     std::string error, warnings;
-    UINT mipBiasRow = 36;
-    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    UINT mipBiasIndex = 36;
+    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(compiled.has_value());
     CHECK(error.empty());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == UINT_MAX);
+    CHECK(mipBiasIndex == UINT_MAX);
 
     // Disabling ScreenSpaceGI at boot must turn off SNAN_LEGACY_SSGI.
     std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":true}})";
@@ -431,7 +443,7 @@ namespace GBuffer {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(noSsgi.has_value());
     CHECK(warnings.empty());
@@ -449,7 +461,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs12.has_value());
     CHECK(warnings.empty());
@@ -492,12 +504,12 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs13Ibl.has_value());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == 5);
+    CHECK(mipBiasIndex == 5 * 4 + 3);
 
     std::ofstream(host / "IBL/IBL.hlsli") << R"(
 #ifndef __IBL_HLSLI__
@@ -514,7 +526,7 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value());
+    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value());
     CHECK(error.contains("LinearToGamma"));
 
     std::ofstream(common / "Color.hlsli") << R"(
@@ -527,7 +539,7 @@ namespace Color {
 )";
     error.clear();
     warnings.clear();
-    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs140Ibl.has_value());
     CHECK(warnings.empty());
@@ -546,7 +558,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs147Ibl.has_value());
     CHECK(warnings.empty());
@@ -560,7 +572,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs136Ssgi.has_value());
     CHECK(warnings.empty());
@@ -573,7 +585,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs14Stale.has_value());
     CHECK(warnings.empty());
@@ -622,7 +634,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs2Stale.has_value());
     CHECK(warnings.empty());
@@ -670,7 +682,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(openShadersStale.has_value());
     CHECK(warnings.empty());
@@ -701,8 +713,8 @@ namespace SharedData {
     }
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     CHECK_FALSE(rejected.has_value());
     CHECK(error.contains("unrecognized SharedData layout for grass"));
@@ -6907,6 +6919,95 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(stormFallback->fogAmount == 1.f);
 }
 
+TEST_CASE("Each eye gets its half of the viewport that the game chose", "[vr]") {
+    const D3D11_VIEWPORT whole{0.f, 0.f, 1635.f, 857.f, 0.f, 1.f};
+    const auto left = vr::HalfOf(whole, 0), right = vr::HalfOf(whole, 1);
+    CHECK((left.TopLeftX == 0.f && left.Width == 817.f && left.Height == 857.f));
+    CHECK((right.TopLeftX == 817.f && right.Width == 818.f && right.MaxDepth == 1.f));
+}
+
+TEST_CASE("Stereo finish draws surfaces once and respects host lighting fallback", "[vr][stereo][fallback]") {
+    using vr::Stage;
+    struct Lighting {
+        bool host{};
+        bool UsesHost() const { return host; }
+    } lighting;
+    const auto unexpected = [] { FAIL("No host pass to finish"); return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, false, true, unexpected) == Stage::Skip);
+    lighting.host = true;
+    CHECK(vr::LateStage(lighting, false, true, true, unexpected) == Stage::Complete);
+    const auto drawn = [] { return true; };
+    CHECK(vr::LateStage(lighting, true, true, true, drawn) == Stage::Overlays);
+    CHECK(vr::LateStage(lighting, true, true, false, drawn) == Stage::Skip);
+    CHECK(vr::LateStage(lighting, true, true, true, [] { return false; }) == Stage::Skip);
+    const auto fallback = [&] { lighting.host = false; return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, fallback) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+}
+
+TEST_CASE("Skyrim VR turns off everything that knows only one camera", "[vr][config]") {
+    Config c;
+    CHECK_FALSE(c.stereo);
+    c.predictiveStreaming = c.groundShadows = c.distantSunShadows = c.landSurface = c.nativeLighting = true;
+    c.distantRenderScale = .67f;
+    c.softwareRaster = c.softwareRasterMasked = c.forceSm5Raster = c.unifiedVisBuffer = c.streamedMaterials = true;
+    c.gpuBvhCull = c.sceneDepthHiZ = c.debugSplitSweep = true;
+    c.naniteShadowLod = c.naniteShadowSwRaster = c.naniteVsmPageCache = c.multiViewCull = true;
+    c.activeCellWhitelist = c.activeCellWhitelistCensus = c.activeCellWhitelistAllowEnvMap = true;
+    c.shadowBatchIncludeAlphaTest = c.terrainShadows = true;
+    c.freezeHandoffOnLoad = c.activeCellWhitelistAllowTwoSided = true;
+    c.RestrictToStereoSurfaces();
+    CHECK_FALSE(c.freezeHandoffOnLoad);
+    CHECK_FALSE(c.activeCellWhitelistAllowTwoSided);
+    CHECK_FALSE((c.softwareRaster || c.softwareRasterMasked || c.forceSm5Raster || c.unifiedVisBuffer || c.streamedMaterials));
+    CHECK_FALSE((c.gpuBvhCull || c.sceneDepthHiZ || c.debugSplitSweep));
+    CHECK_FALSE((c.naniteShadowLod || c.naniteShadowSwRaster || c.naniteVsmPageCache || c.multiViewCull));
+    CHECK_FALSE((c.activeCellWhitelist || c.activeCellWhitelistCensus || c.activeCellWhitelistAllowEnvMap));
+    CHECK_FALSE((c.shadowBatchIncludeAlphaTest || c.terrainShadows));
+    CHECK(c.stereo);
+    CHECK(c.MenuKeys().empty());
+    CHECK(c.distantRenderScale == 1.f);
+    CHECK_FALSE((c.predictiveStreaming || c.UsesPrewarm() || c.worldMap || c.virtualTerrain || c.enableWaterReflections));
+    CHECK_FALSE((c.groundShadows || c.distantSunShadows || c.landSurface || c.matchImageFog || c.reuseDistantGrass));
+    CHECK((c.enabled && c.nativeLighting && c.objectHandoff && c.enableDistantGrass && c.enableDistantFx));
+}
+
+TEST_CASE("The null object block branch of Skyrim VR is patched past both arms", "[vr][guards]") {
+    using namespace snan::skse::guards;
+    // SkyrimVR.exe 1.4.15 at 0x4C4658.
+    constexpr std::array<std::uint8_t, 38> code{
+        0x48, 0x8B, 0x40, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x12, 0x45, 0x84, 0xED, 0x74, 0x0D, 0x48, 0x8B, 0x40, 0x08, 0x83,
+        0xA0, 0x0C, 0x01, 0x00, 0x00, 0xFE, 0xEB, 0x0B, 0x48, 0x8B, 0x40, 0x08, 0x83, 0x88, 0x0C, 0x01, 0x00, 0x00, 0x01};
+    CHECK(kVrUpdateObjectsNullBranch == code);
+    CHECK_FALSE(PlanUniqueBytePatch(code, kAeUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp));
+    const auto plan = PlanUniqueBytePatch(code, kVrUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp);
+    REQUIRE(plan);
+    CHECK(plan->expectedByte == 0x12u);
+    CHECK(plan->offset + 1u + plan->replacementByte == code.size());
+}
+
+TEST_CASE("VR stereo cameras are checked before anything uses them", "[vr]") {
+    const auto camera = [](float x) {
+        vr::EyeCamera eye;
+        // Looks along +Y: camera right is +X, up is +Z.
+        eye.view = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, -x, 0, 0, 1};
+        eye.proj = {1.1f, 0, 0, 0, 0, 1.f, 0, 0, .2f, 0, 1.0001f, 1, 0, 0, -15.f, 0};
+        eye.posAdjust = {1000.f, 2000.f, 300.f};
+        return eye;
+    };
+    const DirectX::XMFLOAT3 world{1000.f, 2000.f, 300.f};
+    const auto left = camera(-2.25f), right = camera(2.25f);
+    CHECK_FALSE(vr::Problem(left, right, world));
+    CHECK(vr::Problem(left, left, world));
+    CHECK(vr::Problem(left, camera(200.f), world));
+    CHECK(vr::Problem(left, right, {0.f, 0.f, 0.f}));
+    CHECK(vr::Problem(left, vr::EyeCamera{}, world));
+    auto broken = right;
+    broken.view._41 = std::numeric_limits<float>::quiet_NaN();
+    CHECK(vr::Problem(left, broken, world));
+}
+
 TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {
     using namespace snan::skse::profiles;
     // What SKSE reports, as decoded by CommonLib's QueryInterface::RuntimeVersion(): GOG sets the fourth field.
@@ -6948,6 +7049,19 @@ TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][run
         CHECK_FALSE(FindSkse(v));
         CHECK_FALSE(FindFile(v));
     }
+}
+
+TEST_CASE("Only a build for Skyrim VR admits Skyrim VR", "[guards][runtime][vr]") {
+    using namespace snan::skse::profiles;
+    constexpr Version vr{1, 4, 15, 1}, file{1, 4, 15, 0}, flat{1, 5, 97, 0};
+    CHECK_FALSE(Admit(vr, file));
+    CHECK(Admit(vr, file, true) == &kVrProfile);
+    CHECK_FALSE(Admit(file, file, true));
+    CHECK(kVrProfile.IsExperimental());
+    CHECK_FALSE(Admit(vr, flat, true));
+    CHECK_FALSE(Admit(flat, file, true));
+    CHECK_FALSE(FindSkse({1, 4, 14, 1}, true));
+    CHECK(Admit(flat, flat, true) == Admit(flat, flat));
 }
 
 TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected callee", "[guards][runtime]") {

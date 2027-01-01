@@ -19,7 +19,8 @@ cbuffer NaniteResolveCB : register(b0)
     float  GrassSaturationScale;
     float  TreeBrightnessScale;
     float  TreeSaturationScale;
-    float2 NativeResolvePad;
+    uint   NaniteEyeIndex; // 0 outside VR
+    float  NativeResolvePad;
 };
 
 // Slots the static permutation declares but this wrapper never samples.

@@ -9269,6 +9269,339 @@ TEST_CASE("A render-scale view inside display-size targets matches targets of it
         for (const auto& message : s->r.DrainDebugMessages()) FAIL_CHECK(message);
 }
 
+// Skyrim VR draws one call per eye into a side-by-side target. Each half must match a target for that eye alone.
+TEST_CASE("Each eye of a side-by-side target matches a target of its own", "[stage1][gpu][external][stereo]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 610, h = 640; // an eye of 610 pixels ends inside a thread group
+    TempDir host("snan_stereo");
+    WriteTestHostShaders(host.path / "Common");
+    WriteStereoHost(host.path / "Common");
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    ComPtr<ID3D11Buffer> sharedData;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, &data, &sharedData)));
+
+    struct Side {
+        UINT w;
+        D3D11NaniteRenderer r;
+        SimTarget color, hostDepth, surface[7], depth;
+        ComPtr<ID3D11UnorderedAccessView> hostDepthUav;
+        NativeLightingInputs native;
+        ExternalRenderParams last[2];
+    };
+    Side own{w}, both{2 * w};
+    for (auto* s : {&own, &both}) {
+        RendererConfig cfg;
+        cfg.width = s->w;
+        cfg.height = h;
+        cfg.enableTimestamps = false;
+        std::string error;
+        REQUIRE(s->r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        AddGrassAndRocks(s->r);
+        const bool loaded = s->r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error, false, true);
+        INFO(error);
+        REQUIRE(loaded);
+        s->color = MakeColorTarget(dev, s->w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->depth = MakeDepthTarget(dev, s->w, h, true);
+        const CD3D11_TEXTURE2D_DESC d(DXGI_FORMAT_R32_FLOAT, s->w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &s->hostDepth.tex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(s->hostDepth.tex.Get(), nullptr, &s->hostDepth.srv)));
+        REQUIRE(SUCCEEDED(dev->CreateUnorderedAccessView(s->hostDepth.tex.Get(), nullptr, &s->hostDepthUav)));
+        s->native.targets[0] = s->color.rtv.Get();
+        for (int i = 0; i < 7; ++i) {
+            s->surface[i] = MakeColorTarget(dev, s->w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            s->native.targets[i + 1] = s->surface[i].rtv.Get();
+        }
+        s->native.constants[5] = sharedData;
+        s->native.textures[17] = s->hostDepth.srv;
+    }
+    const auto clear = [&](Side& s) {
+        constexpr float marker[]{.375f, .625f, .125f, .25f};
+        ctx->ClearRenderTargetView(s.color.rtv.Get(), marker);
+        for (auto& t : s.surface) ctx->ClearRenderTargetView(t.rtv.Get(), marker);
+        ctx->ClearDepthStencilView(s.depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 7);
+        ctx->ClearUnorderedAccessViewFloat(s.hostDepthUav.Get(), marker);
+    };
+    enum class Mode { Rocks, Software, Grass };
+    float spread = .1f;
+    const auto draw = [&](Side& s, unsigned eye, Mode mode) {
+        ExternalRenderParams p;
+        p.sunDir = {.5f, -.6f, .62f};
+        p.skyAmbient = p.groundAmbient = {.3f, .35f, .4f};
+        p.enableHiZ = p.enableGrass = mode == Mode::Grass;
+        p.softwareRaster = mode == Mode::Software;
+        p.eyeIndex = eye;
+        p.rtWidth = s.w;
+        p.rtHeight = h;
+        p.viewport = {s.w > w ? float(eye * w) : 0.f, 0, float(w), float(h), 0, 1};
+        p.mainRTV = s.color.rtv.Get();
+        p.skyrimDSV = s.depth.dsv.Get();
+        p.skyrimDepthSRV = s.depth.srv.Get();
+        p.nativeLighting = &s.native;
+        const float lean = eye ? spread : -spread;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveOffCenterRH((-.25f + lean) * 353840.f, (.25f + lean) * 353840.f, -.26f * 353840.f,
+                                                         .26f * 353840.f, 353840.f, 15.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {eye ? 60.f : -60.f, 0.f, 0.f};
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        REQUIRE(s.r.RenderIntoExternalTargets(p));
+        REQUIRE(s.r.NativeLightingResolved());
+        s.last[eye] = p;
+    };
+    using Texels = std::vector<std::uint32_t>;
+    const auto read = [&](Side& s) {
+        std::vector<Texels> out;
+        for (auto* t : {&s.color, &s.depth, &s.hostDepth}) out.push_back(ReadTexels32(dev, ctx, t->tex.Get()));
+        for (auto& t : s.surface) out.push_back(ReadTexels32(dev, ctx, t.tex.Get()));
+        return out;
+    };
+    const auto half = [&](const Texels& image, unsigned eye) {
+        const std::size_t row = image.size() / (2 * h);
+        Texels out;
+        for (UINT y = 0; y < h; ++y) out.append_range(std::span(image).subspan((2 * y + eye) * row, row));
+        return out;
+    };
+    // Interpolation at a larger x rounds differently. Anything beyond that is another surface.
+    const auto differs = [&](const Texels& a, const Texels& b, bool depth) {
+        const std::size_t words = a.size() / (std::size_t(w) * h);
+        std::size_t count{};
+        for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+            float error{};
+            if (depth) {
+                const float x = std::bit_cast<float>(a[i * words]), y = std::bit_cast<float>(b[i * words]);
+                if (x != y) error = std::abs(x - y) / std::max(std::abs(x), std::abs(y)) * 20.f;
+            } else {
+                for (int channel = 0; channel < 4; ++channel) error = std::max(error, std::abs(HalfAt(a, i, channel) - HalfAt(b, i, channel)));
+            }
+            count += !(error < .002f);
+        }
+        return count;
+    };
+    for (const auto mode : {Mode::Rocks, Mode::Software, Mode::Grass}) {
+        CAPTURE(int(mode));
+        const int frames = mode == Mode::Grass ? 2 : 1; // the second one culls with the depth of the first
+        std::vector<Texels> alone[2];
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            for (int i = 0; i < frames; ++i) {
+                clear(own);
+                draw(own, eye, mode);
+            }
+            alone[eye] = read(own);
+        }
+        std::vector<Texels> cleared, first;
+        for (int i = 0; i < frames; ++i) {
+            clear(both);
+            cleared = read(both);
+            draw(both, 0, mode);
+            first = read(both);
+            draw(both, 1, mode);
+        }
+        const auto image = read(both);
+        for (std::size_t t = 0; t < image.size(); ++t) {
+            CAPTURE(t);
+            CHECK(half(first[t], 1) == half(cleared[t], 1));
+            CHECK(half(image[t], 0) == half(first[t], 0));
+            for (unsigned eye = 0; eye < 2; ++eye) CHECK(differs(half(image[t], eye), alone[eye][t], t == 1 || t == 2) < 200);
+        }
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            CAPTURE(eye);
+            const auto depth = half(image[1], eye), motion = half(image[3], eye);
+            std::size_t drawn{}, wrong{};
+            for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+                if (!depth[i * 2]) continue;
+                ++drawn;
+                wrong += HalfAt(motion, i, 0) != 1.f + eye || HalfAt(motion, i, 1) != 20.f * (1 + eye);
+            }
+            CHECK(drawn > 20000);
+            CHECK(wrong == 0);
+        }
+        // The eyes look from two cells and share one grass window.
+        if (mode == Mode::Grass) CHECK(both.r.GrassInfo().windowUpdates == 1);
+    }
+
+    // Small cards along the outline of the rocks, half of them behind. Depth from the wrong half hides the wrong cards.
+    spread = .05f;
+    snan::world::FxCatalog fx;
+    fx.worldspaceFormId = 0x3Cu;
+    fx.textureSize = 4u;
+    fx.textures.emplace_back().rgba.assign(4u * 4u * 4u, 255u);
+    fx.materials.emplace_back().flags = snan::world::kFxFlagDoubleSided;
+    fx.materials.back().sourceSlice = 1u;
+    constexpr float size = 60.f;
+    for (const auto [x, z] : {std::pair{-size, -size}, {size, -size}, {size, size}, {-size, size}})
+        fx.vertices.push_back({{x, 0.f, z}, {0.f, -1.f, 0.f}, {.5f, .5f}, 0xFFFFFFFFu});
+    fx.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    fx.indices.resize(3u * 512u, 0u); // only heavy meshes are tested against the depth
+    fx.submeshes.push_back({0u, 0u, 4u, 0u, std::uint32_t(fx.indices.size()), {}, {-size, -1.f, -size}, {size, 1.f, size}});
+    fx.assets.push_back({0u, std::uint32_t(snan::world::DistantFxKind::Waterfall), 0u, 1u, {}, size * 1.5f});
+    for (int i = 0; i < 120; ++i)
+        fx.instances.push_back({0x100u + i, 0u, {-9000.f + 1200.f * (i % 15) + 80.f * (i / 15), i & 1 ? 26000.f : 15000.f, i < 60 ? -3400.f + 500.f * (i / 15) : -100.f + 500.f * (i / 15)},
+                                {}, 1.f, 2, 3, 0u, 0u});
+    std::string error;
+    for (auto* s : {&own, &both}) REQUIRE(s->r.UploadFxCatalog(&fx, nullptr, &error));
+    const auto overlays = [&](Side& s, unsigned eye, bool cull) {
+        auto later = s.last[eye];
+        if (!cull) later.skyrimDepthSRV = nullptr;
+        later.viewport.Height -= 1.f; // the viewport of the surfaces counts
+        REQUIRE(s.r.RenderOverlays(later));
+        CHECK(s.r.FxDrawnInstancesLastFrame() > 60);
+        CHECK_FALSE(s.r.RenderOverlays(later));
+    };
+    Texels expected[2];
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        clear(own);
+        draw(own, eye, Mode::Rocks);
+        const auto bare = ReadTexels32(dev, ctx, own.color.tex.Get());
+        overlays(own, eye, false);
+        expected[eye] = ReadTexels32(dev, ctx, own.color.tex.Get());
+        CHECK(differs(expected[eye], bare, false) > 2000);
+    }
+    for (const bool cull : {false, true}) {
+        CAPTURE(cull);
+        clear(both);
+        for (unsigned eye = 0; eye < 2; ++eye) draw(both, eye, Mode::Rocks);
+        for (unsigned eye = 0; eye < 2; ++eye) overlays(both, eye, cull);
+        const auto after = ReadTexels32(dev, ctx, both.color.tex.Get());
+        for (unsigned eye = 0; eye < 2; ++eye) CHECK(differs(half(after, eye), expected[eye], false) <= 40);
+    }
+    for (auto* s : {&own, &both})
+        for (const auto& message : s->r.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+// Culling may never change a pixel, and each eye must do exactly the work it would do as the only camera.
+TEST_CASE("Each eye remembers what it saw while the head moves", "[stage1][gpu][external][stereo][hiz]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 305, h = 240; // odd, so the last column of each eye folds into the texel before it
+    const auto scene = BuildOcclusionWallScene();
+    struct Side {
+        D3D11NaniteRenderer r;
+        SimTarget color, normal, motion, depth;
+    };
+    // The wall stands in the renderer's own scene, or only in the depth that the game drew before.
+    const bool gameWall = GENERATE(false, true);
+    CAPTURE(gameWall);
+    Side culled, full, alone[2];
+    D3D11NaniteRenderer game;
+    const auto start = [&](D3D11NaniteRenderer& r) {
+        RendererConfig cfg;
+        cfg.width = 2 * w;
+        cfg.height = h;
+        cfg.enableTimestamps = false;
+        std::string error;
+        REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        REQUIRE(UploadScene(r, scene, &error));
+    };
+    for (auto* s : {&culled, &full, &alone[0], &alone[1]}) {
+        start(s->r);
+        s->color = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->normal = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->motion = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16_FLOAT);
+        s->depth = MakeDepthTarget(dev, 2 * w, h, true);
+        if (gameWall) s->r.SetCellVisible(scene.occluderCell, false);
+    }
+    if (gameWall) {
+        start(game);
+        game.SetCellVisible(scene.occludedFieldCell, false);
+        game.SetCellVisible(scene.rearFieldCell, false);
+    }
+
+    struct Head { float x, y, z, yaw; }; // degrees, clockwise from +Y
+    const auto params = [&](Side& s, const Head& head, unsigned eye, bool hiz) {
+        ExternalRenderParams p;
+        p.sunDir = {.5f, -.6f, .62f};
+        p.skyAmbient = p.groundAmbient = {.3f, .35f, .4f};
+        p.enableHiZ = hiz;
+        p.sceneDepthHiZ = hiz && gameWall;
+        p.enableGrass = false;
+        p.eyeIndex = eye;
+        p.rtWidth = 2 * w;
+        p.rtHeight = h;
+        p.viewport = {float(eye * w), 0, float(w), float(h), 0, 1};
+        p.mainRTV = s.color.rtv.Get();
+        p.normalRTV = s.normal.rtv.Get();
+        p.motionRTV = s.motion.rtv.Get();
+        p.skyrimDSV = s.depth.dsv.Get();
+        p.skyrimDepthSRV = s.depth.srv.Get();
+        const float yaw = XMConvertToRadians(head.yaw), side = eye ? 30.f : -30.f, lean = eye ? .25f : -.25f;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(std::sin(yaw), std::cos(yaw), 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveOffCenterRH((-1.f + lean) * 353840.f, (1.f + lean) * 353840.f, -.8f * 353840.f,
+                                                         .8f * 353840.f, 353840.f, 15.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {head.x + side * std::cos(yaw), head.y - side * std::sin(yaw), head.z};
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        return p;
+    };
+    // Draws the given eyes as calls for one camera at the corner if they are alone.
+    const auto draw = [&](Side& s, const Head& head, bool hiz, std::initializer_list<unsigned> eyes) {
+        constexpr float marker[]{.375f, .625f, .125f, .25f};
+        for (auto* t : {&s.color, &s.normal, &s.motion}) ctx->ClearRenderTargetView(t->rtv.Get(), marker);
+        ctx->ClearDepthStencilView(s.depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 7);
+        std::array<GpuFrameStats, 2> stats{};
+        for (auto* r : {&game, &s.r}) {
+            if (r == &game && !gameWall) continue;
+            for (const auto eye : eyes) {
+                auto p = params(s, head, eye, hiz && r != &game);
+                if (eyes.size() == 1) p.viewport.TopLeftX = 0, p.eyeIndex = 0;
+                REQUIRE(r->RenderIntoExternalTargets(p));
+                if (r == &game) continue;
+                stats[eye] = r->ReadbackLastFrameStats();
+                REQUIRE((stats[eye].valid && !stats[eye].OverflowFlags()));
+            }
+        }
+        return stats;
+    };
+    std::uint32_t rescued{};
+    const auto step = [&](const Head& head) {
+        CAPTURE(head.x, head.y, head.z, head.yaw);
+        const auto a = draw(culled, head, true, {0, 1}), b = draw(full, head, false, {0, 1});
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            CAPTURE(eye);
+            const auto single = draw(alone[eye], head, true, {eye})[eye];
+            CHECK(a[eye].DrawnClusters() == single.DrawnClusters());
+            CHECK(a[eye].HiZCulledInstances() == single.HiZCulledInstances());
+            CHECK(a[eye].Phase2RescuedClusters() == single.Phase2RescuedClusters());
+            rescued += a[eye].Phase2RescuedClusters();
+        }
+        for (const auto target : {&Side::color, &Side::depth}) {
+            const auto x = ReadTexels32(dev, ctx, (culled.*target).tex.Get()), y = ReadTexels32(dev, ctx, (full.*target).tex.Get());
+            const std::size_t words = x.size() / (std::size_t(2 * w) * h);
+            std::size_t wrong{};
+            for (std::size_t i = 0; i < x.size(); i += words) wrong += !std::equal(&x[i], &x[i] + words, &y[i]);
+            // Triangles at the same depth may resolve in another order.
+            CHECK(wrong <= std::size_t(w) * h / 2000);
+        }
+        return std::pair{a, b};
+    };
+    const Head front{0, 0, 200, 0};
+    for (int i = 0; i < 2; ++i) step(front);
+    const auto [a, b] = step(front);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        CAPTURE(eye);
+        CHECK(a[eye].HiZCulledInstances() > 300u);
+        CHECK(a[eye].DrawnClusters() * 2u < b[eye].DrawnClusters());
+    }
+    for (int i = 1; i <= 6; ++i) step({60.f * i, 25.f * i, 200, 0});
+    for (int i = 1; i <= 8; ++i) step({360, 150, 200, 4.f * i});
+    for (int i = 1; i <= 6; ++i) step({360, 150, 200, i % 2 ? 5.f : 32.f});
+    for (const Head& head : {Head{360, 150, 200, 212}, {9000, 30000, 200, 200}, {0, 1500, 9000, 10}, front}) step(head);
+    CHECK(rescued > 0u);
+    for (auto* r : {&culled.r, &full.r}) for (const auto& message : r->DrainDebugMessages()) FAIL_CHECK(message);
+}
+
 TEST_CASE("Grass drawn after the native pass keeps the view that pass was drawn with", "[stage1][gpu][external][upscaling]")
 {
     ComPtr<ID3D11Device> device;
@@ -9359,6 +9692,28 @@ TEST_CASE("Draw and resolve shaders initialize on a software device", "[stage1][
     CHECK_FALSE(renderer->NativeLightingLoaded());
 }
 
+TEST_CASE("Compile the installed Community Shaders resolve for both eyes", "[.][community-lighting][stereo]")
+{
+    wchar_t host[32768]{};
+    const auto n = GetEnvironmentVariableW(L"SNAN_TEST_HOST_SHADERS", host, 32768);
+    REQUIRE((n > 0 && n < 32768));
+    namespace fs = std::filesystem;
+    std::ifstream frameFile(fs::path(host) / "Common/FrameBuffer.hlsli");
+    if (!std::string{std::istreambuf_iterator<char>(frameFile), {}}.contains("CameraView[2]")) SKIP("This host has no Skyrim VR layout");
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    TempDir dir("snan_community_vr");
+    const auto plugin = dir.path / "SkyrimNanite";
+    fs::create_directories(plugin / "Shaders");
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << "#if !defined(VR) || !defined(SNAN_EYE_ARRAY)\n#error Expected two eyes\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    auto renderer = MakeRenderer(64, 64);
+    std::string error;
+    const bool loaded = renderer->LoadNativeLighting(plugin, host, &error, false, true);
+    INFO(error);
+    CHECK(loaded);
+}
+
 TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-lighting]")
 {
     // Optional integration check. Point at a read-only installed Shaders directory.
@@ -9415,9 +9770,9 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n'
             << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
         std::string warnings;
-        UINT mipBiasRow = 36;
+        UINT mipBiasIndex = 36 * 4 + 3;
         bool snowCompiled = false;
-        const auto compiled = CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings, &snowCompiled);
+        const auto compiled = CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings, &snowCompiled);
         INFO(error);
         INFO(warnings);
         REQUIRE(compiled.has_value());

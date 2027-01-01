@@ -6,6 +6,7 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 for Steam 1.6.640 and 1.7.104 and GOG 1.6.659 and 1.6.1179. Some players report success on
 1.7.x. Only 1.7.104 is enabled in that series. Use SKSE64 for your store and game version
 and the matching Address Library. See [game versions and verification](docs/RUNTIME_SUPPORT.md).
+Skyrim VR 1.4.15 needs [a build of its own](docs/SKYRIM_VR.md).
 
 ## One-click mod
 

@@ -3336,6 +3336,37 @@ TEST_CASE("Profile discovery sees priority winners before the full loose asset s
     }
 }
 
+TEST_CASE("Skyrim VR is built for before it runs", "[synthetic][masters][vr]") {
+    TempDir tmp;
+    const auto data = tmp.path / "Data";
+    fs::create_directories(data);
+    for (const auto* name : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm", "SkyrimVR.esm"})
+        save(data / name, tes4(1, {}));
+    save(data / "Light.esl", tes4(0x201, {}));
+    save(data / "Flagged.esp", tes4(0x200, {"Skyrim.esm"}));
+    save(data / "NoMaster.esp", tes4(0, {"Skyrim.esm", "Absent.esm"}));
+    save(data / "NeedsThat.esp", tes4(0, {"NoMaster.esp"}));
+    save(data / "Mod.esp", tes4(0, {"Skyrim.esm", "Light.esl"}));
+    std::ofstream(tmp.path / "plugins.txt") << "*Light.esl\n*Flagged.esp\n*NeedsThat.esp\n*NoMaster.esp\n*Mod.esp\n";
+    Mo2Options options;
+    options.gameData = data;
+    options.pluginLists = tmp.path;
+    options.vrOrder = tmp.path / "loaded.txt";
+    const auto names = [&] {
+        VirtualFileSystem vfs;
+        std::vector<std::string> result;
+        for (const auto& path : MountMo2Profile(vfs, options).plugins) result.push_back(NormalizeVirtualPath(path.filename().string()));
+        return result;
+    };
+    using Names = std::vector<std::string>;
+    CHECK(names() == Names{"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm", "skyrimvr.esm", "light.esl", "flagged.esp", "mod.esp"});
+    // The list only settles the masters.
+    std::ofstream(*options.vrOrder) << "skyrim.esm\nupdate.esm\ndragonborn.esm\nhearthfires.esm\ndawnguard.esm\nskyrimvr.esm\nother.esp\n";
+    CHECK(names() == Names{"skyrim.esm", "update.esm", "dragonborn.esm", "hearthfires.esm", "dawnguard.esm", "skyrimvr.esm", "light.esl", "flagged.esp", "mod.esp"});
+    std::ofstream(tmp.path / "plugins.txt") << "*Dawnguard.esm\n*Dragonborn.esm\n*Mod.esp\n*Light.esl\n";
+    CHECK(names() == Names{"skyrim.esm", "update.esm", "dragonborn.esm", "hearthfires.esm", "dawnguard.esm", "skyrimvr.esm", "light.esl", "mod.esp"});
+}
+
 TEST_CASE("Missing masters skip records without shifting full or light Tamriel slots", "[synthetic][masters]") {
     TempDir tmp;
     const auto data = tmp.path / "Data";

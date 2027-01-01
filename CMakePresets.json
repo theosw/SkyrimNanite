@@ -21,7 +21,16 @@
         "SNAN_BUILD_STAGE0": "ON",
         "SNAN_BUILD_STAGE1": "ON",
         "SNAN_BUILD_TESTS": "ON",
-        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /MP"
+        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /MP",
+        "SNAN_VR": "OFF"
+      }
+    },
+    {
+      "name": "vr",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/out/build/vr",
+      "cacheVariables": {
+        "SNAN_VR": "ON"
       }
     },
     {
@@ -51,6 +60,11 @@
     {
       "name": "release",
       "configurePreset": "default",
+      "configuration": "Release"
+    },
+    {
+      "name": "vr-release",
+      "configurePreset": "vr",
       "configuration": "Release"
     },
     {

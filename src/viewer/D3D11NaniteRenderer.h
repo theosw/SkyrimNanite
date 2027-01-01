@@ -390,7 +390,7 @@ namespace snan::viewer
         float fullDistance;
         float thinPixels; // plants with a smaller radius on screen use the thinned draw, zero disables
         std::uint32_t leavingCount;
-        std::uint32_t mipBiasRow;
+        std::uint32_t mipBiasIndex;
         std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
         float brightnessScale = 1.f;
         float saturationScale = 1.f;
@@ -469,6 +469,8 @@ namespace snan::viewer
         bool compactStreamingPool = false; // Opt-in segregated page-slab geometry streaming pool packing.
         // A game hook must not wait for a GPU query to recycle a telemetry slot.
         bool nonblockingReadback = false;
+        bool stereoFeedback = false; // Each eye submits a separate geometry feedback index.
+
         [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
             return !pending || !nonblockingReadback;
         }
@@ -840,6 +842,7 @@ namespace snan::viewer
         D3D11_VIEWPORT viewport{};
         std::uint32_t rtWidth = 0;
         std::uint32_t rtHeight = 0;
+        std::uint32_t eyeIndex = 0; // Skyrim VR: one call per eye, 0 first, with its half of the targets as the viewport
 
         // Camera & projection in the host's native depth convention.
         bool ReversedSceneDepth() const;
@@ -1200,13 +1203,13 @@ namespace snan::viewer
         bool RenderIntoExternalTargets(const ExternalRenderParams& params);
         // Verify and load the locally compiled copy of the host's lighting shader. False leaves it unavailable.
         bool LoadNativeLighting(const std::filesystem::path& directory, const std::filesystem::path& hostShaders,
-                                std::string* outError, bool virtualTerrain = false);
+                                std::string* outError, bool virtualTerrain = false, bool stereo = false);
         [[nodiscard]] bool NativeLightingLoaded() const noexcept { return m_native.resolve != nullptr; }
         // True when the last main pass wrote the host's G-buffer instead of its final colour.
-        [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.resolved; }
+        [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.views[m_native.eye].resolved; }
         [[nodiscard]] bool NativeSnowCoverCompiled() const noexcept { return m_native.snowCoverCompiled; }
         [[nodiscard]] bool NativeSnowCoverActive() const noexcept { return m_native.snowCoverActive; }
-        // Grass and effects over the finished host image. Only once, after a resolved main pass in the same frame.
+        // Grass and effects over the finished host image. Only once per eye, after a resolved main pass in the same frame.
         bool RenderOverlays(const ExternalRenderParams& params);
         // Draw only the matching main view, after the host has finished shading and grading.
         bool DrawInspection(ID3D11RenderTargetView* target, std::uint64_t frame);
@@ -1236,7 +1239,7 @@ namespace snan::viewer
         [[nodiscard]] static bool ProjectionKeepsCounterClockwise(const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& eye);
         void Present(bool vsync);
         [[nodiscard]] bool FrameHasHiZHistory() const noexcept { return m_frame.prevHiZValid != 0; }
-        void InvalidateHiZHistory() noexcept { m_prevHiZValid = false; m_reuseStale = true; }
+        void InvalidateHiZHistory() noexcept { ForgetHiZ(); m_reuseStale = true; }
         // Main views since the start that used older grass, and how many of those drew all of it.
         [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ReuseCounts() const noexcept;
         [[nodiscard]] std::string ReuseEdges() const;
@@ -1257,6 +1260,17 @@ namespace snan::viewer
         [[nodiscard]] const GpuFrameStats& LatestMainStats() const noexcept { return m_latestMainStats; }
         // Delimit a burst of submissions with no intervening GPU polling.
         void DeferReadbacksForTests(bool defer) { CollectQueryResults(true); m_deferReadbacks = defer; }
+        // Standalone RenderFrame has no eye parameter. Label or drop its pending copy before flushing.
+        bool SetFeedbackForTests(bool rightEye, bool drop) {
+            auto& rb = m_stream.readback[(m_stream.readbackCursor - 1u) % kQueryRingSize];
+            if (!rb.pending) return false;
+            rb.eye = rightEye ? 1u : 0u;
+            if (drop) {
+                rb.pending = false;
+                ++m_streamStats.feedbackDropped;
+            }
+            return true;
+        }
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
@@ -1333,7 +1347,7 @@ namespace snan::viewer
         [[nodiscard]] ID3D11Device* Device() const noexcept { return m_device.Get(); }
         [[nodiscard]] ID3D11DeviceContext* Context() const noexcept { return m_context.Get(); }
         // First stored level covers 2x2 full-resolution pixels, plus odd trailing edges.
-        [[nodiscard]] ID3D11Texture2D* HiZTexture() const noexcept { return m_hizTex.Get(); }
+        [[nodiscard]] ID3D11Texture2D* HiZTexture() const noexcept { return m_hiz[0].tex.Get(); }
         [[nodiscard]] ID3D11RenderTargetView* BackBufferRtv() const noexcept { return m_backBufferRtv.Get(); }
         [[nodiscard]] const std::string& AdapterName() const noexcept { return m_adapterName; }
         [[nodiscard]] std::uint32_t CellCount() const noexcept { return m_cellCount; }
@@ -1537,6 +1551,7 @@ namespace snan::viewer
             std::uint64_t predictionEpoch = 0;
             ComPtr<ID3D11Buffer> staging;
             bool pending = false;
+            std::uint32_t eye = 0;
             std::uint64_t frameIndex = 0;
         };
 
@@ -1603,6 +1618,11 @@ namespace snan::viewer
             std::uint32_t lruTail = kNoGroup;             // least recently used
             std::uint64_t lastFeedbackFrame = 0;
             bool haveFeedback = false;
+            // A missing readback must never age the other eye's visible groups.
+            std::array<std::uint64_t, 2> eyeFeedback{};
+            [[nodiscard]] bool IsCold(std::uint64_t used, bool stereo) const noexcept {
+                return stereo ? used < eyeFeedback[0] && used < eyeFeedback[1] : used < lastFeedbackFrame;
+            }
             bool residencyDirty = false;
             std::array<StreamReadbackSlot, kQueryRingSize> readback{};
             std::uint32_t readbackCursor = 0;
@@ -1668,8 +1688,6 @@ namespace snan::viewer
         std::uint32_t m_height = 0;
         std::uint32_t m_viewW = 0;          // logical (viewport) size of the current pass
         std::uint32_t m_viewH = 0;
-        std::uint32_t m_mainViewW = 0;      // logical size of the last external main pass (Hi-Z history)
-        std::uint32_t m_mainViewH = 0;
         bool m_external = false;
         const D3D11NaniteRenderer* m_uploadOwner = nullptr; // identity only, never dereferenced
         std::filesystem::path m_shaderDir;
@@ -1773,12 +1791,19 @@ namespace snan::viewer
             ComPtr<ID3D11VertexShader> grassVs[2]; // [indexed]
             ComPtr<ID3D11Buffer> constants, zeros;
             std::array<NativeTarget, 5> targets;
-            std::uint32_t width{}, height{}, viewW{}, viewH{};
-            D3D11_VIEWPORT viewport{}; // of the pass these surfaces were drawn in
-            NaniteFrameConstants frame{};
-            DirectX::XMFLOAT4X4 viewProjRel{};
-            UINT mipBiasRow = 36; // Developer shaders require c36.w.
-            bool resolved{}, grass{}, overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
+            std::uint32_t width{}, height{};
+            struct View // what an eye was drawn with, for its overlays
+            {
+                std::uint32_t width{}, height{};
+                D3D11_VIEWPORT viewport{};
+                NaniteFrameConstants frame{};
+                DirectX::XMFLOAT4X4 viewProjRel{};
+                bool resolved{}, grass{}, frontCCW{};
+            };
+            std::array<View, 2> views;
+            std::uint32_t eye{}; // of the last main pass
+            UINT mipBiasIndex = 36 * 4 + 3; // Developer shaders require c36.w.
+            bool overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
             ComPtr<ID3D11Texture2D> sceneDepth, hostCopy, hostCopy16; // the textures the views below belong to
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
             ComPtr<ID3D11UnorderedAccessView> hostCopyUav, hostCopy16Uav;
@@ -1940,11 +1965,23 @@ namespace snan::viewer
         ComPtr<ID3D11DepthStencilView> m_depthDsv;
         ComPtr<ID3D11ShaderResourceView> m_depthSrv;
         bool m_depthIsReverse = true;
-        ComPtr<ID3D11Texture2D> m_hizTex;
-        ComPtr<ID3D11ShaderResourceView> m_hizSrvAll;
-        std::vector<ComPtr<ID3D11ShaderResourceView>> m_hizMipSrvs;
-        std::vector<ComPtr<ID3D11UnorderedAccessView>> m_hizMipUavs;
-        std::uint32_t m_hizMipCount = 1;
+        // One per eye. The pyramid starts at the corner of the viewport, not of the target.
+        struct HiZHistory {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<ID3D11ShaderResourceView> srvAll;
+            std::vector<ComPtr<ID3D11ShaderResourceView>> mipSrvs;
+            std::vector<ComPtr<ID3D11UnorderedAccessView>> mipUavs;
+            std::uint32_t mipCount = 1;
+            std::uint32_t width = 0, height = 0; // full resolution that the levels were made for
+            std::uint32_t viewW = 0, viewH = 0;  // logical size of the last external main pass
+            DirectX::XMFLOAT4X4 viewProj{};
+            bool valid = false;
+        };
+        std::array<HiZHistory, 2> m_hiz;
+        std::uint32_t m_eye = 0;
+        [[nodiscard]] HiZHistory& Hiz() noexcept { return m_hiz[m_eye]; }
+        void ForgetHiZ() noexcept { for (auto& h : m_hiz) h.valid = false; }
+        [[nodiscard]] HRESULT CreateHiZ(HiZHistory& history, std::uint32_t width, std::uint32_t height);
 
         // Scene buffers
         GpuBuffer m_vertices;
@@ -2205,8 +2242,6 @@ namespace snan::viewer
         // Frame state
         NaniteFrameConstants m_frame{};
         PrewarmProgress m_prewarm{};
-        DirectX::XMFLOAT4X4 m_prevViewProj{};
-        bool m_prevHiZValid = false;
         bool m_prevReverseZ = true;
         bool m_lastWasWorldMap = false;
         std::uint64_t m_frameIndex = 0;

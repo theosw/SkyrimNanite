@@ -43,6 +43,110 @@ Game makeGame(const fs::path& root) {
 }
 } // namespace
 
+TEST_CASE("Skyrim VR has its own lists and an order of its own", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto local = temp.path / "local", saves = temp.path / "My Games";
+    write(temp.path / "Flat/SkyrimSE.exe", "");
+    write(temp.path / "VR/SkyrimVR.exe", "");
+    write(local / "Skyrim Special Edition/plugins.txt", "*Flat.esp");
+    write(saves / "Skyrim Special Edition/SkyrimPrefs.ini", "[Display]");
+    CHECK_FALSE(FindGame(temp.path / "Flat", local, saves, Store::Steam).vrOrder);
+    const auto fresh = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(fresh.pluginLists.empty());
+    CHECK(fresh.prefs.empty());
+    write(local / "Skyrim VR/plugins.txt", "*VR.esp");
+    write(saves / "Skyrim VR/SkyrimPrefs.ini", "[Display]");
+    const auto vr = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(vr.pluginLists == local / "Skyrim VR");
+    CHECK(vr.prefs == saves / "Skyrim VR/SkyrimPrefs.ini");
+    REQUIRE(vr.vrOrder);
+    CHECK(*vr.vrOrder == saves / "Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt");
+
+    auto game = makeGame(temp.path);
+    const Plan plan;
+    const auto flat = InputKey(game, plan);
+    game.vrOrder = temp.path / "loaded.txt";
+    const auto first = InputKey(game, plan);
+    CHECK(first != flat);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndawnguard.esm\nhearthfires.esm\ndragonborn.esm\nskyrimvr.esm\nmod.esp\n");
+    CHECK(InputKey(game, plan) == first);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndragonborn.esm\nhearthfires.esm\ndawnguard.esm\nskyrimvr.esm\n");
+    CHECK(InputKey(game, plan) != first);
+
+    BakeRequest request;
+    request.game = game;
+    const auto given = CookArguments(request, "Tamriel", {}, "out");
+    const auto at = std::ranges::find(given, L"--vr-order");
+    REQUIRE(at != given.end());
+    CHECK(*std::next(at) == game.vrOrder->wstring());
+    request.game.vrOrder.reset();
+    CHECK_FALSE(std::ranges::contains(CookArguments(request, "Tamriel", {}, "out"), L"--vr-order"));
+}
+
+// SKSE for Skyrim VR loads its plugins from its own DllMain, where no new thread can start.
+TEST_CASE("A finished build is checked while Windows loads a library", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const Plan plan = MakePlan(game, {});
+    const auto folder = temp.path / "cache/Profile-1";
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    for (int i = 0; i < 2000; ++i) { // enough to be split up
+        const auto name = std::format("{:04}.nif", i);
+        write(game.data / "meshes" / name, "mesh");
+        sources.assets.push_back(pipeline::IdentifyProfileFile("meshes\\" + name, game.data / "meshes" / name));
+    }
+    for (const auto* id : {"0000003C", "02000800", "04000BB5"}) {
+        const auto world = folder / "build-1" / id;
+        write(world / "world.swld", "placements");
+        write(world / "world.sman", "geometry");
+        pipeline::SaveProfileSources(world / "world.ssrc", sources);
+    }
+    Record record;
+    record.build = "build-1";
+    record.key = InputKey(game, plan);
+    SaveRecord(folder, record);
+
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto lock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*)>(GetProcAddress(ntdll, "LdrLockLoaderLock"));
+    const auto unlock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG_PTR)>(GetProcAddress(ntdll, "LdrUnlockLoaderLock"));
+    REQUIRE(lock);
+    REQUIRE(unlock);
+    // A bounded escape keeps a blocking regression from hanging the suite.
+    const auto running = CreateEventW(nullptr, TRUE, FALSE, nullptr), done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::jthread watchdog([&] {
+        SetEvent(running);
+        if (WaitForSingleObject(done, 20000) == WAIT_OBJECT_0) return;
+        constexpr char text[] = "The check waits for a thread that cannot start\n";
+        DWORD written{};
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, sizeof(text) - 1, &written, nullptr);
+        TerminateProcess(GetCurrentProcess(), 3);
+    });
+    WaitForSingleObject(running, INFINITE);
+    std::string reasons[2];
+    bool current[2]{};
+    ULONG_PTR cookie{};
+    const auto locked = lock(0, nullptr, &cookie);
+    for (int changed = 0; changed < 2; ++changed) {
+        if (changed) write(game.data / "meshes/1500.nif", "another mesh");
+        const auto v = Inspect(game, plan, folder);
+        current[changed] = v.Current();
+        reasons[changed] = v.reason;
+    }
+    if (locked >= 0) unlock(0, cookie);
+    SetEvent(done);
+    watchdog.join();
+    CloseHandle(running);
+    CloseHandle(done);
+    REQUIRE(locked >= 0);
+    INFO(reasons[0]);
+    CHECK(current[0]);
+    CHECK_FALSE(current[1]);
+    CHECK(reasons[1].contains("1500.nif"));
+}
+
 TEST_CASE("A GOG cache never borrows the Steam load order or preferences", "[synthetic][autocook][runtime]") {
     Folder temp;
     const auto local = temp.path / "local", saves = temp.path / "My Games";

@@ -1,10 +1,12 @@
 #include "AutoCook.h"
+#include "core/Parallel.h"
 #include "pipeline/ProfileSources.h"
 #include "skse/Config.h"
 #include "skse/SeasonTracker.h"
 #include "world/SeasonSwaps.h"
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
+#include "world/Mo2Profile.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -23,7 +25,6 @@
 #include <cctype>
 #include <format>
 #include <fstream>
-#include <future>
 #include <mutex>
 #include <set>
 #include <unordered_set>
@@ -249,7 +250,10 @@ Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myG
         if (g.pluginLists.empty() && isFile(local / name / L"plugins.txt")) g.pluginLists = local / name;
         if (g.prefs.empty() && isFile(myGames / name / L"SkyrimPrefs.ini")) g.prefs = myGames / name / L"SkyrimPrefs.ini";
     };
-    if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
+    if (isFile(folder / L"SkyrimVR.exe")) {
+        readProfile(L"Skyrim VR");
+        g.vrOrder = myGames / L"Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt";
+    } else if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
         // Before a GOG profile has been initialized, the unsuffixed files can belong to a separate Steam install.
         readProfile(L"Skyrim Special Edition GOG");
     } else {
@@ -607,6 +611,9 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
             if (line.front() != '#' && line.front() != ';') key.Text(lower(line));
         });
     }
+    if (game.vrOrder) {
+        for (const auto& name : world::VrMasters(*game.vrOrder)) key.Text(name);
+    }
     // Directory order differs between file systems.
     std::set<std::string> names;
     const auto add = [&](std::wstring_view name, std::uint64_t size, std::uint64_t written, bool content) {
@@ -938,10 +945,12 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
                 return "Missing seasonal Tamriel terrain profile";
         }
     }
-    std::vector<std::future<pipeline::ProfileSources>> loading;
+    std::vector<pipeline::ProfileSources> loaded;
     if (mode == InspectionMode::Parallel) {
-        for (const auto& world : worlds)
-            loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
+        loaded.resize(worlds.size());
+        ParallelFor(worlds.size(), unsigned(worlds.size()), [&](std::size_t i) {
+            loaded[i] = pipeline::LoadProfileSources(worlds[i] / L"world.ssrc");
+        });
     }
     // The seasons share nearly all of their files with the usual world. Look each one up once.
     pipeline::ProfileSources all;
@@ -951,7 +960,7 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
             progress.Phase(std::format("LoadManifests {}/{} (at or after {})", i + 1, worlds.size(),
                                        Utf8(worlds[i].lexically_relative(build))));
         auto sources = mode == InspectionMode::SerialStartup
-            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : loading[i].get();
+            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : std::move(loaded[i]);
         if (virtualTerrain) {
             const auto& dir = worlds[i];
             const auto root = dir.parent_path() == build ? dir : dir.parent_path();
@@ -980,6 +989,7 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
     Verdict v;
     InspectionProgress progress{log};
     // Never overlap directory enumeration with manifest or live source reads under USVFS.
+    // SKSE for VR also loads plugins under the loader lock, where new threads cannot start.
     progress.Phase("InputKey");
     v.key = InputKey(game, plan);
     progress.Phase("ReadRecords");

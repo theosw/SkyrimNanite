@@ -81,7 +81,7 @@ void usage()
                  "  --virtual-terrain adds world.svt, world.svm, terrain textures and shadows to an integrated cook.\n"
                  "  Add --terrain-geometry-only to either mode to skip the material bake.\n"
                  "snan_cook_world (--swld FILE | [--world 0x0000003C|EditorID] [--track-parents] [--static-lights | --lights-only] [--city-buildings [--quest-tree]] [--terrain-shadows [--mountain-shadows] [--land-surface]] [--landscape-textures [--projected-snow]] [--ground-noise | --dark-ground-noise]) "
-                 "(--data DIR | (--mo2-dir DIR --mo2-profile NAME [--stock-data DIR] | --game-data DIR --plugin-lists DIR) [--lenient] [--include-dyndolod] [--stock-object-lod [--native-city-lod]]) [--extra-data DIR] --out DIR "
+                 "(--data DIR | (--mo2-dir DIR --mo2-profile NAME [--stock-data DIR] | --game-data DIR --plugin-lists DIR) [--vr-order FILE] [--lenient] [--include-dyndolod] [--stock-object-lod [--native-city-lod]]) [--extra-data DIR] --out DIR "
                  "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
 }
 std::optional<uint32_t> tryParseHexOrDecWorld(std::string_view s)
@@ -405,6 +405,7 @@ try
         else if (key == "--check-profile") checkProfile = argv[i];
         else if (key == "--mo2-profile") mo2.profile = argv[i];
         else if (key == "--stock-data") mo2.stockData = argv[i];
+        else if (key == "--vr-order") mo2.vrOrder = argv[i];
         else if (key == "--game-data") mo2.gameData = argv[i];
         else if (key == "--plugin-lists") mo2.pluginLists = argv[i];
         else if (key == "--grass-dir") grassDir = argv[i];

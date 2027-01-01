@@ -44,6 +44,7 @@ struct Game {
     fs::path data;        // <game>\Data
     fs::path pluginLists; // The store's folder under %LOCALAPPDATA% containing plugins.txt
     fs::path prefs;       // The store's SkyrimPrefs.ini under Documents\My Games
+    std::optional<fs::path> vrOrder; // Skyrim VR: the plugins of the last start. The file may not exist yet.
 };
 // The plugin knows the store from the runtime. Only a standalone builder has to infer it from files.
 // pluginLists is empty when the game has never written a plugin list here.

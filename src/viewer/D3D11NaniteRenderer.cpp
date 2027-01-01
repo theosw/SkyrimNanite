@@ -849,7 +849,7 @@ namespace snan::viewer
         }
         m_viewW = m_width;
         m_viewH = m_height;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -901,10 +901,7 @@ namespace snan::viewer
         m_psGrassLod[1].Reset();
         m_psGrass[0].Reset();
         m_psGrass[1].Reset();
-        m_hizMipSrvs.clear();
-        m_hizMipUavs.clear();
-        m_hizSrvAll.Reset();
-        m_hizTex.Reset();
+        m_hiz = {};
         m_depthSrv.Reset();
         m_depthDsv.Reset();
         m_depthTex.Reset();
@@ -1101,7 +1098,7 @@ namespace snan::viewer
         m_sceneCommitted = false;
         ++m_sceneGeneration;
         m_instanceCount = 0;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         m_frameIndex = 0;
         m_rejectedMain.reset();
         m_rejectedWorldMap.reset();
@@ -1599,8 +1596,7 @@ namespace snan::viewer
         XMFLOAT4X4 viewProj;
         XMFLOAT3 origin;
         UINT reversed;
-        XMFLOAT2 size;
-        UINT pad[2];
+        XMFLOAT2 size, corner;
         struct Batch {
             XMFLOAT3 lo;
             UINT first;
@@ -2035,10 +2031,7 @@ namespace snan::viewer
         m_distantNormalTex.Reset();
         m_backBufferRtv.Reset();
         m_backBuffer.Reset();
-        m_hizMipSrvs.clear();
-        m_hizMipUavs.clear();
-        m_hizSrvAll.Reset();
-        m_hizTex.Reset();
+        m_hiz = {};
 
         HRESULT hr = S_OK;
         if (m_swapChain) {
@@ -2090,43 +2083,35 @@ namespace snan::viewer
             return false;
         }
 
-        td.Width = std::max(1u, m_width / 2u);
-        td.Height = std::max(1u, m_height / 2u);
-        m_hizMipCount = HiZLevelCount(m_width, m_height);
-        td.MipLevels = m_hizMipCount;
-        td.Format = DXGI_FORMAT_R32_FLOAT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        hr = m_device->CreateTexture2D(&td, nullptr, m_hizTex.ReleaseAndGetAddressOf());
+        hr = CreateHiZ(m_hiz[0], m_width, m_height);
         if (FAILED(hr)) {
             SetError(outError, "Failed to create Hi-Z pyramid: " + HrToString(hr));
             return false;
         }
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.Format = DXGI_FORMAT_R32_FLOAT;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = m_hizMipCount;
-        hr = m_device->CreateShaderResourceView(m_hizTex.Get(), &sd, m_hizSrvAll.ReleaseAndGetAddressOf());
-        m_hizMipSrvs.resize(m_hizMipCount);
-        m_hizMipUavs.resize(m_hizMipCount);
-        for (std::uint32_t m = 0; SUCCEEDED(hr) && m < m_hizMipCount; ++m) {
-            sd.Texture2D.MostDetailedMip = m;
-            sd.Texture2D.MipLevels = 1;
-            hr = m_device->CreateShaderResourceView(m_hizTex.Get(), &sd, m_hizMipSrvs[m].ReleaseAndGetAddressOf());
-            if (SUCCEEDED(hr)) {
-                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-                ud.Format = DXGI_FORMAT_R32_FLOAT;
-                ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                ud.Texture2D.MipSlice = m;
-                hr = m_device->CreateUnorderedAccessView(m_hizTex.Get(), &ud, m_hizMipUavs[m].ReleaseAndGetAddressOf());
-            }
-        }
-        if (FAILED(hr)) {
-            SetError(outError, "Failed to create Hi-Z views: " + HrToString(hr));
-            return false;
-        }
-        m_prevHiZValid = false;
         return true;
+    }
+
+    HRESULT D3D11NaniteRenderer::CreateHiZ(HiZHistory& history, std::uint32_t width, std::uint32_t height)
+    {
+        HiZHistory h;
+        h.width = width;
+        h.height = height;
+        h.mipCount = HiZLevelCount(width, height);
+        const CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_R32_FLOAT, std::max(1u, width / 2u), std::max(1u, height / 2u), 1, h.mipCount,
+                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &h.tex);
+        const CD3D11_SHADER_RESOURCE_VIEW_DESC all(D3D11_SRV_DIMENSION_TEXTURE2D, td.Format, 0, h.mipCount);
+        if (SUCCEEDED(hr)) hr = m_device->CreateShaderResourceView(h.tex.Get(), &all, &h.srvAll);
+        h.mipSrvs.resize(h.mipCount);
+        h.mipUavs.resize(h.mipCount);
+        for (std::uint32_t m = 0; SUCCEEDED(hr) && m < h.mipCount; ++m) {
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC sd(D3D11_SRV_DIMENSION_TEXTURE2D, td.Format, m, 1);
+            hr = m_device->CreateShaderResourceView(h.tex.Get(), &sd, &h.mipSrvs[m]);
+            const CD3D11_UNORDERED_ACCESS_VIEW_DESC ud(D3D11_UAV_DIMENSION_TEXTURE2D, td.Format, m);
+            if (SUCCEEDED(hr)) hr = m_device->CreateUnorderedAccessView(h.tex.Get(), &ud, &h.mipUavs[m]);
+        }
+        if (SUCCEEDED(hr)) history = std::move(h);
+        return hr;
     }
 
     bool D3D11NaniteRenderer::CreateDepthResources(bool reverseZ, std::string* outError)
@@ -2163,7 +2148,7 @@ namespace snan::viewer
             return false;
         }
         m_depthIsReverse = reverseZ;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -2214,7 +2199,7 @@ namespace snan::viewer
         if (!CreateSizeDependentResources(outError) || !CreateDepthResources(true, outError)) {
             return false;
         }
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -2257,7 +2242,7 @@ namespace snan::viewer
         m_distantSun = {};
         m_sunCasterCells = {};
         m_frame.hasDistantSun = 0;
-        m_prevHiZValid = false;
+        ForgetHiZ();
     }
 
     void D3D11NaniteRenderer::ReleaseSceneBuffers()
@@ -3283,7 +3268,7 @@ namespace snan::viewer
         m_cellMaskDirty = false;
         m_sceneCommitted = true;
         ++m_sceneGeneration;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         RefreshStreamingStats();
         return true;
     }
@@ -3964,7 +3949,8 @@ namespace snan::viewer
     void D3D11NaniteRenderer::CullFxBatches(const ExternalRenderParams& view)
     {
         const auto& vp = view.viewport;
-        if (vp.TopLeftX || vp.TopLeftY || vp.Width > float(view.rtWidth) || vp.Height > float(view.rtHeight) ||
+        if (vp.TopLeftX < 0.f || vp.TopLeftY < 0.f || vp.TopLeftX + vp.Width > float(view.rtWidth) || vp.TopLeftY + vp.Height > float(view.rtHeight) ||
+            vp.TopLeftX != std::floor(vp.TopLeftX) || vp.TopLeftY != std::floor(vp.TopLeftY) ||
             vp.Width != std::floor(vp.Width) || vp.Height != std::floor(vp.Height) ||
             m_fx.stagedInstances.size() > std::max(m_config.chunkCapacity, m_config.survivorCapacity))
             return;
@@ -4007,6 +3993,7 @@ namespace snan::viewer
         cb.viewProj = view.viewProj;
         cb.origin = view.posAdjust;
         cb.size = {vp.Width, vp.Height};
+        cb.corner = {vp.TopLeftX, vp.TopLeftY};
         cb.reversed = b > 0;
         UINT count = 0;
         for (auto& batch : m_fx.batches) {
@@ -4426,8 +4413,8 @@ namespace snan::viewer
     void D3D11NaniteRenderer::FinalizeFrameConstants(const RenderSettings& settings, bool reverseZ, bool useHiZ, bool sceneSeed)
     {
         NaniteFrameConstants& f = m_frame;
-        const bool prevValid = useHiZ && m_prevHiZValid;
-        f.prevViewProj = prevValid ? m_prevViewProj : f.viewProj;
+        const bool prevValid = useHiZ && Hiz().valid;
+        f.prevViewProj = prevValid ? Hiz().viewProj : f.viewProj;
         f.screenWidth = static_cast<float>(m_viewW);
         f.screenHeight = static_cast<float>(m_viewH);
         f.errorThresholdPx = std::max(settings.errorThresholdPx, 0.01f);
@@ -4436,7 +4423,7 @@ namespace snan::viewer
         f.enableBackfaceCone = settings.enableBackfaceCone ? 1u : 0u;
         f.debugMode = static_cast<std::uint32_t>(settings.debugMode);
         f.prevHiZValid = prevValid || sceneSeed ? 1u : 0u;
-        f.hizMipCount = std::min(HiZLevelCount(m_viewW, m_viewH), m_hizMipCount);
+        f.hizMipCount = std::min(HiZLevelCount(m_viewW, m_viewH), Hiz().mipCount);
         f.instanceCount = m_sceneCommitted ? m_instanceCount : 0u;
         f.chunkCapacity = m_config.chunkCapacity;
         f.candidateCapacity = m_config.candidateCapacity;
@@ -4489,7 +4476,7 @@ namespace snan::viewer
         m_context->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
         ID3D11ShaderResourceView* srvs[12] = {
             m_instances.srv.Get(), m_assets.srv.Get(), m_levels.srv.Get(), m_sortedGroups.srv.Get(),
-            m_groups.srv.Get(), m_clusters.srv.Get(), m_materials.srv.Get(), m_cellMask.srv.Get(), m_hizSrvAll.Get(),
+            m_groups.srv.Get(), m_clusters.srv.Get(), m_materials.srv.Get(), m_cellMask.srv.Get(), Hiz().srvAll.Get(),
             m_residency.srv.Get(), m_config.indexedObjects ? m_triangles.srv.Get() : nullptr, m_instanceBounds.srv.Get()
         };
         m_context->CSSetShaderResources(0, 12, srvs);
@@ -5587,15 +5574,16 @@ namespace snan::viewer
             // straddles a group boundary. Use a single level for odd axes.
             const bool pair = level + 1u < m_frame.hizMipCount && ((dstW | dstH) & 1u) == 0u;
             const bool scene = level == 0u && targets.sceneDepth;
-            const UINT flags = scene ? 1u : 0u;
-            SetDispatchConstants(flags, { srcW, srcH, dstW, dstH, reverseZ ? 1u : 0u,
+            const UINT flags = (scene ? 1u : 0u) | (reverseZ ? 8u : 0u);
+            const UINT corner = level ? 0u : UINT(targets.viewport.TopLeftX) | UINT(targets.viewport.TopLeftY) << 16u;
+            SetDispatchConstants(flags, { srcW, srcH, dstW, dstH, corner,
                 std::bit_cast<UINT>(targets.sceneDepthScale), std::bit_cast<UINT>(targets.sceneDepthOffset) });
             m_context->CSSetShader(pair ? m_csHiZPair.Get() : m_csHiZReduce.Get(), nullptr, 0);
             // Replace both UAV slots before reading the preceding level.
-            ID3D11UnorderedAccessView* outputs[] = { m_hizMipUavs[level].Get(),
-                                                    pair ? m_hizMipUavs[level + 1u].Get() : nullptr };
+            ID3D11UnorderedAccessView* outputs[] = { Hiz().mipUavs[level].Get(),
+                                                    pair ? Hiz().mipUavs[level + 1u].Get() : nullptr };
             m_context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-            ID3D11ShaderResourceView* inputs[] = { level ? m_hizMipSrvs[level - 1u].Get() : targets.depthSrv,
+            ID3D11ShaderResourceView* inputs[] = { level ? Hiz().mipSrvs[level - 1u].Get() : targets.depthSrv,
                                                   scene ? targets.sceneDepth : nullptr };
             m_context->CSSetShaderResources(0, 2, inputs);
             m_context->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
@@ -5630,12 +5618,16 @@ namespace snan::viewer
         m_drawCallsLastFrame = 0;
         m_dispatchesLastFrame = 0;
         // Culling and the depth pyramid must agree about sample locations. A fractional
-        // or offset viewport cannot use the integer projection of the private target.
+        // viewport cannot use the integer projection of the private target.
         const auto& vp = targets.viewport;
-        const bool privateView = targets.depthSrv && targets.depthSrv == m_depthSrv.Get() &&
-            vp.TopLeftX == 0 && vp.TopLeftY == 0 && vp.Width == float(m_viewW) &&
+        const auto whole = [](float corner, float size, std::uint32_t limit) {
+            return corner >= 0.f && corner == std::floor(corner) && corner + size <= float(limit);
+        };
+        const bool pixelView = targets.depthSrv && targets.depthSrv == m_depthSrv.Get() &&
+            whole(vp.TopLeftX, vp.Width, m_width) && whole(vp.TopLeftY, vp.Height, m_height) && vp.Width == float(m_viewW) &&
             vp.Height == float(m_viewH) && vp.MinDepth == 0 && vp.MaxDepth == 1;
-        useHiZ = useHiZ && privateView;
+        const bool privateView = pixelView && vp.TopLeftX == 0 && vp.TopLeftY == 0;
+        useHiZ = useHiZ && pixelView;
         // Only these three inspection palettes have a visibility-buffer counterpart.
         const auto mode = targets.inspect == DebugMode::Lit ? settings.debugMode : targets.inspect;
         const bool requested = settings.softwareRaster && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
@@ -5679,7 +5671,7 @@ namespace snan::viewer
         // borrow scene depth because it still includes native distant LOD.
         const bool originals = targets.composite && targets.composite->fullGeometry && FullGeometryBatches();
         if (originals) useHiZ = false; // each batch contributes to the same untouched private depth
-        const bool sceneSeed = useHiZ && !m_prevHiZValid && targets.sceneDepth;
+        const bool sceneSeed = useHiZ && !Hiz().valid && targets.sceneDepth;
         auto cullSettings = settings;
         // The live palette has its own constant. Only unique corners require a
         // different index stream, and both use the lit foliage cut of Triangles.
@@ -5824,7 +5816,7 @@ namespace snan::viewer
         }
         const auto terrainPhase = [&](bool rescue) {
             if (measureTerrain) m_virtualTerrain->BeginPhase(m_context.Get(), rescue);
-            const bool drawn = m_virtualTerrain->Draw(m_context.Get(), rescue, m_hizSrvAll.Get(), targets.rtvs,
+            const bool drawn = m_virtualTerrain->Draw(m_context.Get(), rescue, Hiz().srvAll.Get(), targets.rtvs,
                     targets.rtvCount, targets.dsv, targets.depthState, targets.viewport, m_frameCb.Get(),
                     m_frame, m_terrainBinding);
             if (measureTerrain) m_virtualTerrain->EndPhase(drawn);
@@ -5982,13 +5974,14 @@ namespace snan::viewer
                 const D3D11_BOX feedbackBox{ kStreamFeedbackBaseBytes, 0u, 0u, kStreamFeedbackBaseBytes + bytes, 1u, 1u };
                 m_context->CopySubresourceRegion(rb.staging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &feedbackBox);
                 rb.pending = true;
+                rb.eye = m_eye;
                 rb.frameIndex = m_frameIndex;
             }
         }
 
         if (updateHistory) {
-            m_prevViewProj = m_frame.viewProj;
-            m_prevHiZValid = useHiZ;
+            Hiz().viewProj = m_frame.viewProj;
+            Hiz().valid = useHiZ;
         }
         ++m_frameIndex;
         // A failed terrain submission must revoke ownership on the next traversal.
@@ -6007,8 +6000,9 @@ namespace snan::viewer
             }
         }
         if (settings.reverseZ != m_prevReverseZ) {
-            m_prevHiZValid = false;
+            ForgetHiZ();
         }
+        m_eye = 0;
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(settings.animationTimeSeconds);
         m_bvhRanLastFrame = false;
@@ -6116,7 +6110,9 @@ namespace snan::viewer
         m_nativeTiesActive = false;
         if (!p.isWaterReflection) {
             m_bvhRanLastFrame = false;
-            m_native.resolved = false;
+            m_native.eye = p.eyeIndex;
+            m_native.views[m_native.eye].resolved = false;
+            if (!m_native.eye) m_native.views[1].resolved = false;
             if (m_inspection.rtv && inspect == DebugMode::Lit) m_inspection = {};
         }
         if (!m_device || !m_external) {
@@ -6182,7 +6178,8 @@ namespace snan::viewer
         }
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(p.animationTimeSeconds);
-        if (!reflection) {
+        // Both eyes must pick their detail from the same resident geometry.
+        if (!reflection && p.eyeIndex == 0) {
             // Geometry streaming: never stalls (feedback ring polled with DO_NOT_WAIT, per-frame upload budget).
             BeginStreamingFrame();
             UpdatePrediction((prewarm || worldMap) ? nullptr : &p);
@@ -6198,11 +6195,16 @@ namespace snan::viewer
         } else {
             const std::uint32_t vw = std::clamp(scaled(static_cast<std::uint32_t>(p.viewport.Width)), 1u, m_width);
             const std::uint32_t vh = std::clamp(scaled(static_cast<std::uint32_t>(p.viewport.Height)), 1u, m_height);
-            if (vw != m_mainViewW || vh != m_mainViewH) {
-                m_prevHiZValid = false;   // the pyramid's logical footprint changed (dynamic resolution)
+            m_eye = p.eyeIndex;
+            // The second pyramid only exists in VR.
+            if (m_eye && p.enableHiZ && (Hiz().width < vw || Hiz().height < vh) && FAILED(CreateHiZ(Hiz(), vw, vh))) Hiz() = {};
+            if (vw != Hiz().viewW || vh != Hiz().viewH) {
+                Hiz().valid = false;   // the pyramid's logical footprint changed (dynamic resolution)
+                Hiz().viewW = vw;
+                Hiz().viewH = vh;
             }
-            m_mainViewW = m_viewW = vw;
-            m_mainViewH = m_viewH = vh;
+            m_viewW = vw;
+            m_viewH = vh;
         }
         RenderSettings settings;
         settings.reverseZ = !reflection;
@@ -6212,7 +6214,7 @@ namespace snan::viewer
         settings.unifiedVisBuffer = p.unifiedVisBuffer;
         settings.streamedMaterials = p.streamedMaterials;
         settings.gpuBvhCull = p.gpuBvhCull;
-        settings.enableHiZ = p.enableHiZ && !reflection && originAtZero;
+        settings.enableHiZ = p.enableHiZ && !reflection && Hiz().tex;
         settings.enableBackfaceCone = p.enableBackfaceCone;
         settings.errorThresholdPx = reflection ? std::max(6.0f, p.errorThresholdPx * 3.0f) : p.errorThresholdPx;
         settings.debugMode = p.debugMode;
@@ -6340,7 +6342,8 @@ namespace snan::viewer
             t.rtvs[t.rtvCount] = m_inspection.rtv.Get();
         }
         const bool grass = GrassActive(settings);
-        if (grass) {
+        // Astride a cell border, two eyes with a window each would reload it every frame.
+        if (grass && (!p.eyeIndex || !m_grass.windowValid)) {
             UpdateGrassWindow(p.cameraWorldPos);
         }
         t.composite = prewarm ? nullptr : &p;
@@ -6357,11 +6360,13 @@ namespace snan::viewer
         if (!ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass)))
             return false;
         if (t.material) {
-            m_native.frame = m_frame;
-            m_native.viewport = p.viewport;
-            m_native.viewW = m_viewW;
-            m_native.viewH = m_viewH;
-            m_native.grass = grass && !nativeGrass;
+            auto& drawn = m_native.views[m_native.eye];
+            drawn.frame = m_frame;
+            drawn.viewport = p.viewport;
+            drawn.width = m_viewW;
+            drawn.height = m_viewH;
+            drawn.grass = grass && !nativeGrass;
+            drawn.frontCCW = m_lastFrontCCW;
         }
         return true;
     }
@@ -7257,7 +7262,7 @@ namespace snan::viewer
                             &m_visibleTris, &m_swSurvivors });
 
         for (ID3D11Resource* r : std::initializer_list<ID3D11Resource*>{ m_colorTex.Get(), m_distantColorTex.Get(), m_distantNormalTex.Get(),
-                                                                         m_depthTex.Get(), m_hizTex.Get(), m_beforeFog.Get(), m_unifiedVisIdTex.Get() })
+                                                                         m_depthTex.Get(), m_hiz[0].tex.Get(), m_hiz[1].tex.Get(), m_beforeFog.Get(), m_unifiedVisIdTex.Get() })
             resource(use.targets, r);
         buffers(use.targets, { &m_visDepth, &m_visPayload, &m_visPacked, &m_visTileLists, &m_visTileCounts, &m_visTileDrawArgs });
         for (auto* v : { m_inspection.srv.Get(), m_ownedSrv.Get(), m_fogBackdropSrv.Get(), m_packedMaskSrv.Get(), m_cellHistory.srv.Get() })
@@ -8291,6 +8296,7 @@ namespace snan::viewer
             m_streamStats.prefetchRequests = static_cast<std::uint32_t>(st.predicted.size());
             m_context->Unmap(rb.staging.Get(), 0);
             st.lastFeedbackFrame = st.haveFeedback ? std::max(st.lastFeedbackFrame, rb.frameIndex) : rb.frameIndex;
+            st.eyeFeedback[rb.eye] = rb.frameIndex;
             st.haveFeedback = true;
             ++m_streamStats.feedbackReadbacks;
         }
@@ -8586,7 +8592,7 @@ namespace snan::viewer
             while (x != kNoGroup && st.freeSlots.size() < slotsNeeded) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
                     EvictGroup(x);
                 }
                 x = prev;
@@ -8616,7 +8622,7 @@ namespace snan::viewer
             while (x != kNoGroup) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
                     EvictGroup(x);
                     evictedAny = true;
                     if (fits()) {
@@ -9885,7 +9891,7 @@ namespace snan::viewer
         auto* cellMask = t.composite ? GrassCellMask(t.composite->grassCellVisibleBitmask) : m_cellMask.srv.Get();
         if (!cellMask) return;
         GrassConstants gc{};
-        gc.mipBiasRow = m_native.mipBiasRow;
+        gc.mipBiasIndex = m_native.mipBiasIndex;
         gc.brightnessScale = m_grassBrightness;
         gc.saturationScale = m_grassSaturation;
         gc.maxDistance = gs.maxDistance;
@@ -9900,7 +9906,8 @@ namespace snan::viewer
         gc.workgroupCount = gs.workgroupCount;
         gc.chunkCapacity = std::max(m_config.grassChunkCapacity, 1024u);
         // Only the private single-sample target with an exact pixel mapping can use center-sample bounds.
-        const bool centers = t.depthSrv == m_depthSrv.Get() && t.viewport.TopLeftX == 0 && t.viewport.TopLeftY == 0 &&
+        const bool centers = t.depthSrv == m_depthSrv.Get() && t.viewport.TopLeftX == std::floor(t.viewport.TopLeftX) &&
+            t.viewport.TopLeftY == std::floor(t.viewport.TopLeftY) &&
             t.viewport.Width == float(m_viewW) && t.viewport.Height == float(m_viewH);
         gc.hizValid = hizValid ? (1u | (m_grassYawBounds.srv ? 2u : 0u) | (centers ? 4u : 0u)) : 0u;
         // t13 belongs to the grass pass here. A missing field or optional allocation
@@ -9931,7 +9938,7 @@ namespace snan::viewer
         ID3D11Buffer* cbs[4] = { m_frameCb.Get(), nullptr, nullptr, m_grassCb.Get() };
         m_context->CSSetConstantBuffers(0, 4, cbs);
         ID3D11ShaderResourceView* srvs[9] = { m_grassInstances.srv.Get(), m_grassMeshes.srv.Get(), m_grassDescriptors.srv.Get(), m_grassYawBounds.srv.Get(), nullptr, nullptr,
-                                              nullptr, cellMask, m_hizSrvAll.Get() };
+                                              nullptr, cellMask, Hiz().srvAll.Get() };
         m_context->CSSetShaderResources(0, 9, srvs);
         ID3D11UnorderedAccessView* uavs[4] = { m_grassVisible.uav.Get(), m_grassStats.uav.Get(),
             m_grassArgs.uav.Get(), stableCards ? m_candidates.uav.Get() : nullptr };

@@ -53,6 +53,7 @@ struct SkyrimFrameSnapshot {
         return projMat._34 == 1.f && projMat._33 <= 0.f && projMat._33 > -.01f && projMat._43 > 0.f;
     }
     DirectX::XMFLOAT3 posAdjust{}, prevPosAdjust{};
+    std::uint32_t eyeIndex{}; // Skyrim VR draws the left eye first, then the right one in the same frame
     float viewNear{}, viewFar{};
     DirectX::XMFLOAT3 sunDir{}, sunColor{}, sunAmbient{}, directionalAmbient[3][2]{};
     DirectX::XMFLOAT4 directionalAmbientTransform[3]{}; // rotation rows with translation in w

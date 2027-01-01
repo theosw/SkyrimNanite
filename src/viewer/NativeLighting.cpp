@@ -6,6 +6,7 @@
 #pragma comment(lib, "windowsapp.lib")
 
 #include <algorithm>
+#include <cmath>
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
 #include <charconv>
@@ -171,8 +172,8 @@ namespace snan::viewer
     }
 
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
-        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings,
-        bool* outSnowCover, bool virtualTerrain, bool* usesPages)
+        const std::filesystem::path& host, UINT& mipBiasIndex, std::string* error, std::string* warnings,
+        bool* outSnowCover, bool virtualTerrain, bool* usesPages, bool stereo)
     {
         if (outSnowCover) *outSnowCover = false;
         if (usesPages) *usesPages = false;
@@ -203,6 +204,7 @@ namespace snan::viewer
         };
         auto enabled = [&](const char* name) { return !flag("\"Disable at Boot\"", name); };
         std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
+        if (stereo) macros.push_back({"VR", "1"});
         auto feature = [&](const char* key, const char* define, const char* file) -> bool {
             std::error_code ec;
             if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) {
@@ -348,7 +350,7 @@ namespace snan::viewer
             }
         }
         if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
-            frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
+            frame && std::string_view(frame->data(), frame->size()).contains(stereo ? "CameraView[2]" : "CameraView[1]"))
             macros.push_back({"SNAN_EYE_ARRAY", "1"});
         const auto snowCover = ReadFile(host / "SnowCover/SnowCover.hlsli");
         const std::string_view snowApi = snowCover ? std::string_view(snowCover->data(), snowCover->size()) : std::string_view{};
@@ -439,7 +441,7 @@ namespace snan::viewer
         if (outSnowCover) *outSnowCover = snowCoverIncluded;
         if (warnings) *warnings = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
 
-        // Locate MipBias in the installed b5. Its row differs across CS releases.
+        // Locate MipBias in the installed b5. Its place differs across CS releases and forks.
         ComPtr<ID3D11ShaderReflection> reflection;
         if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection))))
             return fail("cannot reflect installed shader layout");
@@ -465,8 +467,8 @@ namespace snan::viewer
                 D3D11_SHADER_VARIABLE_DESC v{};
                 cb->GetVariableByIndex(j)->GetDesc(&v);
                 const std::string_view varName(v.Name);
-                if (varName.ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
-                    mipBiasRow = v.StartOffset / 16;
+                if (varName.ends_with("MipBias") && v.Size == 4 && v.StartOffset < 37 * 16) {
+                    mipBiasIndex = v.StartOffset / 4;
                     matched = true;
                 } else if (varName.ends_with("DirectionalAmbient")) {
                     hasDirectionalAmbient = true;
@@ -475,7 +477,7 @@ namespace snan::viewer
         }
         if (!matched) {
             if (!hasDirectionalAmbient) return fail("unrecognized SharedData layout for grass");
-            mipBiasRow = UINT_MAX; // Older CS (e.g. 1.0.0) has no MipBias in b5; sample grass at 1.0x.
+            mipBiasIndex = UINT_MAX; // Older CS (e.g. 1.0.0) has no MipBias in b5; sample grass at 1.0x.
         }
         const auto* first = static_cast<const char*>(code->GetBufferPointer());
         return std::vector<char>(first, first + code->GetBufferSize());
@@ -484,10 +486,10 @@ namespace snan::viewer
     namespace community
     {
         std::optional<std::vector<char>> CompileLighting(const std::filesystem::path& directory,
-            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasRow, std::string* error,
+            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasIndex, std::string* error,
             bool* usesPages)
         {
-            return CompileCommunityLighting(directory, host, mipBiasRow, error, nullptr, nullptr, virtualTerrain, usesPages);
+            return CompileCommunityLighting(directory, host, mipBiasIndex, error, nullptr, nullptr, virtualTerrain, usesPages);
         }
     }
     namespace
@@ -535,7 +537,7 @@ namespace snan::viewer
 
     bool D3D11NaniteRenderer::LoadNativeLighting(const std::filesystem::path& directory,
                                                  const std::filesystem::path& hostShaders, std::string* outError,
-                                                 bool virtualTerrain)
+                                                 bool virtualTerrain, bool stereo)
     {
         if (outError) outError->clear();
         auto fail = [&](std::string why) {
@@ -548,12 +550,13 @@ namespace snan::viewer
         m_native.snowCoverActive = false;
         if (!m_device) return fail("no device");
         auto code = ReadFile(directory / "NativeLighting.cso");
+        if (stereo && code) return fail("NativeLighting.cso is built for one eye");
         m_native.combined = !code;
-        m_native.mipBiasRow = 36;
+        m_native.mipBiasIndex = 36 * 4 + 3;
         m_native.terrainPages = false;
         if (m_native.combined) {
-            code = CompileCommunityLighting(directory, hostShaders, m_native.mipBiasRow, outError, nullptr,
-                                            &m_native.snowCoverCompiled, virtualTerrain, &m_native.terrainPages);
+            code = CompileCommunityLighting(directory, hostShaders, m_native.mipBiasIndex, outError, nullptr,
+                                            &m_native.snowCoverCompiled, virtualTerrain, &m_native.terrainPages, stereo);
             if (!code) return false;
         } else {
             std::ifstream manifest(directory / "NativeLighting.txt");
@@ -654,6 +657,7 @@ namespace snan::viewer
         const bool snowReady = m_native.snowCoverCompiled && p.csSnowCover && in.textures[38] && in.textures[44];
         c.snowCoverFlags = snowReady ? 1u : 0u;
         m_native.snowCoverActive = snowReady;
+        c.eyeIndex = p.eyeIndex;
         // The full range, so nothing from the geometry pass aliases a slot the installed shader reads.
         ID3D11ShaderResourceView* views[128]{};
         for (std::size_t i = 17; i < in.textures.size(); ++i) views[i] = in.textures[i].Get();
@@ -702,8 +706,8 @@ namespace snan::viewer
         m_context->VSSetShader(nullptr, nullptr, 0);
         m_context->PSSetShader(nullptr, nullptr, 0);
         UpdateHostDepthCopy(p);
-        m_native.viewProjRel = viewProjRelRevZ;
-        m_native.resolved = true;
+        m_native.views[m_native.eye].viewProjRel = viewProjRelRevZ;
+        m_native.views[m_native.eye].resolved = true;
     }
 
     void D3D11NaniteRenderer::UpdateHostDepthCopy(const ExternalRenderParams& p)
@@ -772,7 +776,9 @@ namespace snan::viewer
         m_context->CSSetShaderResources(0, 2, views);
         m_context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         m_context->CSSetShader(shader, nullptr, 0);
-        m_context->Dispatch((static_cast<UINT>(p.viewport.Width) + 7) / 8, (static_cast<UINT>(p.viewport.Height) + 7) / 8, 1);
+        // Thread ids are pixels of the whole target. Outside this view the private depth is empty.
+        const auto groups = [](float origin, float size) { return (static_cast<UINT>(std::ceil(origin + size)) + 7) / 8; };
+        m_context->Dispatch(groups(p.viewport.TopLeftX, p.viewport.Width), groups(p.viewport.TopLeftY, p.viewport.Height), 1);
         ID3D11ShaderResourceView* noViews[2]{};
         ID3D11UnorderedAccessView* noUavs[2]{};
         m_context->CSSetShaderResources(0, 2, noViews);
@@ -782,18 +788,19 @@ namespace snan::viewer
 
     bool D3D11NaniteRenderer::RenderOverlays(const ExternalRenderParams& later)
     {
-        if (!std::exchange(m_native.resolved, false) || !later.mainRTV || !later.skyrimDSV) return false;
+        auto& drawn = m_native.views[later.eyeIndex];
+        if (!std::exchange(drawn.resolved, false) || !later.mainRTV || !later.skyrimDSV) return false;
         // This stage can find no viewport bound and work one out from the render scale instead. The depth it tests
         // against comes from the native pass, and one row of difference would stretch grass and effects against it.
         auto p = later;
-        p.viewport.TopLeftX = m_native.viewport.TopLeftX;
-        p.viewport.TopLeftY = m_native.viewport.TopLeftY;
-        p.viewport.Width = m_native.viewport.Width;
-        p.viewport.Height = m_native.viewport.Height;
+        p.viewport.TopLeftX = drawn.viewport.TopLeftX;
+        p.viewport.TopLeftY = drawn.viewport.TopLeftY;
+        p.viewport.Width = drawn.viewport.Width;
+        p.viewport.Height = drawn.viewport.Height;
         // Reflections reuse the frame constants, so restore the ones this depth buffer was drawn with.
-        m_frame = m_native.frame;
-        m_viewW = m_native.viewW;
-        m_viewH = m_native.viewH;
+        m_frame = drawn.frame;
+        m_viewW = drawn.width;
+        m_viewH = drawn.height;
         SetFrameFog(p);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(m_context->Map(m_frameCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
@@ -809,16 +816,17 @@ namespace snan::viewer
         t.depthSrv = m_depthSrv.Get();
         t.depthState = m_dsReverse.Get();
         t.gbuffer = true;
-        t.frontCCW = m_lastFrontCCW;
+        t.frontCCW = drawn.frontCCW;
         t.composite = &p;
-        t.compositeViewProj = m_native.viewProjRel;
-        if (m_native.grass && p.enableGrass) {
+        t.compositeViewProj = drawn.viewProjRel;
+        // The private depth only holds the last eye. In VR the combined resolve has drawn the grass already.
+        if (drawn.grass && p.enableGrass && !m_native.eye) {
             const float lit[4]{0, 0, 0, 1}, zero[4]{};
             m_context->ClearRenderTargetView(t.rtvs[0], lit);
             m_context->ClearRenderTargetView(t.rtvs[1], zero);
             ID3D11ShaderResourceView* lightMap = m_frame.hasDistantSun ? m_distantSun.srv.Get() : nullptr;
             m_context->PSSetShaderResources(7, 1, &lightMap);
-            DrawGrassPass(t, m_prevHiZValid);
+            DrawGrassPass(t, Hiz().valid);
             lightMap = nullptr;
             m_context->PSSetShaderResources(7, 1, &lightMap);
             m_native.overlays = true; // grass is the only surface with zero alpha

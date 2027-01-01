@@ -62,9 +62,14 @@ void Message(SKSE::MessagingInterface::Message* message) {
 profiles::Version Plain(const REL::Version& v) {
     return {v.major(), v.minor(), v.patch(), v.build()};
 }
+#ifdef ENABLE_SKYRIM_VR
+constexpr bool kVrBuild = true;
+#else
+constexpr bool kVrBuild = false;
+#endif
 // Query and Load both check SKSE's packed runtime. AE loaders can go straight to Load.
 bool Supported(const REL::Version& skse) {
-    return profiles::FindSkse(Plain(skse)) != nullptr;
+    return profiles::FindSkse(Plain(skse), kVrBuild) != nullptr;
 }
 } // namespace
 
@@ -113,7 +118,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
     // The executable's own version selects the Address Library file and every hook site. It must name the
     // same profile as SKSE's version, so a GOG executable never gets Steam sites or the other way round.
     const auto file = REL::Module::get().version();
-    const auto* profile = profiles::Admit(Plain(skse->RuntimeVersion()), Plain(file));
+    const auto* profile = profiles::Admit(Plain(skse->RuntimeVersion()), Plain(file), kVrBuild);
     if (!profile) {
         spdlog::error("SKSE reports {} but SkyrimSE.exe is {}. Install SKSE64 for this game version and store.",
                       skse->RuntimeVersion().string("."), file.string("."));

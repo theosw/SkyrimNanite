@@ -1,6 +1,7 @@
 #include "ProfileSources.h"
 #include "ProfileFileInfo.h"
 #include "BinaryFile.h"
+#include "core/Parallel.h"
 #include "world/Mo2Profile.h"
 #include <algorithm>
 #include <array>
@@ -239,30 +240,12 @@ void visitFiles(size_t n, std::stop_token stop, const auto& visit) {
     constexpr size_t limit = 12;
     const auto hw = std::max<size_t>(1, std::thread::hardware_concurrency());
     const auto workers = std::clamp<size_t>(std::min<size_t>(hw, (n + 127) / 128), 1, limit);
-    std::array<std::exception_ptr, limit> errors{};
-    const auto block = [&](size_t lane) {
-        try {
-            for (auto i = n * lane / workers, end = n * (lane + 1) / workers; i < end; ++i) {
-                if (stop.stop_requested()) return;
-                visit(i, lane);
-            }
-        } catch (...) {
-            errors[lane] = std::current_exception();
+    ParallelFor(workers, unsigned(workers), [&](size_t lane) {
+        for (auto i = n * lane / workers, end = n * (lane + 1) / workers; i < end; ++i) {
+            if (stop.stop_requested()) return;
+            visit(i, lane);
         }
-    };
-    {
-        std::array<std::jthread, limit - 1> threads;
-        for (size_t lane = 1; lane < workers; ++lane) {
-            try {
-                threads[lane - 1] = std::jthread(block, lane);
-            } catch (const std::system_error&) {
-                block(lane);
-            }
-        }
-        block(0);
-    }
-    for (const auto& error : errors)
-        if (error) std::rethrow_exception(error);
+    });
 }
 
 Entry mountedAsset(const world::VirtualFileSystem& vfs, const std::string& path) {

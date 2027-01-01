@@ -112,6 +112,7 @@ struct EnbFrame {
 
 struct Config {
     bool enabled = true;
+    bool stereo = false; // Skyrim VR, not a setting
     bool suppressVanillaObjectLOD = true;
     bool suppressVanillaTreeLOD = true;
     // Guard BGSDistantObjectBlock::{Attach,Prepare,Detach} against null blocks returned by corrupt .bto / BSA cache reads.
@@ -283,6 +284,34 @@ struct Config {
         naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
         activeCellWhitelist = false;
         activeCellWhitelistCensus = false;
+        captureFrame = 0;
+        captureSceneColor = false;
+        captureImageStages = ImageTraceMode::Off;
+        ribbonProbe = RibbonProbe::Off;
+    }
+    // Skyrim VR draws each frame for two eyes. Everything here knows only one camera, or belongs to a pass that VR never runs.
+    void RestrictToStereoSurfaces() noexcept {
+        stereo = true;
+        freezeHandoffOnLoad = activeCellWhitelistAllowTwoSided = false;
+        softwareRaster = softwareRasterMasked = forceSm5Raster = unifiedVisBuffer = streamedMaterials = false;
+        gpuBvhCull = sceneDepthHiZ = debugSplitSweep = false;
+        naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
+        activeCellWhitelist = activeCellWhitelistCensus = activeCellWhitelistAllowEnvMap = false;
+        shadowBatchIncludeAlphaTest = terrainShadows = false;
+        menuKey = compactMenuKey = {};
+        prewarmBeforeSuppression = predictiveStreaming = false;
+        distantRenderScale = 1.f;
+        repairWaterHorizon = matchImageFog = false;
+        preserveNativeDepthTies = false;
+        enableWaterReflections = false;
+        reuseDistantGrass = false;
+        smoothCellHandoff = shadowRangeHandoff = false;
+        groundShadows = distantSunShadows = shadowOverlap = landSurface = false;
+        enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
+        enbLighting = enbShading = false;
+        worldMap = false;
+        virtualTerrain = activeCellStaticNanite = false;
+        debugMode = 0;
         captureFrame = 0;
         captureSceneColor = false;
         captureImageStages = ImageTraceMode::Off;
