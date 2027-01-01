@@ -57,7 +57,7 @@ HIGH_DETAIL = {
     "OpaqueDetail": "2", "GrassMaxDistance": "47000",
 }
 REQUIRED_SHADERS = (
-    "HiZBuildCS.hlsl", "NaniteCommon.hlsli", "NaniteComposite.hlsl",
+    "HiZBuildCS.hlsl", "StereoCommon.hlsli", "NaniteCommon.hlsli", "NaniteComposite.hlsl",
     "NaniteCullCS.hlsl", "NaniteBvhCullCS.hlsl", "NaniteDiffuse.hlsli", "NaniteDraw.hlsl",
     "NaniteSwRasterCS.hlsl", "NvAtomic64.hlsli", "NaniteVisResolve.hlsl",
     "NaniteVisCommon.hlsli", "NaniteVisWrite.hlsl", "NaniteVisTileClassifyCS.hlsl", "NaniteVisBinResolve.hlsl",

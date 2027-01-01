@@ -91,7 +91,7 @@ cbuffer GrassCB : register(b3)
     float  GrassFullDistance; // 0 keeps every plant at any distance
     float  GrassThinPixels;   // plants with a smaller radius on screen use the thinned draw
     uint   GrassLeavingCount;
-    uint   GrassMipBiasRow;
+    uint   GrassMipBiasIndex;
     uint4  GrassLeaving[8];   // cell << 16 | share of its plants still drawn
     float  GrassBrightnessScale;
     float  GrassSaturationScale;
@@ -750,8 +750,8 @@ GrassMaterialOut PSGrassMaterial(GrassVSOut input, bool frontFace : SV_IsFrontFa
 {
     const uint slice = input.mat.x & 0xffffu;
     // Blades darken with every mip, so the level must be the one native grass reads.
-    // Older CS releases (e.g. 1.0.0) have no MipBias in b5 and pass GrassMipBiasRow >= 37.
-    const float mipScale = GrassMipBiasRow < 37u ? exp2(HostShared[GrassMipBiasRow].w) : 1.0f;
+    // Older CS releases (e.g. 1.0.0) have no MipBias in b5 and pass GrassMipBiasIndex >= 148.
+    const float mipScale = GrassMipBiasIndex < 148u ? exp2(HostShared[GrassMipBiasIndex >> 2][GrassMipBiasIndex & 3]) : 1.0f;
     const float4 texel = SampleDiffuseAtlas(input.uv, slice, mipScale);
     const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (tex.a < asfloat(input.mat.y)) discard;

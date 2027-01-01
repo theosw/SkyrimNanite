@@ -42,6 +42,7 @@
 #include "GroundFade.h"
 #include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
+#include "VrStereo.h"
 #include "WaterReflection.h"
 #include "WorldMapPolicy.h"
 #include <RE/M/MapMenu.h>
@@ -118,8 +119,15 @@ class NullTelemetryBackend final : public IRuntimeNaniteBackend {
     }
 };
 
+// Pinned CommonLibSSE-NG reads 0x128 even on VR. Upstream CommonLibVR confirms
+// firstPerson is at 0x150 on Skyrim VR 1.4.15.
+const Accumulator::RUNTIME_FLAGS& Flags(const Accumulator& accumulator) {
+    constexpr auto kFlagsOffsetVR = 0x150;
+    return REL::RelocateMember<Accumulator::RUNTIME_FLAGS>(&accumulator, 0x128, kFlagsOffsetVR);
+}
+
 using BeginFn = void (*)(Renderer*, std::uint32_t);
-using EndFn = void (*)(Renderer*);
+using EndFn = void (*)(Renderer*, std::uint32_t); // Only VR reads the second argument
 using PresentFn = std::uintptr_t (*)(std::uint32_t);
 using DrawFn = void (*)(RE::BSRenderPass*, std::uint32_t, bool, std::uint32_t);
 using FinishFn = void (*)(Accumulator*, std::uint32_t);
@@ -1099,7 +1107,8 @@ std::atomic<bool> loadingMenuOpen{};
 bool FrameOwner() {
     if (!lateReady.load()) return false;
     const auto* main = RE::Main::GetSingleton();
-    return diagnostics::OwnsFrame(GetCurrentThreadId(), main ? main->threadID : 0, startupThread);
+    // A build with VR moves CommonLib's own main->threadID.
+    return diagnostics::OwnsFrame(GetCurrentThreadId(), main ? REL::RelocateMember<std::uint32_t>(main, 0x28, 0x20) : 0, startupThread);
 }
 bool Transitioning() {
     return parentLoadPending.load() || resetPending.load() || loadingMenuOpen.load();
@@ -1225,6 +1234,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
 
 void ReadConfig(bool reloadExternalPresets = false) {
     if (auto config = Config::Load(runtime.startup.ini, runtime.startup.own, runtime.startup.environment)) {
+        if (REL::Module::IsVR()) config->RestrictToStereoSurfaces();
         if (!runtime.passive.has_value()) {
             runtime.passive = config->benchmarkReferenceOnly;
             runtime.activeAtStart = config->activeCellStaticNanite;
@@ -1335,7 +1345,7 @@ void ToggleRenderer() {
     runtime.photoMode.Reset();
     spdlog::info("[Hotkey] frame {} renderer -> {}", runtime.frameNumber,
                  runtime.settings.enabled ? "enabled" : "disabled");
-    RE::SendHUDMessage::ShowHUDMessage(runtime.settings.enabled ? "SkyrimNanite enabled - see Photo mode for status"
+    RE::SendHUDMessage::ShowHUDMessage(runtime.settings.enabled ? runtime.settings.stereo ? "SkyrimNanite enabled" : "SkyrimNanite enabled - see Photo mode for status"
                                                                 : "SkyrimNanite disabled");
 }
 // Writes the player's choices next to the builds, outside the mod folders, and applies them.
@@ -1544,6 +1554,8 @@ bool PollHotkeys() {
             if (i == 0) {
                 // Without modifiers only if the INI asks for it. The chord is ToggleKey above.
                 if (!chord) ToggleRenderer();
+            } else if (runtime.settings.stereo && i != 2) {
+                // Debug views and photo mode draw one image across both eyes.
             } else if (i == 1) {
                 runtime.settings.debugMode = (runtime.settings.debugMode + 1) % Config::debugModeCount;
                 freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
@@ -1773,6 +1785,7 @@ void FailWorldMap(const char* reason, bool immediate = false) {
 
 WorldMapContext InspectWorldMap(bool inactive, bool loading) {
     WorldMapContext out;
+    if (REL::Module::IsVR()) return out;
     auto* ui = RE::UI::GetSingleton();
     auto* mgr = Manager::GetActiveManager();
     if (!ui || !ui->IsMenuOpen(RE::MapMenu::MENU_NAME)) {
@@ -3789,7 +3802,7 @@ void Begin(Renderer* renderer, std::uint32_t window) {
         return;
     if (runtime.endInstalled && frameDepth++ != 0)
         return;
-    if (window == 0) {
+    if (window == 0 || REL::Module::IsVR()) { // VR begins once per frame
         if (!runtime.endInstalled)
             ++runtime.frameNumber;
         PrepareFrame();
@@ -3820,7 +3833,7 @@ bool CloseFrame() {
         PrepareFrame();
     return true;
 }
-void End(Renderer* renderer) {
+void End(Renderer* renderer, std::uint32_t vrFlag) {
     const bool outerClosed = CloseFrame();
     if (outerClosed) {
         Progress(Phase::End);
@@ -3829,7 +3842,7 @@ void End(Renderer* renderer) {
     {
         const HitchScope end(FrameHitch::Part::End);
         if (auto original = origEnd.load())
-            original(renderer);
+            original(renderer, vrFlag);
     }
     if (outerClosed) Progress(Phase::Between);
     if (outerClosed && frameHitch.Active())
@@ -4223,7 +4236,7 @@ bool ProbeRibbonDraw(RE::BSRenderPass& pass, std::uint32_t technique, UINT& samp
         return false;
     auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
     auto* mgr = Manager::GetActiveManager();
-    if (!acc || acc->GetRuntimeData().renderMode != Mode::kNormal || acc->GetRuntimeFlags().firstPerson ||
+    if (!acc || acc->GetRuntimeData().renderMode != Mode::kNormal || Flags(*acc).firstPerson ||
         (mgr && mgr->mapMode))
         return false;
     const char* name = pass.geometry->name.c_str();
@@ -4266,6 +4279,13 @@ bool ProbeRibbonDraw(RE::BSRenderPass& pass, std::uint32_t technique, UINT& samp
 constexpr std::uint32_t kHorizonTechnique = 0x5C006076u;
 static_assert(static_cast<unsigned>(RE::BSShader::Type::ImageSpace) == 5);
 
+bool IsImageFogPass(const RE::BSRenderPass* pass) {
+    if (!pass || !pass->shader || pass->shader->shaderType.get() != RE::BSShader::Type::ImageSpace) return false;
+    const std::string_view fxp = pass->shader->fxpFilename ? pass->shader->fxpFilename : "";
+    return fxp.starts_with("ISSAOComposite") && fxp.ends_with("Fog");
+}
+std::uint64_t stereoFogFrame = UINT64_MAX;
+
 bool IsHorizonImagePass(const RE::BSRenderPass* pass) {
     if (!pass || currentCascade || tlsShadow || !pass->shader || !pass->geometry || resetPending.load())
         return false;
@@ -4278,7 +4298,7 @@ bool IsHorizonImagePass(const RE::BSRenderPass* pass) {
     auto* mgr = Manager::GetActiveManager();
     auto* water = RE::TESWaterSystem::GetSingleton();
     const bool normal = acc && acc->GetRuntimeData().renderMode == Mode::kNormal &&
-                        !acc->GetRuntimeFlags().firstPerson && (!mgr || !mgr->mapMode);
+                        !Flags(*acc).firstPerson && (!mgr || !mgr->mapMode);
     const bool dry = water && !water->playerUnderwater && !water->partiallyUnderwater;
     if (water && !dry) {
         verifiedFog = {};
@@ -4472,6 +4492,17 @@ void RepairAfterImagePass(const WaterHorizonPass& pass) {
     }
 }
 
+const auto& TargetSlots(const RE::BSGraphics::RendererShadowState& shadow) {
+    return REL::Module::IsVR() ? shadow.GetVRRuntimeData().renderTargets : shadow.GetRuntimeData().renderTargets;
+}
+
+// Skyrim VR draws water reflections as normal world passes into the sides of a cube. The index is -1 for any other target.
+bool DrawsReflectionSide() {
+    if (!REL::Module::IsVR()) return false;
+    const auto* shadow = RE::BSGraphics::RendererShadowState::GetSingleton();
+    return shadow && shadow->GetVRRuntimeData().cubeMapRenderTarget != ~0u;
+}
+
 // The late composite runs after the world viewport has been reset. Observe
 // a native lighting draw while the live MRTs are still attached. Each
 // Finish has its own scope, including recursive accumulators.
@@ -4493,7 +4524,7 @@ struct WorldObservation {
         if (hints >= 4)
             return false;
         using RT = RE::RENDER_TARGETS;
-        auto& slots = shadow->GetRuntimeData().renderTargets;
+        auto& slots = TargetSlots(*shadow);
         for (unsigned i = 1; i < 4; ++i) {
             if (slots[i] == RT::kNORMAL_TAAMASK_SSRMASK || slots[i] == RT::kNORMAL_TAAMASK_SSRMASK_SWAP) {
                 ++hints;
@@ -4504,6 +4535,28 @@ struct WorldObservation {
     }
 
     bool Observe() {
+        const bool complete = ObserveDevice();
+        if (!targets.main && REL::Module::IsVR()) ObserveEngine();
+        return complete;
+    }
+
+    // In VR the device can lag behind the state that the engine keeps.
+    void ObserveEngine() {
+        auto& state = shadow->GetVRRuntimeData();
+        const auto& v = state.viewPort;
+        if (state.renderTargets[0] != RE::RENDER_TARGETS::kMAIN || state.depthStencil != RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN ||
+            v.topLeftX != 0 || v.topLeftY != 0 || v.minDepth != 0 || !WorldDrawTargets::SupportedDepth(v.maxDepth) ||
+            v.width < 1 || v.height < 1)
+            return;
+        const auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+        const auto& depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+        targets = {reinterpret_cast<ID3D11RenderTargetView*>(main.RTV), nullptr,
+                   reinterpret_cast<ID3D11DepthStencilView*>(depth.views[0]),
+                   {0.f, 0.f, v.width, v.height, v.minDepth, v.maxDepth},
+                   state.cameraData.getEye(0).viewProjMat, runtime.frameNumber, forwardNormal};
+    }
+
+    bool ObserveDevice() {
         using RT = RE::RENDER_TARGETS;
         auto& textures = renderer->GetRuntimeData().renderTargets;
         auto view = [&](auto id) { return reinterpret_cast<ID3D11RenderTargetView*>(textures[id].RTV); };
@@ -4547,8 +4600,9 @@ struct WorldObservation {
                 normal = bound[i];
             }
         }
-        auto& camera = shadow->GetRuntimeData().cameraData;
-        targets = {bound[0], normal, primary, vp, camera.getEye(0).viewProjMat, runtime.frameNumber, forwardNormal};
+        const auto& camera = REL::Module::IsVR() ? shadow->GetVRRuntimeData().cameraData.getEye(0)
+                                                 : shadow->GetRuntimeData().cameraData.getEye(0);
+        targets = {bound[0], normal, primary, vp, camera.viewProjMat, runtime.frameNumber, forwardNormal};
         return normal || !regular || !swapped || regular == swapped;
     }
 };
@@ -4601,7 +4655,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         pass->geometry && !resetPending.load(std::memory_order_relaxed) &&
         !parentLoadPending.load(std::memory_order_relaxed)) {
         auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-        const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+        const bool fp = acc && Flags(*acc).firstPerson;
         const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
         const bool suppressMode = acc && !fp && photo::ShouldSuppressHandoffRenderMode(mode);
         const auto bit = 1ull << (mode < 63u ? mode : 63u);
@@ -4627,7 +4681,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
         pass->geometry && !resetPending.load(std::memory_order_relaxed) &&
         !parentLoadPending.load(std::memory_order_relaxed)) {
         auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-        const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+        const bool fp = acc && Flags(*acc).firstPerson;
         const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
         if (acc && !fp && photo::ShouldSuppressHandoffRenderMode(mode)) {
             auto* mgr = Manager::GetActiveManager();
@@ -4678,6 +4732,8 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
                 runtime.backend->OnShadowInstanceEvicted(evicted);
         }
     }
+    if (runtime.settings.stereo && IsImageFogPass(pass) && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
+        stereoFogFrame = runtime.frameNumber;
     const auto mask = drawFilter.load(std::memory_order_relaxed);
     if (mask && pass) {
         const auto* objRoot = runtime.lodObjectRoot.load(std::memory_order_relaxed);
@@ -4692,10 +4748,11 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             if (acc && (!inMap || (mask & mapAllow) != 0u)) {
                 const auto mode = acc->GetRuntimeData().renderMode;
                 const auto rawMode = static_cast<std::uint32_t>(mode);
-                const bool fp = acc->GetRuntimeFlags().firstPerson;
+                const bool fp = Flags(*acc).firstPerson;
+                const bool side = DrawsReflectionSide();
                 const bool suppressMode = inMap
                     ? ShouldSuppressWorldMapDraw(mask, kind, mapAllow, inMap, fp, rawMode)
-                    : ((!fp && photo::ShouldSuppressHandoffRenderMode(rawMode)) ||
+                    : ((!fp && !side && photo::ShouldSuppressHandoffRenderMode(rawMode)) ||
                        (!fp && mode == Mode::kWaterReflectionPass &&
                         runtime.reflectionFilterEnabled.load(std::memory_order_relaxed) &&
                         !resetPending.load(std::memory_order_relaxed) &&
@@ -4707,7 +4764,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
                         spdlog::info("[WorldMap] first seen map LOD draw mode=0x{:02X} kind={} suppressed={} tech=0x{:X}",
                                      rawMode, kind == trees ? "tree" : "object", suppressMode, technique);
                     }
-                } else if ((runtime.lodLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
+                } else if (!side && (runtime.lodLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
                            (runtime.lodLoggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
                     spdlog::info("[Suppress] first seen LOD draw mode=0x{:02X} kind={} suppressed={}",
                                  rawMode, kind == trees ? "tree" : "object", suppressMode);
@@ -4794,7 +4851,7 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             runtime.ClearSnowCoverSrvs();
         if (whitelist_census::sampling && pass && pass->geometry) {
             auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-            const bool fp = acc && acc->GetRuntimeFlags().firstPerson;
+            const bool fp = acc && Flags(*acc).firstPerson;
             const auto mode = acc ? static_cast<std::uint32_t>(acc->GetRuntimeData().renderMode) : 0xFFFFFFFFu;
             const auto t0 = std::chrono::steady_clock::now();
             original(pass, technique, alphaTest, flags);
@@ -4823,7 +4880,7 @@ __declspec(noinline) void DrawCandidate(RE::BSRenderPass* pass, std::uint32_t te
         return Draw(pass, technique, alphaTest, flags);
     }
     auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-    if (!acc || acc->GetRuntimeFlags().firstPerson || unsigned(acc->GetRuntimeData().renderMode) || Transitioning())
+    if (!acc || Flags(*acc).firstPerson || unsigned(acc->GetRuntimeData().renderMode) || Transitioning())
         return Draw(pass, technique, alphaTest, flags);
     activecell::Scope scope(pass, {}, technique);
     Draw(pass, technique, alphaTest, flags);
@@ -4834,7 +4891,7 @@ __declspec(noinline) void DrawCensus(RE::BSRenderPass* pass, std::uint32_t techn
     activecell::Owner owner{};
     if (!Transitioning() && pass && pass->geometry) {
         auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-        if (acc && !acc->GetRuntimeFlags().firstPerson) {
+        if (acc && !Flags(*acc).firstPerson) {
             const auto mode = static_cast<unsigned>(acc->GetRuntimeData().renderMode);
             owner = census::Observe(*pass, alphaTest, mode);
         }
@@ -4880,9 +4937,11 @@ static_assert(offsetof(CameraStateMirror, currentPosAdjust) == 0x26C);
 static_assert(offsetof(CameraStateMirror, previousPosAdjust) == 0x278);
 static_assert(offsetof(CameraStateMirror, useJitter) == 0x284);
 static_assert(sizeof(CameraStateMirror) == 0x290);
+#ifndef ENABLE_SKYRIM_VR // CommonLib hides these members in a build for both layouts
 static_assert(sizeof(RE::BSGraphics::CameraStateData) == sizeof(CameraStateMirror));
 static_assert(offsetof(RE::BSGraphics::CameraStateData, camViewData) == 0x10);
 static_assert(offsetof(RE::BSGraphics::CameraStateData, posAdjust) == 0x260);
+#endif
 
 struct ResolvedCamera {
     DirectX::XMFLOAT4X4 viewMat{}, projMat{}, viewProj{}, viewProjUnjittered{}, prevViewProjUnjittered{};
@@ -4896,6 +4955,26 @@ struct ShadowCamera {
     RE::BSGraphics::ViewData view{};
     RE::NiPoint3 posAdjust{}, prevPosAdjust{};
     bool valid{};
+};
+// The same for both eyes of Skyrim VR. The viewport covers both halves.
+struct ShadowEyes {
+    std::array<ShadowCamera, 2> eye;
+    float viewNear{}, viewFar{};
+    D3D11_VIEWPORT viewport{};
+    static ShadowEyes Read(RE::BSGraphics::RendererShadowState& shadow) {
+        auto& d = shadow.GetVRRuntimeData();
+        ShadowEyes eyes;
+        for (unsigned i = 0; i < 2; ++i)
+            eyes.eye[i] = {d.cameraData.getEye(i), d.posAdjust.getEye(i), d.previousPosAdjust.getEye(i), true};
+        eyes.viewNear = d.viewNear, eyes.viewFar = d.viewFar;
+        const auto& v = d.viewPort;
+        eyes.viewport = {v.topLeftX, v.topLeftY, v.width, v.height, v.minDepth, v.maxDepth};
+        return eyes;
+    }
+    const char* Problem(const RE::NiPoint3& worldCamera) const {
+        const auto camera = [](const ShadowCamera& c) { return vr::EyeCamera{c.view.viewMat, c.view.projMat, Vector(c.posAdjust)}; };
+        return vr::Problem(camera(eye[0]), camera(eye[1]), Vector(worldCamera));
+    }
 };
 
 DirectX::XMFLOAT3 EyeRel(const DirectX::XMFLOAT4X4& viewProj) {
@@ -4923,6 +5002,7 @@ ResolvedCamera FromView(const RE::BSGraphics::ViewData& v, const RE::NiPoint3& p
     return c;
 }
 std::span<const CameraStateMirror> CameraCache(RE::BSGraphics::State* state) {
+    if (REL::Module::IsVR()) return {}; // ShadowEyes has both cameras
     auto& cache = state->GetRuntimeData().cameraDataCacheA;
     if (cache.empty() || cache.size() > 64)
         return {};
@@ -5153,6 +5233,7 @@ struct EarlyPass {
     Accumulator* owner{};
     const WorldDrawTargets* targets{};
     const ShadowCamera* camera{};
+    const ShadowEyes* eyes{};
     bool drawn{};
     bool complete{};
     // Why the installed lighting did not get our surfaces. Without the call at its end the pass is unknown.
@@ -5171,10 +5252,11 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
                                      RT::kINDIRECT_DOWNSCALED, RT::kRAWINDIRECT, RT::kRAWINDIRECT_PREVIOUS,
                                      RT::kRAWINDIRECT_PREVIOUS_DOWNSCALED};
     auto& textures = renderer.GetRuntimeData().renderTargets;
-    const auto& slots = shadow.GetRuntimeData().renderTargets;
+    const auto& slots = TargetSlots(shadow);
     for (std::size_t i = 0; i < std::size(layout); ++i) {
         const auto actual = static_cast<std::uint32_t>(slots[i]);
-        if (i == 1 && actual == static_cast<std::uint32_t>(RT::kNONE)) {
+        // Skyrim VR has other passes without a second target.
+        if (i == 1 && !REL::Module::IsVR() && actual == static_cast<std::uint32_t>(RT::kNONE)) {
             in.targets[1] = nullptr;
             continue;
         }
@@ -5244,7 +5326,7 @@ void ReportSession(const RE::TESWorldSpace& world) {
         diagnostics::Session session;
         const auto version = REL::Module::get().version();
         const auto& profile = runtime.startup.gameProfile;
-        session.runtime = version.string(".") + (version.minor() == 5 ? " (SE)" : " (AE)");
+        session.runtime = version.string(".") + (REL::Module::IsVR() ? " (VR)" : version.minor() == 5 ? " (SE)" : " (AE)");
         session.runtime += profile.store == profiles::Store::GOG ? " GOG" : " Steam";
         if (profile.IsExperimental()) session.runtime += " experimental";
         session.raster = runtime.backend->RasterMode();
@@ -5276,9 +5358,55 @@ bool UsesOwnPicture() {
            runtime.settings.ribbonProbe != RibbonProbe::Off;
 }
 
+void UseEye(SkyrimFrameSnapshot& f, const ShadowEyes& eyes, unsigned index) {
+    const auto& e = eyes.eye[index];
+    f.eyeIndex = index;
+    f.viewMat = e.view.viewMat;
+    f.projMat = e.view.projMat;
+    f.viewProjMat = e.view.viewProjMat;
+    f.viewProjUnjittered = e.view.viewProjMatrixUnjittered;
+    f.prevViewProjUnjittered = e.view.previousViewProjMatrixUnjittered;
+    f.posAdjust = Vector(e.posAdjust);
+    f.prevPosAdjust = Vector(e.prevPosAdjust);
+}
+template <class Draw> void ForEachEye(SkyrimFrameSnapshot& f, const ShadowEyes& eyes, Draw&& draw) {
+    const auto whole = f.viewport;
+    for (unsigned i = 0; i < 2; ++i) {
+        UseEye(f, eyes, i);
+        f.viewport = vr::HalfOf(whole, i);
+        draw();
+    }
+    f.viewport = whole;
+}
+// The settings window stays closed in Skyrim VR, so a saved INI applies by itself.
+void WatchConfig() {
+    if (runtime.frameNumber % 60) return;
+    using Times = std::array<std::filesystem::file_time_type, 2>;
+    static std::optional<Times> seen;
+    std::error_code ec;
+    const Times now{std::filesystem::last_write_time(runtime.startup.ini, ec),
+                    std::filesystem::last_write_time(CustomIni(runtime.startup.ini), ec)};
+    if (std::exchange(seen, now).value_or(now) == now) return;
+    ReadConfig();
+    spdlog::info("[VR] frame {} INI reloaded, enabled={}", runtime.frameNumber, runtime.settings.enabled);
+    spdlog::default_logger()->flush();
+}
+void FinishEyes(const EarlyPass& early, const WorldDrawTargets& observed) {
+    if (!runtime.settings.enabled || !runtime.exteriorFrame || runtime.stopped || Transitioning() ||
+        !runtime.backend->IsDatasetReady())
+        return;
+    if (early.drawn) {
+        runtime.mainPassReady = true;
+        runtime.worldPass.Confirm(runtime.frameNumber);
+        if (std::exchange(runtime.firstGridDraw, false)) runtime.gridStart = {};
+    } else if (observed.main) {
+        runtime.lighting.Missed(runtime.frameNumber, early.missed);
+    }
+}
+
 void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observed,
               const ShadowCamera& preFinishShadow, MainStage stage = MainStage::Complete,
-              LightingFallback::Reason missed = LightingFallback::Reason::None) {
+              LightingFallback::Reason missed = LightingFallback::Reason::None, const ShadowEyes* eyes = nullptr) {
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() || !runtime.haveDevice ||
         runtime.stopped || Transitioning())
         return;
@@ -5318,6 +5446,11 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     auto& rd = renderer->GetRuntimeData();
     if (reinterpret_cast<ID3D11DeviceContext*>(rd.context) != runtime.context.Get())
         return;
+    if (eyes && stage == MainStage::Surfaces && TargetSlots(*shadow)[0] != RE::RENDER_TARGETS::kMAIN) {
+        // Skyrim VR first finishes a small pass without the world's targets.
+        if (earlyPass) earlyPass->missed = LightingFallback::Reason::Pass;
+        return;
+    }
     SkyrimFrameSnapshot f;
     f.isWorldMap = worldMapPass;
     f.settings = runtime.FrameSettings();
@@ -5439,10 +5572,14 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     UINT viewportCount = 1;
     f.context->RSGetViewports(&viewportCount, &f.viewport);
     f.boundViewportCount = viewportCount;
+    if (eyes) {
+        f.viewport = observed.main ? observed.viewport : eyes->viewport;
+        viewportCount = 1;
+    }
     if (!reflection) {
         // Reject auxiliary/cubemap kNormal passes (e.g. CS/ENB dynamic cubemaps) before camera resolution and
         // CaptureNativeLighting so they never overwrite kMAIN, pollute camera logs, or trip WorldMap/NativeLighting fallbacks.
-        const bool wrongTarget = (f.passRTV && f.passRTV != f.mainRTV) || (f.passDSV && f.passDSV != f.mainDSV);
+        const bool wrongTarget = !eyes && ((f.passRTV && f.passRTV != f.mainRTV) || (f.passDSV && f.passDSV != f.mainDSV));
         const bool tinyViewport = viewportCount > 0 && surface.IsSmallView(f.viewport, f.drsScaleX, f.drsScaleY);
         if (wrongTarget || tinyViewport) {
             if (runtime.settings.enabled) {
@@ -5457,8 +5594,8 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         }
     }
     auto& data = shadow->GetRuntimeData();
-    f.viewNear = data.viewNear;
-    f.viewFar = data.viewFar;
+    f.viewNear = eyes ? eyes->viewNear : data.viewNear;
+    f.viewFar = eyes ? eyes->viewFar : data.viewFar;
     auto* worldCam = RE::Main::WorldRootCamera();
     RE::NiCamera* activeCam = worldCam;
     if (worldMapPass) {
@@ -5518,6 +5655,16 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         f.prevViewProjUnjittered = camera.previousViewProjMatrixUnjittered;
         f.posAdjust = pos;
         f.prevPosAdjust = prevPos;
+    } else if (eyes) {
+        if (!worldCam) return;
+        if (const auto* problem = eyes->Problem(worldCam->world.translate)) {
+            static std::uint64_t rejected{};
+            if (rejected++ % 600 == 0)
+                spdlog::warn("[VR] frame {} eye cameras: {}. Skipping pass ({} skipped).", runtime.frameNumber, problem, rejected);
+            if (earlyPass) earlyPass->missed = LightingFallback::Reason::Pass;
+            return;
+        }
+        UseEye(f, *eyes, 0);
     } else {
         if (!activeCam) {
             if (worldMapPass) FailWorldMap("no active map camera");
@@ -5603,7 +5750,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     }
     if (!reflection) {
         const float screenAspect = f.screenHeight > 0 ? static_cast<float>(f.screenWidth) / f.screenHeight : 1.0f;
-        const bool cubemapProj = std::abs(f.projMat._11 - 1.0f) < 1e-3f && std::abs(f.projMat._22 - 1.0f) < 1e-3f &&
+        const bool cubemapProj = !eyes && std::abs(f.projMat._11 - 1.0f) < 1e-3f && std::abs(f.projMat._22 - 1.0f) < 1e-3f &&
                                  std::abs(screenAspect - 1.0f) > 0.1f;
         if (cubemapProj) {
             if (runtime.settings.enabled) {
@@ -5865,6 +6012,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             const bool dry = water && !water->playerUnderwater && !water->partiallyUnderwater;
             candidate = ImageFogHistory::Candidate(f, dry, !runtime.inInterior, nativeReverse);
         }
+        bool bothResolved = true;
         const auto traceMode = worldMapPass ? ImageTraceMode::Off : f.settings.ImageTrace();
         const bool observing = traceMode == ImageTraceMode::Reference;
         const bool deferred = !worldMapPass && !observing && candidate.Follows(verifiedFog);
@@ -5877,6 +6025,10 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             // sky-blue ISSAOCompositeFog tint on overridden geometry and midground trees.
             f.blendNearFog = false;
         }
+        // The game's own fog pass comes later and covers these surfaces too.
+        if (eyes && stage == MainStage::Complete && stereoFogFrame != UINT64_MAX &&
+            f.frameNumber >= stereoFogFrame && f.frameNumber - stereoFogFrame <= 1)
+            f.fogNear = f.fogFar = 0.f;
         if (!worldMapPass && runtime.photoMode.state.active && !observing && stage != MainStage::Overlays) {
             f.fullGeometry = runtime.photoMode.state.full;
             if (runtime.photoMode.state.detailed && !f.fullGeometry)
@@ -5886,17 +6038,22 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             if (stage == MainStage::Complete) f.recordSpot = runtime.photoMode.BeginCapture();
         }
         if (stage == MainStage::Overlays) {
-            runtime.backend->OnRenderOverlays(f);
+            if (eyes) ForEachEye(f, *eyes, [&] { runtime.backend->OnRenderOverlays(f); });
+            else runtime.backend->OnRenderOverlays(f);
         } else {
             if (!observing && !worldMapPass && world) UpdateObjectHandoff(world, f);
             Progress(Phase::Render);
-            runtime.backend->OnRenderDistantWorld(f);
+            if (eyes) ForEachEye(f, *eyes, [&] {
+                runtime.backend->OnRenderDistantWorld(f);
+                bothResolved &= runtime.backend->NativeLightingResolved();
+            });
+            else runtime.backend->OnRenderDistantWorld(f);
             if (!runtime.summaryWritten && !observing && !worldMapPass && world && runtime.backend->IsDatasetReady() &&
                 (stage != MainStage::Surfaces || runtime.backend->NativeLightingResolved()))
                 ReportSession(*world);
         }
         if (stage == MainStage::Surfaces) {
-            const bool drawn = runtime.backend->IsDatasetReady() && runtime.backend->NativeLightingResolved();
+            const bool drawn = runtime.backend->IsDatasetReady() && runtime.backend->NativeLightingResolved() && bothResolved;
             if (earlyPass) earlyPass->drawn = drawn;
             if (drawn) {
                 runtime.lighting.Drawn(f.frameNumber);
@@ -6005,7 +6162,7 @@ void BlendedDecals(Accumulator* self, std::uint32_t flags) {
         if (lateReady.load() && runtime.settings.enabled && !runtime.privateFrame &&
             (runtime.backend->IsDatasetReady() || !runtime.backend->HasPendingDataset())) {
             if (runtime.lighting.UsesHost() && !UsesOwnPicture()) {
-                Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
+                Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces, LightingFallback::Reason::None, pass->eyes);
             } else if (!runtime.lighting.UsesHost() && runtime.worldMapActive) {
                 // On ENB and Vanilla, draw the 3D World Map before blended decals/transparents
                 // so Skyrim's semi-transparent 3D map clouds composite cleanly over Nanite geometry.
@@ -6033,10 +6190,10 @@ bool TrustCallSite(std::uintptr_t site, std::uint64_t aeCalleeId, std::string_vi
 
 // Community Shaders replaces these two calls of Main::RenderWorld, one right after the other.
 std::uintptr_t DeferredCallSite() {
-    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
+    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308, 0x321);
 }
 std::uintptr_t DeferredCallAnchor() {
-    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x8E, 0x84);
+    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x8E, 0x84, 0x8E);
 }
 viewer::DeferredCalls ReadDeferredCalls() {
     viewer::DeferredCalls calls{.renderer = ::GetModuleHandleW(L"CommunityShaders.dll"), .game = ::GetModuleHandleW(nullptr),
@@ -6059,7 +6216,7 @@ std::string CallBytes(std::uintptr_t site) {
 
 void InstallNativeLightingHook() {
     const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
-    const bool wantMapEarly = runtime.settings.worldMap || !runtime.startup.environment.flatWorldMap;
+    const bool wantMapEarly = !REL::Module::IsVR() && (runtime.settings.worldMap || !runtime.startup.environment.flatWorldMap);
     if (!renderer && !runtime.settings.nativeLighting && !runtime.settings.groundShadows && !wantMapEarly) return;
     const auto site = DeferredCallSite();
     // Dynamic Terrain Deformation can wrap CS at DataLoaded. A restored game call,
@@ -6302,18 +6459,25 @@ void Finish(Accumulator* self, std::uint32_t flags) {
         }
         return;
     }
-    const bool firstPerson = self->GetRuntimeFlags().firstPerson;
-    const bool isMainWorld = mode == Mode::kNormal && !firstPerson;
+    const bool firstPerson = Flags(*self).firstPerson;
+    const bool isMainWorld = mode == Mode::kNormal && !firstPerson && !DrawsReflectionSide();
     const bool isReflection = mode == Mode::kWaterReflectionPass;
+    const bool stereo = REL::Module::IsVR();
     ShadowCamera preFinishShadow{};
+    std::optional<ShadowEyes> eyes;
+    bool worldTargets{};
     WorldObservation observation{};
     bool isAuxNormal = false;
-    if (isMainWorld || isReflection) {
+    if (isMainWorld || (isReflection && !stereo)) {
         if (auto* shadow = RE::BSGraphics::RendererShadowState::GetSingleton()) {
-            auto& d = shadow->GetRuntimeData();
-            preFinishShadow = {d.cameraData.getEye(0), d.posAdjust.getEye(0), d.previousPosAdjust.getEye(0), true};
-            if (isMainWorld && d.renderTargets[0] != RE::RENDER_TARGETS::kMAIN) {
-                isAuxNormal = true;
+            if (stereo) {
+                preFinishShadow = eyes.emplace(ShadowEyes::Read(*shadow)).eye[0];
+                worldTargets = TargetSlots(*shadow)[0] == RE::RENDER_TARGETS::kMAIN;
+                isAuxNormal = isMainWorld && !worldTargets;
+            } else {
+                auto& d = shadow->GetRuntimeData();
+                preFinishShadow = {d.cameraData.getEye(0), d.posAdjust.getEye(0), d.previousPosAdjust.getEye(0), true};
+                isAuxNormal = isMainWorld && d.renderTargets[0] != RE::RENDER_TARGETS::kMAIN;
             }
             if (isMainWorld && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() &&
                 (runtime.settings.enabled || (runtime.activeAtStart && census::CaptureRequested())) &&
@@ -6325,18 +6489,18 @@ void Finish(Accumulator* self, std::uint32_t flags) {
                 // world draw. CS temporarily replaces slot 2 with its G-buffer
                 // and the water pass unbinds the normals before Finish returns.
                 using RT = RE::RENDER_TARGETS;
-                const auto& slots = d.renderTargets;
+                const auto& slots = TargetSlots(*shadow);
                 if (observation.renderer && slots[0] == RT::kMAIN &&
                     (slots[1] == RT::kMOTION_VECTOR || slots[1] == RT::kNONE) &&
                     (slots[2] == RT::kNORMAL_TAAMASK_SSRMASK || slots[2] == RT::kNORMAL_TAAMASK_SSRMASK_SWAP))
                     observation.forwardNormal = reinterpret_cast<ID3D11RenderTargetView*>(
                         observation.renderer->GetRuntimeData().renderTargets[slots[2]].RTV);
-                if (runtime.settings.enabled && !runtime.worldMapActive && observation.renderer && slots[0] == RT::kMAIN)
+                if (runtime.settings.enabled && !runtime.worldMapActive && observation.renderer && slots[0] == RT::kMAIN && !stereo)
                     ShadeNativeSun(preFinishShadow);
             }
         }
     }
-    EarlyPass early{self, &observation.targets, &preFinishShadow};
+    EarlyPass early{self, &observation.targets, &preFinishShadow, eyes ? &*eyes : nullptr};
     const bool canDrawEarly = runtime.settings.enabled && isMainWorld && observation.renderer && origBlendedDecals.load();
     auto* outerEarly = canDrawEarly ? std::exchange(earlyPass, &early) : nullptr;
     auto* previous = std::exchange(dispatching, self);
@@ -6356,6 +6520,22 @@ void Finish(Accumulator* self, std::uint32_t flags) {
     currentCascade = outer;
     dispatching = previous;
     if (canDrawEarly) earlyPass = outerEarly;
+    if (stereo) {
+        if (lateReady.load()) {
+            const auto stage = vr::LateStage(runtime.lighting, canDrawEarly, worldTargets && isMainWorld,
+                                             runtime.settings.enableDistantFx, [&] {
+                FinishEyes(early, observation.targets);
+                return early.drawn;
+            });
+            if (stage == vr::Stage::Overlays)
+                Dispatch(self, false, observation.targets, preFinishShadow, MainStage::Overlays, early.missed, &*eyes);
+            else if (stage == vr::Stage::Complete)
+                Dispatch(self, false, observation.targets, preFinishShadow, MainStage::Complete, LightingFallback::Reason::None, &*eyes);
+        }
+        if (lateReady.load() && worldTargets && runtime.context && !runtime.stopped)
+            WatchConfig();
+        return;
+    }
     if (lateReady.load() && (isMainWorld || isReflection) && !early.complete)
         Dispatch(self, isReflection, observation.targets, preFinishShadow,
                  early.drawn ? MainStage::Overlays : MainStage::Complete, early.missed);
@@ -6777,7 +6957,7 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     runtime.beginInstalled = safe_hook::InstallSafeEntryDetour(begin.address(), &Begin, origBegin, chained);
     runtime.endInstalled = safe_hook::InstallSafeEntryDetour(end.address(), &End, origEnd, chained);
     const char* endMode = "entry";
-    if (!runtime.endInstalled) {
+    if (!runtime.endInstalled && !REL::Module::IsVR()) {
         runtime.endInstalled = TrustCallSite(end.address() + 9, profiles::kAePresentCalleeId, "Renderer::End present call") &&
                                safe_hook::InstallSafeCall5(end.address() + 9, &Present, origPresent);
         endMode = runtime.endInstalled ? "call+9" : "Begin fallback";
@@ -6872,19 +7052,29 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
                 spdlog::warn("[ObjectLOD] SetVisible (ID {}) prologue mismatch: {}", guards::kAeSetVisibleId,
                              safe_hook::FormatEntryBytesHex(setVisible.address(), 16));
             }
-        } else if (REL::Module::IsSE()) {
-            const REL::Relocation<std::uintptr_t> queuedFinish{REL::ID{guards::kSeQueuedFinishId}};
-            if (MatchesBytes(queuedFinish.address(), guards::kSeFinishPrologue)) {
-                finishOk = safe_hook::InstallSafeEntryDetour(queuedFinish.address(), &GuardedQueuedObjectFinish,
+        } else {
+            const bool vr = REL::Module::IsVR();
+            std::uintptr_t queuedFinish{};
+            if (vr) {
+                // The VR Address Library has no ID for this function, only for its vtable.
+                const REL::Relocation<std::uintptr_t> table{REL::ID{guards::kSeQueuedFinishVtblId}};
+                safe_hook::ReadMem(table.address() + guards::kQueuedFinishVtblSlot * sizeof(void*), &queuedFinish,
+                                   sizeof(queuedFinish));
+            } else {
+                queuedFinish = REL::ID{guards::kSeQueuedFinishId}.address();
+            }
+            if (MatchesBytes(queuedFinish, guards::kSeFinishPrologue)) {
+                finishOk = safe_hook::InstallSafeEntryDetour(queuedFinish, &GuardedQueuedObjectFinish,
                                                              origQueuedObjectFinish, c4);
             } else {
                 spdlog::warn("[ObjectLOD] SE QueuedFinish (ID {}) prologue mismatch: {}", guards::kSeQueuedFinishId,
-                             safe_hook::FormatEntryBytesHex(queuedFinish.address(), 16));
+                             safe_hook::FormatEntryBytesHex(queuedFinish, 16));
             }
 
             const REL::Relocation<std::uintptr_t> updateObjects{REL::ID{guards::kSeUpdateObjectsId}};
             updateBranchPatched = PatchTerrainNodeUpdateObjectsNullBranch(
-                updateObjects.address(), 0x29Bu, guards::kAeUpdateObjectsNullBranch,
+                updateObjects.address(), 0x29Bu,
+                vr ? guards::kVrUpdateObjectsNullBranch : guards::kAeUpdateObjectsNullBranch,
                 guards::kAeUpdateObjectsPatchOffset, guards::kAeUpdateObjectsPatchedDisp);
 
             const REL::Relocation<std::uintptr_t> updateSubseg{REL::ID{guards::kSeUpdateSubsegId}};
@@ -6980,7 +7170,8 @@ void InstallLateHooks() {
                      plugins.commonOrder);
         const auto& startup = runtime.startup;
         const auto cacheSettings = autocook::Settings::Load(startup.ini, startup.own);
-        runtime.inGameCookEnabled = cacheSettings.inGameCook;
+        // A build beside the game costs too many frames in a headset.
+        runtime.inGameCookEnabled = cacheSettings.inGameCook && !REL::Module::IsVR();
         if (!startup.cache.empty() && !runtime.settings.benchmarkReferenceOnly && cacheSettings.automatic &&
             cacheSettings.discover && cacheSettings.visited) {
             for (const auto& w : autocook::LoadCandidates(startup.cache)) {
@@ -7004,6 +7195,11 @@ void InstallLateHooks() {
                     spdlog::warn("[Grass] {}", runtime.ngioWarning);
             }
         }
+        if (REL::Module::IsVR())
+            if (const auto dir = SKSE::log::log_directory()) {
+                std::ofstream out(*dir / "SkyrimNanite-LoadedOrder.txt");
+                for (const auto& name : full) out << name << '\n';
+            }
         runtime.flatWorldMapReason = DetectFlatWorldMap(::GetModuleHandleW(L"FlatMapMarkersSSE.dll") != nullptr, full, light);
         const bool flatMap = !runtime.flatWorldMapReason.empty();
         if (flatMap != runtime.startup.environment.flatWorldMap) {
@@ -7029,20 +7225,22 @@ void InstallLateHooks() {
         spdlog::error("Accumulator slot 0x2A unavailable. Runtime disabled.");
         return;
     }
-    REL::Relocation<std::uintptr_t> lightTable{RE::VTABLE_BSShadowDirectionalLight[0]};
-    REL::Relocation<std::uintptr_t> frustumTable{RE::VTABLE_BSShadowFrustumLight[0]};
-    REL::Relocation<std::uintptr_t> parabolicTable{RE::VTABLE_BSShadowParabolicLight[0]};
-    runtime.shadowHooksInstalled =
-        origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(lightTable.address()), false, 0x0A,
-                                                         &RenderDirectional, origShadowLightRender);
-    runtime.frustumHookInstalled =
-        origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(frustumTable.address()), false, 0x0A,
-                                                         &RenderFrustum, origFrustumLightRender);
-    runtime.parabolicHookInstalled =
-        origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(parabolicTable.address()), false, 0x0A,
-                                                         &RenderParabolic, origParabolicLightRender);
-    spdlog::info("Shadow hooks installed: directional={} frustum={} parabolic={}", runtime.shadowHooksInstalled,
-                 runtime.frustumHookInstalled, runtime.parabolicHookInstalled);
+    if (!REL::Module::IsVR()) {
+        REL::Relocation<std::uintptr_t> lightTable{RE::VTABLE_BSShadowDirectionalLight[0]};
+        REL::Relocation<std::uintptr_t> frustumTable{RE::VTABLE_BSShadowFrustumLight[0]};
+        REL::Relocation<std::uintptr_t> parabolicTable{RE::VTABLE_BSShadowParabolicLight[0]};
+        runtime.shadowHooksInstalled =
+            origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(lightTable.address()), false, 0x0A,
+                                                             &RenderDirectional, origShadowLightRender);
+        runtime.frustumHookInstalled =
+            origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(frustumTable.address()), false, 0x0A,
+                                                             &RenderFrustum, origFrustumLightRender);
+        runtime.parabolicHookInstalled =
+            origDraw.load() && safe_hook::PatchVTableSlotCAS(reinterpret_cast<void*>(parabolicTable.address()), false, 0x0A,
+                                                             &RenderParabolic, origParabolicLightRender);
+        spdlog::info("Shadow hooks installed: directional={} frustum={} parabolic={}", runtime.shadowHooksInstalled,
+                     runtime.frustumHookInstalled, runtime.parabolicHookInstalled);
+    }
     if (auto* sources = RE::ScriptEventSourceHolder::GetSingleton()) {
         sources->AddEventSink<RE::TESCellFullyLoadedEvent>(&events);
         sources->AddEventSink<RE::TESCellAttachDetachEvent>(&events);
@@ -7065,8 +7263,10 @@ void InstallLateHooks() {
                      version ? version->string(".") : "unknown", runtime.settings.seasons, forcedSeason != nullptr, overrideGetter);
     }
     // Only the frame owner may initialize or replace the immediate context.
-    RegisterPhotoMenu();
-    runtime.inputInstalled = SettingsPanel::ListenToInput();
+    if (!REL::Module::IsVR()) {
+        RegisterPhotoMenu();
+        runtime.inputInstalled = SettingsPanel::ListenToInput();
+    }
     const auto menuKeys = runtime.settings.MenuKeys();
     spdlog::info("[Panel] {} opens the settings, input={} drawing={}", menuKeys.empty() ? "No key" : menuKeys, runtime.inputInstalled,
                  runtime.presentInstalled);

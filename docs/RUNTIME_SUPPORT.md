@@ -16,7 +16,8 @@ rendering feature works.
 | Steam 1.7.104 | **Experimental** | 1.7.104.0 | 1.7.104.0 | 42/42 offline checks on the unmodified depot executable |
 
 Some players report success on 1.7.x. Only **1.7.104** is enabled in that
-series. 1.7.99, other unlisted builds, VR, Epic and Game Pass are excluded.
+series. 1.7.99, other unlisted builds, Epic and Game Pass are excluded. So is
+Skyrim VR, unless the plugin was [built for it](SKYRIM_VR.md).
 All four experimental profiles still need reproducible in-game checks.
 
 ## If you try an experimental version
@@ -102,7 +103,7 @@ as supplied. A stock 1.6.1170 file failed most code checks, while the retained
 drawing conclusions about the running game.
 
 The DLL check reads the exports and exercises Query with a stand-in SKSE
-interface in 44 game/editor cases. Unit tests cover all 36 pairings of the
+interface in 46 game/editor cases. Unit tests cover all 36 pairings of the
 six SKSE and file identities. These tests do not run Load inside Skyrim.
 Keep the exact executable SHA-256 and table hashes with the profiles when
 recording new evidence. A complete offline pass alone leaves the support

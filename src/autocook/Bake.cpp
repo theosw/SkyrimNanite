@@ -237,6 +237,7 @@ std::vector<world::WorldspaceSummary> enumerate(const BakeRequest& request, Work
     world::Mo2Options options;
     options.gameData = request.game.data;
     options.pluginLists = request.game.pluginLists;
+    options.vrOrder = request.game.vrOrder;
     options.lenient = true;
     world::VirtualFileSystem files;
     std::vector<world::WorldspaceSummary> worlds;
@@ -302,6 +303,7 @@ std::vector<std::wstring> CookArguments(const BakeRequest& r, const std::string&
     const auto add = [&](auto&&... text) { (a.emplace_back(text), ...); };
     const auto text = [](const std::string& s) { return FromUtf8(s).wstring(); };
     add(L"--game-data", r.game.data.wstring(), L"--plugin-lists", r.game.pluginLists.wstring());
+    if (r.game.vrOrder) add(L"--vr-order", r.game.vrOrder->wstring());
     add(L"--lenient", L"--package", L"--progress", L"--track-parents", L"--landscape-textures", L"--terrain-shadows");
     add(L"--atlas-size", std::to_wstring(r.plan.AtlasSize()), L"--max-atlas-slices", L"4096", L"--format", L"bc3");
     add(L"--grass-stride", std::to_wstring(r.plan.GrassStride()));

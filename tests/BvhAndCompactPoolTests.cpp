@@ -851,6 +851,83 @@ TEST_CASE("CompactPoolAllocator randomized fuzz, overlap check, cap=64/cap=1, bo
     CHECK(alloc.Validate().empty());
 }
 
+static void CheckStereoPressure(bool dropRight)
+{
+    for (bool compact : {false, true}) {
+        for (bool stereo : {false, true}) {
+            if (dropRight && !stereo) continue;
+            CAPTURE(compact, stereo);
+            D3D11NaniteRenderer r;
+            RendererConfig cfg;
+            cfg.width = cfg.height = 256;
+            cfg.geometryPoolMB = cfg.streamBudgetMBPerFrame = 1;
+            cfg.compactStreamingPool = compact;
+            cfg.stereoFeedback = stereo;
+            std::string err;
+            test::CheckInitialized(r.Initialize(cfg, &err), err);
+            // Disjoint views exaggerate eye separation. Each fits alone, both exceed 1 MiB.
+            for (float z : {165.f, -165.f}) {
+                const auto asset = r.AddAsset(MakeMixedClusterAsset(250, 64u, 128u, 0.f));
+                r.AddInstance(asset, StoreM(XMMatrixTranslation(-60.f, 180.f, z)));
+            }
+            REQUIRE(r.CommitScene(&err));
+            REQUIRE(r.UsingCompactStreamingPool() == compact);
+            Camera cam;
+            cam.forward = {0.f, 1.f, 0.f};
+            cam.zNear = 10.f;
+            cam.zFar = 5000.f;
+            RenderSettings rs;
+            rs.enableHiZ = false;
+            rs.errorThresholdPx = 1.5f;
+            auto submit = [&](float z, bool rightEye = false, bool drop = false) {
+                cam.position = {0.f, 0.f, z};
+                r.RenderFrame(cam, rs);
+                REQUIRE(r.SetFeedbackForTests(rightEye, drop));
+                r.FlushStreamingSync();
+                REQUIRE(r.ValidateStreamingInvariants().empty());
+                return r.StreamingStats();
+            };
+            if (dropRight) {
+                submit(100.f);
+                const auto warm = submit(100.f, true);
+                REQUIRE(warm.residentGroups >= 250u);
+                const auto pressure = submit(-100.f);
+                REQUIRE(pressure.totalStreamedIn > warm.totalStreamedIn);
+                REQUIRE(pressure.totalEvicted == warm.totalEvicted);
+                const auto dropped = submit(100.f, true, true);
+                REQUIRE(dropped.feedbackDropped == pressure.feedbackDropped + 1);
+                const auto nextLeft = submit(-100.f);
+                REQUIRE(nextLeft.feedbackFrame == warm.feedbackFrame + 3);
+                REQUIRE(nextLeft.totalEvicted == warm.totalEvicted);
+                CHECK(submit(-100.f, true).totalEvicted > nextLeft.totalEvicted);
+                continue;
+            }
+            submit(100.f, true); // warm up
+            const auto left = submit(100.f);
+            REQUIRE(left.residentGroups >= 250u);
+            const auto right = submit(-100.f, true);
+            REQUIRE(right.feedbackFrame == left.feedbackFrame + 1);
+            REQUIRE(right.totalStreamedIn > left.totalStreamedIn);
+            if (stereo) {
+                CHECK(right.totalEvicted == left.totalEvicted);
+                CHECK(submit(-100.f).totalEvicted > right.totalEvicted);
+            } else {
+                CHECK(right.totalEvicted > left.totalEvicted);
+            }
+        }
+    }
+}
+
+TEST_CASE("Stereo streaming keeps left-only geometry through right-eye pool pressure", "[stage1][gpu][vr][stereo-pool]")
+{
+    CheckStereoPressure(false);
+}
+
+TEST_CASE("Dropped right-eye feedback keeps right-only groups resident under pool pressure", "[stage1][gpu][vr][stereo-pool]")
+{
+    CheckStereoPressure(true);
+}
+
 TEST_CASE("CompactStreamingPool increases resident cluster density inside tight VRAM pool and survives eviction stress", "[stage1][gpu][compact-pool]")
 {
     constexpr UINT w = 256, h = 256;

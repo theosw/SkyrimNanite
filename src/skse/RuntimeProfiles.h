@@ -68,15 +68,21 @@ inline constexpr std::array kProfiles{
     Profile{{1, 7, 104, 0}, {1, 7, 104, 0}, Store::Steam, Support::Experimental, Evidence::Executable, "Steam 1.7.104"},
 };
 
+// Only a plugin built with SNAN_VR admits this one. SKSEVR reports 1 in the fourth field, which means GOG elsewhere.
+// Played with earlier versions of the port, see docs/SKYRIM_VR.md.
+inline constexpr Profile kVrProfile{{1, 4, 15, 0}, {1, 4, 15, 1}, Store::Steam, Support::Experimental, Evidence::Played, "Skyrim VR 1.4.15"};
+
 // By the version SKSE passes to Query and Load. Exact: no field is masked.
-[[nodiscard]] constexpr const Profile* FindSkse(Version version) noexcept {
+[[nodiscard]] constexpr const Profile* FindSkse(Version version, bool vrBuild = false) noexcept {
+    if (vrBuild && kVrProfile.skse == version) return &kVrProfile;
     for (const auto& profile : kProfiles)
         if (profile.skse == version) return &profile;
     return nullptr;
 }
 
 // By the executable's file version (REL::Module::get().version()).
-[[nodiscard]] constexpr const Profile* FindFile(Version version) noexcept {
+[[nodiscard]] constexpr const Profile* FindFile(Version version, bool vrBuild = false) noexcept {
+    if (vrBuild && kVrProfile.file == version) return &kVrProfile;
     for (const auto& profile : kProfiles)
         if (profile.file == version) return &profile;
     return nullptr;
@@ -84,9 +90,9 @@ inline constexpr std::array kProfiles{
 
 // Load admits a game only when SKSE and the executable agree on one profile. A Steam SKSE on a GOG
 // executable (or the other way round) is refused rather than given the other store's sites.
-[[nodiscard]] constexpr const Profile* Admit(Version skse, Version file) noexcept {
-    const auto* profile = FindSkse(skse);
-    return profile && FindFile(file) == profile ? profile : nullptr;
+[[nodiscard]] constexpr const Profile* Admit(Version skse, Version file, bool vrBuild = false) noexcept {
+    const auto* profile = FindSkse(skse, vrBuild);
+    return profile && FindFile(file, vrBuild) == profile ? profile : nullptr;
 }
 
 [[nodiscard]] constexpr std::string_view EvidenceName(Evidence evidence) noexcept {

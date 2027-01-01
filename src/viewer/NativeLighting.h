@@ -45,18 +45,19 @@ namespace snan::viewer
         HMODULE confirmedRenderer_{};
     };
 
-    // Needs no device. `directory` is the plugin's folder, `host` the installed Data/Shaders. `mipBiasRow` receives
-    // the row of the host's b5 that ends in MipBias, or UINT_MAX when an older CS b5 has no MipBias. `warnings` is
-    // what the compiler said about an accepted shader.
+    // Needs no device. `directory` is the plugin's folder, `host` the installed Data/Shaders. `mipBiasIndex` receives
+    // which float of the host's b5 is MipBias, or UINT_MAX when an older CS b5 has none. `warnings` is what the compiler
+    // said about an accepted shader. `stereo` is for Skyrim VR, where the host keeps two cameras.
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
-        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings = nullptr,
-        bool* outSnowCover = nullptr, bool virtualTerrain = false, bool* usesPages = nullptr);
+        const std::filesystem::path& host, UINT& mipBiasIndex, std::string* error, std::string* warnings = nullptr,
+        bool* outSnowCover = nullptr, bool virtualTerrain = false, bool* usesPages = nullptr,
+        bool stereo = false);
 
     namespace community
     {
         // Shared by startup and the optional WARP material comparisons against installed host shaders.
         std::optional<std::vector<char>> CompileLighting(const std::filesystem::path& directory,
-            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasRow, std::string* error,
+            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasIndex, std::string* error,
             bool* usesPages = nullptr);
     }
 
@@ -119,6 +120,8 @@ namespace snan::viewer
         float treeSaturationScale = 1.f;
         float objectBrightnessScale = 1.f;
         float objectSaturationScale = 1.f;
+        std::uint32_t eyeIndex = 0;
+        float pad[3]{};
     };
     static_assert(offsetof(NativeResolveConstants, grassBrightnessScale) == 240);
     static_assert(offsetof(NativeResolveConstants, grassSaturationScale) == 252);
@@ -126,5 +129,6 @@ namespace snan::viewer
     static_assert(offsetof(NativeResolveConstants, treeSaturationScale) == 260);
     static_assert(offsetof(NativeResolveConstants, objectBrightnessScale) == 264);
     static_assert(offsetof(NativeResolveConstants, objectSaturationScale) == 268);
-    static_assert(sizeof(NativeResolveConstants) == 272);
+    static_assert(offsetof(NativeResolveConstants, eyeIndex) == 272);
+    static_assert(sizeof(NativeResolveConstants) == 288);
 }

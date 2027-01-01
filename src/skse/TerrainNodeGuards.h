@@ -161,6 +161,13 @@ inline constexpr std::array<std::uint8_t, 38> kAeUpdateObjectsNullBranch{
     0x48, 0x8B, 0x40, 0x08,                         // mov rax, [rax+8] (CRASH site)
     0x83, 0x88, 0xF4, 0x00, 0x00, 0x00, 0x01,       // or  dword ptr [rax+0xf4], 1
 };
+// Skyrim VR 1.4.15 has the same branch, with the flags of a node at +0x10C.
+inline constexpr std::array<std::uint8_t, 38> kVrUpdateObjectsNullBranch = [] {
+    auto code = kAeUpdateObjectsNullBranch;
+    code[20] = code[33] = 0x0Cu;
+    code[21] = code[34] = 0x01u;
+    return code;
+}();
 inline constexpr std::size_t kAeUpdateObjectsPatchOffset = 8u;
 inline constexpr std::uint8_t kAeUpdateObjectsPatchedDisp = 0x1Du;
 

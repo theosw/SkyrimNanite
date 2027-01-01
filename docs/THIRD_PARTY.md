@@ -52,7 +52,7 @@ versions and upstream tags come from the installed vcpkg SPDX records.
 The cache builder uses the Python standard library. Python, Skyrim,
 SKSE, user assets, generated caches and Windows runtime libraries are
 external to this inventory. Catch2 belongs to separate test executables.
-This plugin configuration disables VR and Xbyak.
+This plugin configuration disables Xbyak, and VR unless built with `SNAN_VR`.
 
 ## Preparing a public download
 

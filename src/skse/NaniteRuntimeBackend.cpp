@@ -395,6 +395,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     viewer::ExternalRenderParams p;
     const bool worldMap = !reflection && !f.isWaterReflectionPass && f.isWorldMap;
     p.isWorldMap = worldMap;
+    p.eyeIndex = f.eyeIndex;
     p.mainRTV = f.mainRTV;
     p.normalRTV = f.normalRTV;
     p.motionRTV = f.motionRTV;
@@ -656,6 +657,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     cfg.materialStreamBudgetMBPerFrame = settings.materialStreamBudgetMBPerFrame;
     cfg.gpuBvhCull = settings.gpuBvhCull;
     cfg.compactStreamingPool = settings.compactStreamingPool;
+    cfg.stereoFeedback = settings.stereo;
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;
@@ -679,7 +681,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
         // <Data>/SKSE/Plugins/SkyrimNanite holds this plugin's files. The renderer keeps its own in <Data>/Shaders.
         error.clear();
         const auto host = dataDir_.parent_path().parent_path().parent_path() / "Shaders";
-        if (renderer_.LoadNativeLighting(dataDir_, host, &error, settings.virtualTerrain)) {
+        if (renderer_.LoadNativeLighting(dataDir_, host, &error, settings.virtualTerrain, settings.stereo)) {
             if (!error.empty())
                 spdlog::warn("[NativeLighting] ready (degraded, snowCover={}): {}", renderer_.NativeSnowCoverCompiled(), error);
             else
@@ -1935,7 +1937,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         params.animationTimeSeconds = 0.0f;
         hasAnimClock_ = false;
     } else {
-        if (!reflection) {
+        if (!reflection && !frame.eyeIndex) {
             const auto now = std::chrono::steady_clock::now();
             if (hasAnimClock_) {
                 const float dt = std::chrono::duration<float>(now - lastAnimClock_).count();
@@ -1976,7 +1978,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             worldMapStatsLogged_ = false;
         }
     }
-    if (!reflection && (!mainPasses_ || mapTransition)) {
+    if (!reflection && (mainPasses_ <= frame.eyeIndex || mapTransition)) {
         params.prevViewProj = params.prevViewProjUnjittered = params.viewProjUnjittered;
         params.prevPosAdjust = params.posAdjust;
     }
