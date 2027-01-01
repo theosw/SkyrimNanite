@@ -148,9 +148,13 @@ bool IsDisallowedFxTexturePath(std::string_view rawPath) noexcept {
     if (file.ends_with("_n.dds") || file.ends_with("_msn.dds")) return true;
     static constexpr auto kDenyTex = std::to_array<std::string_view>({
         "smoke", "steam", "mist", "fog", "cloud", "dust", "refract", "distort",
-        "haze", "heat", "normal", "ripple", "splash", "spray", "snowflake", "ash"
+        "haze", "heat", "normal", "ripple", "splash", "spray", "snowflake"
     });
-    return hasAnySubstring(file, kDenyTex);
+    if (hasAnySubstring(file, kDenyTex)) return true;
+    // Ash, but not "flash": GlowSlightFlash is the glow around the usual fire.
+    for (size_t at = file.find("ash"); at != std::string_view::npos; at = file.find("ash", at + 1))
+        if (at < 2 || file.substr(at - 2, 2) != "fl") return true;
+    return false;
 }
 
 void SaveFxCatalog(const std::filesystem::path& file, const FxCatalog& catalog) {

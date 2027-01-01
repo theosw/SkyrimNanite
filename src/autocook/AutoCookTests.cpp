@@ -669,7 +669,7 @@ TEST_CASE("Only opted-in Tamriel and published seasons require complete terrain 
     CHECK(inspect().Current());
 }
 
-TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synthetic][autocook][startup-cache]") {
+TEST_CASE("Serial startup gates warm cache reads on the one-click-4 key", "[synthetic][autocook][startup-cache]") {
     Folder temp;
     const auto game = makeGame(temp.path);
     Settings settings;
@@ -689,7 +689,7 @@ TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synt
     const std::vector<std::string> early{"InputKey", "ReadRecords"};
     Record record;
     record.build = "build-1";
-    record.key = 0x3249e22270364347ull; // Published key for makeGame(), Tamriel only.
+    record.key = 0x1b2c5d39540e3103ull; // Published key for makeGame(), Tamriel only.
     REQUIRE(InputKey(game, plan) == record.key);
     SaveFailure(folder, {record.key, "No space"});
     CHECK(inspect().failed == "No space");
@@ -939,8 +939,13 @@ TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "
     CHECK_FALSE(upgrade.Current());
     CHECK(upgrade.additions.empty());
     CHECK(upgrade.key != record->key);
-    // Published one-click-3 key for the same inputs. Old failures must not invalidate a working cache.
+    // Published one-click-3 key for the same inputs: its fires have no glow, so it rebuilds as well.
     record->key = 0x3249e22270364347ull;
+    SaveRecord(folder, *record);
+    CHECK_FALSE(Inspect(game, plan, folder).Current());
+    // one-click-4 key for the same inputs. Old failures must not invalidate a working cache.
+    CHECK(upgrade.key == 0x1b2c5d39540e3103ull);
+    record->key = upgrade.key;
     SaveRecord(folder, *record);
     write(folder / "failed.ini", "[Failed]\r\nKey=3249e22270364347\r\nMessage=Old failure\r\n");
     CHECK(Inspect(game, plan, folder).Current());

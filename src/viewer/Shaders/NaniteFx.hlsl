@@ -277,6 +277,21 @@ float4 PSMain(VSOut input, bool frontFace : SV_IsFrontFace) : SV_Target0
         ? FxAtlas.SampleGrad(LinearWrap, float3(uv, float(mat.sourceSlice)), uvDx, uvDy)
         : float4(1.0f, 1.0f, 1.0f, 1.0f);
 
+    float3 n = normalize(input.normal);
+    if (!frontFace) n = -n;
+    const float3 toCam = CameraPos - input.worldPos;
+    const float dist = length(toCam);
+    const float3 viewDir = dist > 1e-4f ? (toCam / dist) : float3(0.0f, 0.0f, 1.0f);
+
+    float falloff = 1.0f;
+    if ((flags & FX_FLAG_USE_FALLOFF) != 0u)
+    {
+        const float ndv = abs(dot(n, viewDir));
+        const float denom = mat.falloff.y - mat.falloff.x;
+        const float t = abs(denom) > 1e-4f ? saturate((ndv - mat.falloff.x) / denom) : 0.0f;
+        falloff = lerp(mat.falloff.z, mat.falloff.w, t * t * (3.0f - 2.0f * t));
+    }
+
     float3 rgb = float3(1.0f, 1.0f, 1.0f);
     float alpha = 1.0f;
 
@@ -294,46 +309,34 @@ float4 PSMain(VSOut input, bool frontFace : SV_IsFrontFace) : SV_Target0
         const float3 litDiff = (flags & FX_FLAG_LAMP_GLOW) ? 0.f :
             srcTex.rgb * (EvaluateAmbient(normalize(input.normal), 0.5f) * AmbientStrength);
         rgb = litDiff + min(mat.baseColor.rgb * mat.baseColorScale * emitMask, float3(3.5f, 3.5f, 3.5f));
-        alpha = mat.baseColor.a;
+        alpha = mat.baseColor.a * falloff;
     }
     else
     {
-        rgb = srcTex.rgb * mat.baseColor.rgb;
-        alpha = srcTex.a * mat.baseColor.a;
+        // The order of the game's effect shader: vertex color and falloff first, then the gradients.
+        // The gradient's rows already hold the vertex color. Do not multiply it in a second time.
+        float4 tint = mat.baseColor;
         if ((flags & (FX_FLAG_VERTEX_COLOR | FX_FLAG_EXTERNAL_WINDOW)) != 0u)
-            rgb *= input.color.rgb;
+            tint.rgb *= input.color.rgb;
         if ((flags & FX_FLAG_VERTEX_ALPHA) != 0u)
-            alpha *= input.color.a;
+            tint.a *= input.color.a;
+        tint.a *= falloff;
 
-        if (((flags & (FX_FLAG_GREYSCALE_COLOR | FX_FLAG_GREYSCALE_ALPHA)) != 0u) && mat.greyscaleSlice > 0u)
+        rgb = srcTex.rgb * tint.rgb;
+        alpha = srcTex.a * tint.a;
+        if (mat.greyscaleSlice > 0u)
         {
-            const float palU = saturate(srcTex.g);
-            const float palV = saturate(alpha);
-            const float4 pal = FxAtlas.SampleLevel(LinearClamp, float3(palU, palV, float(mat.greyscaleSlice)), 0.0f);
+            const float slice = float(mat.greyscaleSlice);
             if ((flags & FX_FLAG_GREYSCALE_COLOR) != 0u)
-                rgb = pal.rgb * mat.baseColor.rgb * ((flags & FX_FLAG_VERTEX_COLOR) != 0u ? input.color.rgb : 1.0f);
+                rgb = FxAtlas.SampleLevel(LinearClamp, float3(srcTex.g, saturate(tint.r), slice), 0.0f).rgb;
             if ((flags & FX_FLAG_GREYSCALE_ALPHA) != 0u)
-                alpha = pal.a * mat.baseColor.a * ((flags & FX_FLAG_VERTEX_ALPHA) != 0u ? input.color.a : 1.0f);
+                alpha = FxAtlas.SampleLevel(LinearClamp, float3(srcTex.a, saturate(tint.a), slice), 0.0f).a;
         }
         rgb *= mat.baseColorScale;
     }
 
-    float3 n = normalize(input.normal);
-    if (!frontFace) n = -n;
-    const float3 toCam = CameraPos - input.worldPos;
-    const float dist = length(toCam);
-    const float3 viewDir = dist > 1e-4f ? (toCam / dist) : float3(0.0f, 0.0f, 1.0f);
-
-    if ((flags & FX_FLAG_USE_FALLOFF) != 0u)
-    {
-        const float ndv = abs(dot(n, viewDir));
-        const float denom = mat.falloff.y - mat.falloff.x;
-        const float t = abs(denom) > 1e-4f ? saturate((ndv - mat.falloff.x) / denom) : 0.0f;
-        const float fo = lerp(mat.falloff.z, mat.falloff.w, t);
-        alpha *= fo;
-        if ((flags & FX_FLAG_FALLOFF_COLOR) != 0u)
-            rgb *= fo;
-    }
+    if ((flags & FX_FLAG_USE_FALLOFF) != 0u && (flags & FX_FLAG_FALLOFF_COLOR) != 0u)
+        rgb *= falloff;
 
     // Distance fade-out near max range so distant waterfalls and fires dissolve smoothly.
     const float distFade = 1.0f - smoothstep(input.maxDist * 0.78f, input.maxDist, dist);

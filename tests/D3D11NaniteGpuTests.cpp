@@ -8082,6 +8082,39 @@ TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-s
         REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
     }
 
+    // Flames paint their vertices dark. The game looks the gradient up with that color and alpha as the row,
+    // and does not darken the result with it again.
+    {
+        auto flame = fx;
+        auto& gradient = flame.textures.emplace_back();
+        gradient.path = "gradflame.dds";
+        gradient.rgba.resize(4u * 4u * 4u);
+        for (std::size_t y = 0; y < 4; ++y)
+            for (std::size_t x = 0; x < 4; ++x) {
+                auto* texel = &gradient.rgba[(y * 4 + x) * 4];
+                texel[0] = y < 2 ? 255u : 0u;
+                texel[1] = y < 2 ? 75u : 0u;
+                texel[2] = y < 2 ? 10u : 255u;
+                texel[3] = y < 2 ? 0u : 255u;
+            }
+        auto& fire = flame.materials[1];
+        fire.greyscaleSlice = 3;
+        fire.flags = snan::world::kFxFlagBillboardZ | snan::world::kFxFlagGreyscaleColor | snan::world::kFxFlagGreyscaleAlpha |
+                     snan::world::kFxFlagVertexColor | snan::world::kFxFlagVertexAlpha;
+        const auto paint = [&](std::uint32_t color) {
+            std::vector<std::uint32_t> image;
+            for (std::size_t i = 4; i < 8; ++i) flame.vertices[i].colorRgba8 = color;
+            REQUIRE(r->UploadFxCatalog(&flame, nullptr, &err));
+            REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+            REQUIRE(r->ReadbackColorRgba8(image));
+            return image;
+        };
+        const auto dark = paint(0xFF101010u);
+        CHECK(countOrange(dark, 100, 182) > 80u);
+        CHECK(countOrange(paint(0x10101010u), 100, 182) == 0u);
+        REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
+    }
+
     s.enableDistantFx = false;
     REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
     CHECK(r->FxDrawnInstancesLastFrame() == 0u);

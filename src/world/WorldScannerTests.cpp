@@ -4112,6 +4112,9 @@ TEST_CASE("Distant FX allowlist rejects atmospheric clutter and FxCatalog round-
 
     CHECK_FALSE(IsDisallowedFxTexturePath("textures\\effects\\nwf_falls.dds"));
     CHECK_FALSE(IsDisallowedFxTexturePath("textures\\embershd\\mx_embers_g.dds"));
+    // The glow around the usual fire: "flash" holds the letters of "ash".
+    CHECK_FALSE(IsDisallowedFxTexturePath("textures\\effects\\glowslightflash.dds"));
+    CHECK(IsDisallowedFxTexturePath("textures\\effects\\fxashcloud.dds"));
     CHECK(IsDisallowedFxTexturePath("textures\\effects\\blank.dds"));
     CHECK(IsDisallowedFxTexturePath("textures\\embershd\\mx_smoke02.dds"));
     CHECK(IsDisallowedFxTexturePath("textures\\effects\\fxsteamthinanim.dds"));
