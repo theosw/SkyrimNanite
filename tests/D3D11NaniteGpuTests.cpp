@@ -2411,6 +2411,171 @@ static void AddGrassAndRocks(D3D11NaniteRenderer& r)
     r.SetDistantGrass(true, 12000.f);
 }
 
+// The atlas keeps the area of a whole sheet at every level. The strips of one mesh can still end up without any.
+struct BladeView {
+    unsigned emptyBelow = 0; // texture levels smaller than this are transparent
+    bool lit = false;
+    float distance = 10000.f;
+    int plants = 16;
+    bool striped = false; // green blades on a brown sheet, which plain averages mix in the small levels
+    bool stacked = false; // the lower half of that sheet holds normals, here solid red
+    double* greenToRed = nullptr; // of what was drawn
+};
+static std::size_t CountBladePixels(const BladeView& v)
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    constexpr UINT w = 400, h = 200;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    TempDir host("snan_blades");
+    WriteTestHostShaders(host.path / "Common");
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &data, &native.constants[5])));
+
+    {
+        D3D11NaniteRenderer r;
+        std::string error;
+        REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        pipeline::SnanTextureAtlas atlas;
+        atlas.sliceSize = v.striped ? 256 : 64;
+        atlas.kind = pipeline::AtlasKind::Diffuse;
+        atlas.paths = {"", "textures\\blade.dds"};
+        for (int slice = 0; slice < 2; ++slice)
+            for (unsigned size = atlas.sliceSize; size; size /= 2)
+                for (unsigned i = 0; i < size * size; ++i) {
+                    if (!v.striped) {
+                        atlas.pixels.insert(atlas.pixels.end(), {255, 255, 255, std::uint8_t(size < v.emptyBelow ? 0 : 255)});
+                        continue;
+                    }
+                    if (v.stacked && i / size >= std::max(size / 2, 1u)) {
+                        atlas.pixels.insert(atlas.pixels.end(), {255, 0, 0, 255});
+                        continue;
+                    }
+                    // A quarter of each 16 texels is blade. The small levels keep their area, as in a DDS.
+                    const unsigned period = size / 16, x = i % size;
+                    const float blade = period >= 4 ? float(x % period < period / 4) : period == 2 ? (x % 2 ? 0.f : .5f) : .25f;
+                    const auto mix = [&](float green, float brown) { return std::uint8_t(brown + (green - brown) * blade); };
+                    atlas.pixels.insert(atlas.pixels.end(), {mix(60, 120), mix(160, 100), mix(40, 80), std::uint8_t(size >= 64 ? 255 * blade : 160)});
+                }
+        const auto views = atlas.UploadToD3D11TextureArrays(device.Get());
+        r.SetDiffuseAtlas(views[0].Get());
+        const auto scene = BuildSingleHeroFlyInScene();
+        r.AddAsset(scene.assets.front());
+        r.AddInstance(0, Store(XMMatrixTranslation(0, -50000.f, 0)), 20); // behind the camera
+        REQUIRE(r.CommitScene(&error));
+
+        SgrsGrassCache grass;
+        SgrsMeshRecord mesh;
+        mesh.nifPath = "meshes\\landscape\\grass\\blade.nif";
+        mesh.alphaThreshold = .5f;
+        if (v.stacked) mesh.flags = 4u;
+        for (const auto [y, z] : {std::pair{-60.f, 0.f}, {60.f, 0.f}, {60.f, 120.f}, {-60.f, 120.f}}) {
+            SgrsGrassVertex q{};
+            q.pos[1] = y;
+            q.pos[2] = z;
+            q.uvHalf = PackHalf2((y + 60.f) / 120.f, z / 120.f);
+            grass.vertices.push_back(q);
+        }
+        grass.indices = {0, 1, 2, 0, 2, 3};
+        mesh.vertexCount = 4;
+        mesh.indexCount = 6;
+        mesh.boundingRadius = std::hypot(60.f, 120.f);
+        grass.meshes.push_back(mesh);
+        SgrsCellRecord cell;
+        cell.cellX = 0;
+        cell.cellY = int(v.distance / 4096.f);
+        cell.instanceCount = std::uint32_t(v.plants);
+        for (int i = 0; i < v.plants; ++i) {
+            SgrsGrassInstance g{};
+            g.pos[0] = 200.f + 3840.f / v.plants * i;
+            g.pos[1] = v.distance;
+            g.packed = PackGrassInstanceMeta(0, 1.5707963f, 1.f, 1.f);
+            grass.instances.push_back(g);
+        }
+        grass.cells.push_back(cell);
+        const std::uint32_t slice = 1;
+        REQUIRE(r.UploadGrassCache(std::move(grass), {&slice, 1}, &error));
+        r.SetDistantGrass(true, 20000.f);
+        r.SetGrassThinning(0.f);
+
+        ExternalRenderParams p;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0, 0, float(w), float(h), 0, 1};
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {2000.f, 0, 60.f};
+        p.mainRTV = color.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.sunColor = {};
+        p.skyAmbient = p.groundAmbient = {.6f, .6f, .6f};
+        p.enableGrass = true;
+        if (v.lit) {
+            const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+            INFO(error);
+            REQUIRE(loaded);
+            p.nativeLighting = &native;
+        }
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved() == v.lit);
+        const auto pixels = ReadTexels32(device.Get(), context.Get(), color.tex.Get());
+        std::size_t drawn = 0;
+        double red = 0, green = 0;
+        for (UINT i = 0; i < w * h; ++i) {
+            if (HalfAt(pixels, i, 1) <= .01f) continue;
+            ++drawn;
+            red += HalfAt(pixels, i, 0);
+            green += HalfAt(pixels, i, 1);
+        }
+        if (v.greenToRed) *v.greenToRed = green / std::max(red, 1e-9);
+        return drawn;
+    }
+}
+
+TEST_CASE("Distant grass keeps the color of its blades, not of the sheet around them", "[gpu][external][grass]")
+{
+    for (const bool lit : {false, true}) {
+        CAPTURE(lit);
+        double close = 0, distant = 0;
+        CHECK(CountBladePixels({.lit = lit, .distance = 800.f, .plants = 32, .striped = true, .greenToRed = &close}) > 200);
+        CHECK(CountBladePixels({.lit = lit, .plants = 32, .striped = true, .greenToRed = &distant}) > 200);
+        CAPTURE(close, distant);
+        CHECK(close > 1.7); // 1.03 for an even mix of the sheet
+        CHECK(distant > .7 * close);
+        // Half of the sheet is color, so the color stays green only if the samples for it stay in that half.
+        double stacked = 0;
+        CHECK(CountBladePixels({.lit = lit, .plants = 32, .striped = true, .stacked = true, .greenToRed = &stacked}) > 200);
+        CAPTURE(stacked);
+        CHECK(stacked > 1.2);
+    }
+}
+
+TEST_CASE("Distant grass keeps its blades when the last levels of a texture have none", "[gpu][external][grass]")
+{
+    for (const bool lit : {false, true}) {
+        CAPTURE(lit);
+        const auto whole = CountBladePixels({.lit = lit}); // each plant is five pixels tall
+        CHECK(whole > 200);
+        CHECK(CountBladePixels({.emptyBelow = 16, .lit = lit}) == whole);
+        CHECK(CountBladePixels({.emptyBelow = 65, .lit = lit}) == 0); // nothing left to draw at any level
+    }
+}
+
 TEST_CASE("Reused grass matches a full draw of a still view and follows visible changes at once", "[gpu][external][grass][reuse]")
 {
     ComPtr<ID3D11Device> device;
