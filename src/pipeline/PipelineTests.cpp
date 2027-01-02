@@ -3680,11 +3680,11 @@ TEST_CASE("Grass keeps the colour and alpha of its own DDS levels", "[synthetic]
     Scratch temp;
     // Opaque green on the left, clear black on the right. Every smaller level is darker, like a real blade sheet.
     constexpr unsigned size = 64;
-    const auto make = [&](const char *name, bool stack, unsigned levels) {
+    const auto make = [&](const char *name, bool stack, unsigned levels, bool squareStack = false) {
         const auto file = temp.path / name;
         const auto level = [&](unsigned n, unsigned index) {
             std::vector<uint32_t> data(n * n * (stack ? 2 : 1), 0x0aff8080u);
-            for (unsigned i = 0; i < n * n; ++i)
+            for (unsigned i = 0; i < n * n / (squareStack ? 2 : 1); ++i)
                 data[i] = i % n < std::max(1u, n / 2) ? 0xff000000u | (240u - 30u * index) << 8 : 0u;
             return data;
         };
@@ -3702,24 +3702,26 @@ TEST_CASE("Grass keeps the colour and alpha of its own DDS levels", "[synthetic]
     };
     make("stack.dds", true, 7);
     make("square.dds", false, 5); // Ends at 4x4, as many BC exports do.
+    make("squareStack.dds", false, 5, true); // A diffuse half only n/2 rows high at mip n.
     make("short.dds", false, 2);
     world::VirtualFileSystem vfs;
     vfs.MountLooseRoot(temp.path);
-    const std::array<std::string, 3> paths{"stack.dds", "square.dds", "short.dds"};
+    const std::array<std::string, 4> paths{"stack.dds", "square.dds", "squarestack.dds", "short.dds"};
     for (auto format : {AtlasFormat::RGBA8, AtlasFormat::BC3})
     {
         CAPTURE(format);
-        AtlasOptions options{size, 4, AtlasKind::Diffuse, format};
+        AtlasOptions options{size, 5, AtlasKind::Diffuse, format};
         options.grassOnly = paths;
         const auto atlas = BakeDistantTextureAtlas(vfs, paths, options);
-        REQUIRE(atlas.paths.size() == 4);
-        const size_t stride = atlas.pixels.size() / 4;
+        REQUIRE(atlas.paths.size() == 5);
+        const size_t stride = atlas.pixels.size() / 5;
         const size_t texel = format == AtlasFormat::BC3 ? 1 : 4;
-        for (unsigned slice : {1u, 2u})
+        for (unsigned slice : {1u, 2u, 3u})
         {
             CAPTURE(slice);
             const auto *mip = atlas.pixels.data() + slice * stride;
-            for (unsigned n = size, index = 0; n >= 4; n /= 2, ++index)
+            // Square stacks average the 8x8 diffuse mip below that size.
+            for (unsigned n = size, index = 0; n >= (slice == 3 ? 8u : 4u); n /= 2, ++index)
             {
                 CAPTURE(n);
                 const auto [green, alpha] = greenAlpha(mip, n, 0, n - 1, format);
@@ -3730,10 +3732,10 @@ TEST_CASE("Grass keeps the colour and alpha of its own DDS levels", "[synthetic]
                 mip += n * n * texel;
             }
         }
-        options.grassOnly = std::span(paths).first(2);
+        options.grassOnly = std::span(paths).first(3);
         const auto rebuilt = BakeDistantTextureAtlas(vfs, paths, options);
         // Too short to serve distant blades, so it is still rebuilt from its base level.
-        CHECK(std::equal(rebuilt.pixels.begin() + 3 * stride, rebuilt.pixels.end(), atlas.pixels.begin() + 3 * stride));
+        CHECK(std::equal(rebuilt.pixels.begin() + 4 * stride, rebuilt.pixels.end(), atlas.pixels.begin() + 4 * stride));
     }
 }
 
@@ -4545,7 +4547,7 @@ TEST_CASE("Source-mip-0 calibration prevents low-cutoff foliage bloat and preser
         }
     }
 
-    // Verify recipe 5 -> 6 incremental reuse upgrade: opaque slices HIT, cutout slices REBAKE.
+    // Upgrade from recipe 5. Opaque slices hit, cutout slices rebake.
     {
         writeDds(scratch.path / "opaque_bark.dds", false, 128, std::vector<uint32_t>(128 * 128, 0xff405060u));
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -4561,7 +4563,7 @@ TEST_CASE("Source-mip-0 calibration prevents low-cutoff foliage bloat and preser
         current.Save(prevAtlas);
         auto idxBytes = read(reuse.outputIndex);
         REQUIRE(idxBytes.size() == 28 + 3 * 88 + 8);
-        // Rewrite index header as a v1 recipe-5 index (exercises recipe 5 -> 6 upgrade path).
+        // Rewrite index header as a v1 recipe-5 index.
         const auto prevIdx = scratch.path / "r5.sidx";
         idxBytes[4] = 1; // version 1 (digest-only records, no trailing XXH64)
         idxBytes[8] = 5; // recipe 5
@@ -4580,7 +4582,7 @@ TEST_CASE("Source-mip-0 calibration prevents low-cutoff foliage bloat and preser
         CHECK(reuse.hits == 1); // opaque_bark.dds reused, box_needles.dds rebaked!
         CHECK(upgraded.pixels == current.pixels);
 
-        // Warm recipe-6 reuse hits BOTH slices (including fastSources).
+        // Warm reuse hits BOTH slices (including fastSources).
         reuse.previousAtlas = scratch.path / "r6_current.satl";
         upgraded.Save(reuse.previousAtlas);
         reuse.previousIndex = reuse.outputIndex;
@@ -4588,6 +4590,112 @@ TEST_CASE("Source-mip-0 calibration prevents low-cutoff foliage bloat and preser
         const auto warm = BakeDistantTextureAtlas(vfs, pair, opts, nullptr, &reuse);
         CHECK(reuse.hits == 2);
         CHECK(warm.pixels == current.pixels);
+    }
+}
+
+TEST_CASE("Sparse one-pixel pine needles survive a Balanced atlas bake", "[synthetic][cutout][pine]")
+{
+    Scratch scratch;
+    constexpr unsigned side = 2048;
+    std::vector<uint32_t> pixels(side * side);
+    std::vector<cutout::Texel> source(side * side);
+    // Sprays of slanted needles with varying opacity. At most eight painted
+    // pixels fall in one 8x8 footprint, even for a fully opaque stroke.
+    std::mt19937 rng(42);
+    for (unsigned y = 0; y < side; y += 128)
+        for (unsigned x = 0; x < side; x += 128)
+        {
+            const unsigned length = 40 + rng() % 60;
+            const unsigned start = rng() % (128 - length);
+            const unsigned count = 2 + rng() % 9;
+            for (unsigned needle = 0; needle < count; ++needle)
+            {
+                const auto alpha = uint8_t(192 + rng() % 64);
+                for (unsigned i = 0; i < length; ++i)
+                {
+                    const size_t index = (y + start + i) * side + x + needle * 9 + i / 3;
+                    pixels[index] = (uint32_t(alpha) << 24) | 0x00008000u;
+                    source[index][3] = alpha;
+                }
+            }
+        }
+    writeDds(scratch.path / "pine.dds", false, side, pixels);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(scratch.path);
+    const std::array<std::string, 1> paths{"pine.dds"};
+    for (unsigned cutoff : {80u, 96u, 128u, 192u})
+    {
+        const double target = cutout::filteredCoverage(source, side, float(cutoff));
+        REQUIRE(target > .001);
+        const std::array<std::pair<std::string, float>, 1> tests{{{paths[0], cutoff / 255.f}}};
+        AtlasOptions options{256, 2, AtlasKind::Diffuse, AtlasFormat::BC3};
+        options.diffuseTests = tests;
+        // Without a foliage declaration the same source takes the original
+        // 4x path. Its cached slice must not bypass the foliage solve.
+        AtlasReuse reuse;
+        reuse.outputIndex = scratch.path / "plain.sidx";
+        const auto plain = BakeDistantTextureAtlas(vfs, paths, options, nullptr, &reuse);
+        REQUIRE(plain.paths.size() == 2);
+        reuse.previousAtlas = scratch.path / "plain.satl";
+        plain.Save(reuse.previousAtlas);
+        reuse.previousIndex = reuse.outputIndex;
+        reuse.outputIndex.clear();
+        options.foliageUses = paths;
+        const auto atlas = BakeDistantTextureAtlas(vfs, paths, options, nullptr, &reuse);
+        REQUIRE(atlas.paths.size() == 2);
+        CHECK(reuse.hits == 0);
+        if (cutoff <= 96) CHECK(atlas.pixels == plain.pixels);
+        const uint8_t *mip = atlas.pixels.data() + atlas.pixels.size() / 2;
+        const uint8_t *baseline = plain.pixels.data() + plain.pixels.size() / 2;
+        // Independently sample the first trilinear transition. Surviving
+        // peaks in different locations can still thin out between mips.
+        auto halfway = [&](const uint8_t *base) {
+            constexpr unsigned samples = 1024;
+            unsigned kept = 0;
+            for (unsigned y = 0; y < samples; ++y)
+                for (unsigned x = 0; x < samples; ++x)
+                {
+                    auto sample = [&](const uint8_t *level, unsigned n) {
+                        const float u = (x + .5f) * n / samples + n - .5f;
+                        const float v = (y + .5f) * n / samples + n - .5f;
+                        const unsigned i = unsigned(u), j = unsigned(v);
+                        auto alpha = [&](unsigned a, unsigned b) {
+                            return float(greenAlpha(level, n, a % n, b % n, options.format)[1]);
+                        };
+                        return std::lerp(std::lerp(alpha(i, j), alpha(i + 1, j), u - i),
+                                         std::lerp(alpha(i, j + 1), alpha(i + 1, j + 1), u - i), v - j);
+                    };
+                    kept += (sample(base, 256) + sample(base + 256 * 256, 128)) * .5f >= cutoff;
+                }
+            return double(kept) / (samples * samples);
+        };
+        if (cutoff >= 128)
+        {
+            const double oldMid = halfway(baseline), newMid = halfway(mip);
+            CAPTURE(cutoff, oldMid, newMid, target);
+            std::printf("pine cutoff %u half mip before %.6f after %.6f\n", cutoff, oldMid, newMid);
+            CHECK(newMid > oldMid + target * .25);
+            CHECK(newMid < target * 1.10);
+        }
+        for (unsigned n = 256; n >= 8; n /= 2)
+        {
+            auto coverage = [&](const uint8_t *level) {
+                std::vector<cutout::Texel> decoded(n * n);
+                for (unsigned y = 0; y < n; ++y)
+                    for (unsigned x = 0; x < n; ++x)
+                        decoded[y * n + x][3] = uint8_t(greenAlpha(level, n, x, y, options.format)[1]);
+                return cutout::filteredCoverage(decoded, n, float(cutoff));
+            };
+            const double area = coverage(mip), before = coverage(baseline);
+            CAPTURE(n, cutoff, area, before, target);
+            std::printf("pine cutoff %u mip %u before %.6f after %.6f target %.6f\n", cutoff, n, before, area, target);
+            if (cutoff >= 128 && n == 256) CHECK(before < target * .10);
+            if (cutoff == 192) CHECK(before == 0);
+            CHECK(area >= target * .85);
+            CHECK(area <= target * 1.15);
+            mip += n * n;
+            baseline += n * n;
+        }
     }
 }
 

@@ -20,6 +20,10 @@ struct Hotkey {
     int key{};
     bool ctrl{}, shift{}, alt{};
     static std::optional<Hotkey> Parse(std::string_view text);
+    static constexpr bool Supported(int vk) noexcept {
+        return (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') || (vk >= 0x70 && vk <= 0x87) ||
+               vk == 0x24 || vk == 0x23 || vk == 0x2D; // Home, End, Insert
+    }
     std::string Text() const;
     // Once for each press, with exactly these modifiers. `down` tells whether a virtual key is down, and `held`
     // keeps the state between two calls.
@@ -228,6 +232,8 @@ struct Config {
     bool enableDistantFx = true;
     // Settings are copied for every frame. Share the immutable load-time filters.
     std::shared_ptr<const viewer::ExclusionRules> exclusions;
+    bool ExcludesTrees() const noexcept;
+    std::uint32_t LodFilter(bool active, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept;
     // True when the active LOD draw filter suppresses every category Nanite is configured to own.
     // ExcludeTrees leaves tree LOD to the game by default. Only the objects bit is required.
     bool DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept;

@@ -1,5 +1,7 @@
-#include "PCH.h"
 #include "SettingsPanel.h"
+#include "SettingsPanelInput.h"
+#include <wrl/client.h>
+#include <spdlog/spdlog.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <algorithm>
@@ -10,18 +12,20 @@
 #include <mutex>
 
 namespace snan::skse {
+using panel_input::input;
+using panel_input::open;
+
 namespace {
 using Microsoft::WRL::ComPtr;
 
-struct Press { int key; bool mouse, down; };
-struct {
-    std::mutex lock;
-    std::vector<Press> presses;
-    float x{}, y{}, wheel{};
-} input;
-std::atomic<bool> open{};
 ImGuiContext* gui{};
 ID3D11Device* guiDevice{};
+// Creating the first ImGui context also makes it current. Save the caller
+// before Begin(), including when there was no context on entry.
+struct RestoreImGuiContext {
+    ImGuiContext* previous = ImGui::GetCurrentContext();
+    ~RestoreImGuiContext() { ImGui::SetCurrentContext(previous); }
+};
 std::chrono::steady_clock::time_point lastFrame{};
 ImVec2 pointer{-1, -1};
 float uiScale{};
@@ -39,109 +43,6 @@ bool readExperimentalChoices{};
 bool chosenGpuBvh{};
 bool chosenCompactPool{};
 int draftMinClusters{64};
-
-ImGuiKey Translate(std::uint32_t scan) {
-    switch (scan) {
-    case 0x0F: return ImGuiKey_Tab;
-    case 0x1C: return ImGuiKey_Enter;
-    case 0x39: return ImGuiKey_Space;
-    case 0xC8: return ImGuiKey_UpArrow;
-    case 0xD0: return ImGuiKey_DownArrow;
-    case 0xCB: return ImGuiKey_LeftArrow;
-    case 0xCD: return ImGuiKey_RightArrow;
-    default: return ImGuiKey_None;
-    }
-}
-
-// The shortcuts, packed so that the input thread can read them at any time.
-struct OwnKey {
-    std::atomic<std::uint32_t> packed{};
-    std::atomic<std::uint64_t> triggeredAtMs{};
-    bool held{};
-};
-std::array<OwnKey, 3> ownKeys;
-// Modifier state tracked directly from the synchronized DirectInput event stream so
-// quick Ctrl+Shift+F9 taps never leak F9 Quick Load if modifiers lift before dispatch,
-// while clearing cleanly on focus loss (Alt-Tab) and timing out stale bits.
-HotkeyModifierTracker diMods;
-
-std::uint32_t Pack(const Hotkey& h) {
-    if (!h.key) return 0;
-    const auto scan = ::MapVirtualKeyW(UINT(h.key), MAPVK_VK_TO_VSC_EX);
-    // DirectInput marks the extended keys with the top bit.
-    const auto code = (scan & 0xFF) | ((scan & 0xFF00) == 0xE000 ? 0x80u : 0u);
-    return code | std::uint32_t(h.ctrl) << 8 | std::uint32_t(h.shift) << 9 | std::uint32_t(h.alt) << 10;
-}
-// From a press with the right modifiers until the key is up again.
-bool IsOwnKey(const RE::ButtonEvent& button, std::uint64_t now) {
-    for (auto& own : ownKeys) {
-        const auto key = own.packed.load(std::memory_order_relaxed);
-        if (!key || (key & 0xFF) != button.GetIDCode()) continue;
-        const auto asyncDown = [](int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; };
-        const bool ctrl = diMods.Ctrl(asyncDown(VK_CONTROL), now);
-        const bool shift = diMods.Shift(asyncDown(VK_SHIFT), now);
-        const bool alt = diMods.Alt(asyncDown(VK_MENU), now);
-        const auto trig = own.triggeredAtMs.load(std::memory_order_relaxed);
-        const bool recentTrigger = trig != 0 && now >= trig && (now - trig) <= HotkeyModifierTracker::kMaxStaleMs;
-        if (button.IsDown())
-            own.held = recentTrigger || (ctrl == bool(key & 0x100) && shift == bool(key & 0x200) && alt == bool(key & 0x400));
-        if (own.held || recentTrigger) {
-            if (button.IsUp()) own.held = false;
-            return true;
-        }
-    }
-    return false;
-}
-
-class Input final : public RE::BSTEventSink<RE::InputEvent*> {
-  public:
-    RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* events, RE::BSTEventSource<RE::InputEvent*>*) override {
-        // Other mods pass an empty list from memory that cannot be written to.
-        if (!events || !*events) return RE::BSEventNotifyControl::kContinue;
-        const bool shown = open.load(std::memory_order_relaxed);
-        // The game still sees keys go up, or it would think that a key held while opening is held forever.
-        auto** link = const_cast<RE::InputEvent**>(events);
-        const std::scoped_lock guard(input.lock);
-        const auto now = ::GetTickCount64();
-        for (auto* event = *events; event;) {
-            auto* next = event->next;
-            bool keep = !shown;
-            const auto* button = event->AsButtonEvent();
-            if (button && event->GetDevice() == RE::INPUT_DEVICE::kKeyboard)
-                diMods.Observe(button->GetIDCode(), !button->IsUp(), now);
-            if (button && event->GetDevice() == RE::INPUT_DEVICE::kKeyboard && IsOwnKey(*button, now)) keep = false;
-            else if (!shown) {
-                // Nothing to do.
-            } else if (button) {
-                keep = button->IsUp();
-                const auto id = button->GetIDCode();
-                const bool changed = button->IsDown() || button->IsUp();
-                if (event->GetDevice() == RE::INPUT_DEVICE::kMouse) {
-                    using Key = RE::BSWin32MouseDevice::Key;
-                    if (id == Key::kWheelUp && button->IsPressed()) input.wheel += 1;
-                    else if (id == Key::kWheelDown && button->IsPressed()) input.wheel -= 1;
-                    else if (id < 3 && changed) input.presses.push_back({int(id), true, button->IsPressed()});
-                } else if (event->GetDevice() == RE::INPUT_DEVICE::kKeyboard && changed) {
-                    if (id == 0x01) {
-                        if (button->IsDown()) open.store(false);
-                    } else if (const auto key = Translate(id); key != ImGuiKey_None)
-                        input.presses.push_back({key, false, button->IsPressed()});
-                }
-            } else if (event->GetEventType() == RE::INPUT_EVENT_TYPE::kMouseMove) {
-                const auto* move = static_cast<RE::MouseMoveEvent*>(event);
-                input.x += float(move->mouseInputX);
-                input.y += float(move->mouseInputY);
-            }
-            if (keep) {
-                if (*link != event) *link = event;
-                link = &event->next;
-            }
-            event = next;
-        }
-        if (*link) *link = nullptr;
-        return RE::BSEventNotifyControl::kContinue;
-    }
-} listener;
 
 void Style(float scale) {
     auto& style = ImGui::GetStyle();
@@ -243,6 +144,41 @@ void Note(const std::string& text) {
     ImGui::PopTextWrapPos();
 }
 
+void Shortcuts(const Config& s, SettingsPanel::Result& result) {
+    const std::array bindings{s.menuKey, s.compactMenuKey, s.toggleKey};
+    ShortcutCapture state;
+    {
+        const std::scoped_lock guard(input.lock);
+        if (auto change = input.capture.Collect(s)) result.changes.push_back(std::move(*change));
+        state = input.capture;
+    }
+    Note("Select a shortcut, then press a key with optional Ctrl, Shift or Alt. Esc cancels.");
+    for (std::size_t i = 0; i < bindings.size(); ++i) {
+        const bool listening = state.slot == i;
+        ImGui::PushID(ShortcutCapture::keys[i]);
+        const auto label = (listening ? std::string("Press a key combo...") : bindings[i].Text()) + "###bind";
+        if (ImGui::Button(label.c_str(), {240.f * uiScale, 0.f})) {
+            const std::scoped_lock guard(input.lock);
+            if (listening) input.capture.Cancel();
+            else input.capture.Start(i);
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(ShortcutCapture::labels[i]);
+        ImGui::PopID();
+    }
+    if (state.error) ImGui::TextWrapped("%s", state.error);
+    if (state.slot) {
+        if (ImGui::Button("Cancel")) {
+            const std::scoped_lock guard(input.lock);
+            input.capture.Cancel();
+        }
+    } else {
+        if (ImGui::Button("Reset shortcuts"))
+            for (const auto* name : ShortcutCapture::keys) result.changes.push_back({"SkyrimNanite", name, ""});
+        Hint("Restore the shortcuts from your INI files.");
+    }
+}
+
 void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxWindowHeight) {
     const auto& s = v.settings;
     const auto toggle = [&](const char* label, bool on, const char* key, const char* hint) {
@@ -270,6 +206,7 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
 
     ImGui::Spacing();
     bool buildTabActive = false;
+    bool keysTabActive = false;
     if (ImGui::BeginTabBar("##SkyrimNaniteTabs")) {
         if (ImGui::BeginTabItem("Picture")) {
             ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, bodyHeightBudget()});
@@ -358,6 +295,15 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
                              ? std::format("Paper/flat map detected ({}), manually overridden on", v.flatWorldMapReason)
                              : std::format("Auto-skipped: paper/flat map detected ({})", v.flatWorldMapReason));
                 }
+                bool excludeTrees = s.ExcludesTrees();
+                if (ImGui::Checkbox("Use Skyrim's distant trees", &excludeTrees))
+                    r.changes.push_back({"Exclusions", "ExcludeTrees", OnOff(excludeTrees)});
+                Hint("Excludes ordinary TREE placements. Statics and special quest trees remain.\n"
+                     "Cannot restore trees baked into object LOD. Memory use may stay the same.");
+                Note("Requires installed tree LOD. Skyrim draws the distance while the scene reloads. No cache rebuild.");
+                if (!s.ExcludesTrees() && !s.suppressVanillaTreeLOD)
+                    Note("SuppressVanillaTreeLOD=false keeps Skyrim's trees visible alongside Nanite.");
+                ImGui::BeginDisabled(excludeTrees);
                 toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
                 if (s.treeSway) {
                     float sway = s.treeSwayStrength;
@@ -393,7 +339,10 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
                     if (ImGui::IsItemDeactivatedAfterEdit())
                         r.changes.push_back({"SkyrimNanite", "TreeSaturation", std::format("{:.2f}", treeSat)});
                     Hint("Adjust distant 3D tree foliage saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
+                }
+                ImGui::EndDisabled();
 
+                {
                     float objectBright = s.objectBrightness;
                     ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Object brightness  ").x);
                     ImGui::SliderFloat("Object brightness", &objectBright, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
@@ -763,6 +712,14 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("Keys")) {
+            keysTabActive = true;
+            ImGui::SetNextWindowSizeConstraints({0.f, 0.f}, {FLT_MAX, bodyHeightBudget()});
+            if (ImGui::BeginChild("##TabKeys", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened))
+                Shortcuts(s, r);
+            ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
     if (!buildTabActive) {
@@ -782,31 +739,26 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
     Hint("Goes back to SkyrimNanite.ini, and to your SkyrimNanite_Custom.ini if you have one.");
     ImGui::SameLine();
     if (ImGui::Button("Close")) open.store(false);
-    ImGui::SameLine();
     const auto keys = s.MenuKeys();
-    ImGui::TextDisabled(keys.empty() ? "Esc" : "Esc or %s", keys.c_str());
+    const auto closeHint = keys.empty() ? "Esc" : "Esc or " + keys;
+    ImGui::SameLine();
+    if (ImGui::CalcTextSize(closeHint.c_str()).x <= ImGui::GetContentRegionAvail().x)
+        ImGui::TextDisabled("%s", closeHint.c_str());
+    else {
+        ImGui::TextDisabled("Esc");
+        Hint(closeHint.c_str());
+    }
+    if (!keysTabActive || r.reset || !open.load()) {
+        const std::scoped_lock guard(input.lock);
+        input.capture.Cancel();
+    }
 }
 } // namespace
 
-bool SettingsPanel::ListenToInput() {
-    auto* devices = RE::BSInputDeviceManager::GetSingleton();
-    if (!devices) return false;
-    devices->PrependEventSink<RE::InputEvent*>(&listener);
-    return true;
-}
-void SettingsPanel::KeepKeys(const std::array<Hotkey, 3>& keys) {
-    for (std::size_t i = 0; i < keys.size(); ++i) ownKeys[i].packed.store(Pack(keys[i]));
-}
-void SettingsPanel::NoteKeyTriggered(std::size_t index) {
-    if (index < ownKeys.size()) ownKeys[index].triggeredAtMs.store(::GetTickCount64(), std::memory_order_relaxed);
-}
-void SettingsPanel::SyncModifiers(bool foreground, bool ctrl, bool shift, bool alt) {
-    const std::scoped_lock guard(input.lock);
-    diMods.Sync(foreground, ctrl, shift, alt, ::GetTickCount64());
-}
 bool SettingsPanel::Open() { return open.load(std::memory_order_relaxed); }
 void SettingsPanel::Toggle() {
     const std::scoped_lock guard(input.lock);
+    input.capture.Cancel();
     input.presses.clear();
     input.x = input.y = input.wheel = 0;
     pointer = {-1, -1};
@@ -825,6 +777,7 @@ SettingsPanel::Result SettingsPanel::Draw(ID3D11Device* device, ID3D11DeviceCont
     if (!resource || FAILED(resource.As(&texture))) return result;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
+    const RestoreImGuiContext restore;
     if (!Begin(device, context, float(desc.Width), float(desc.Height), true)) {
         open.store(false);
         spdlog::warn("[Panel] The settings window is not available on this device");
@@ -852,6 +805,7 @@ void SettingsPanel::DrawToast(ID3D11Device* device, ID3D11DeviceContext* context
     if (!resource || FAILED(resource.As(&texture))) return;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
+    const RestoreImGuiContext restore;
     if (!Begin(device, context, float(desc.Width), float(desc.Height), false)) return;
     ImGui::SetNextWindowPos({20.f * uiScale, 20.f * uiScale}, ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.78f);
@@ -873,9 +827,12 @@ void SettingsPanel::Shutdown() {
     cachePreviewOpen = false;
     cachePreviewToken = 0;
     if (!gui) return;
-    ImGui::SetCurrentContext(gui);
-    if (guiDevice) ImGui_ImplDX11_Shutdown();
-    guiDevice = nullptr;
+    if (guiDevice) {
+        const RestoreImGuiContext restore;
+        ImGui::SetCurrentContext(gui);
+        ImGui_ImplDX11_Shutdown();
+        guiDevice = nullptr;
+    }
     ImGui::DestroyContext(gui);
     gui = nullptr;
 }

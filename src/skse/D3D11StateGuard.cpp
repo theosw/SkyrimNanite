@@ -1,6 +1,27 @@
 #include "D3D11StateGuard.h"
 
 namespace snan::skse {
+namespace {
+// OMSetRenderTargets clears *all* OM UAVs, including u8..u63 on FL 11.1.
+// Checking only the eight slots shared with RTVs can undo an exact state swap.
+bool GetTargetsAndCheckForUavs(ID3D11DeviceContext* context, UINT count, ID3D11RenderTargetView** targets,
+                              ID3D11DepthStencilView** depth) {
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    context->GetDevice(&device);
+    const UINT slots = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT
+                                                                           : D3D11_PS_CS_UAV_REGISTER_COUNT;
+    std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> outputs{};
+    context->OMGetRenderTargetsAndUnorderedAccessViews(count, targets, depth, 0, slots, outputs.data());
+    bool busy = false;
+    for (UINT i = 0; i < slots; ++i) {
+        if (!outputs[i]) continue;
+        busy = true;
+        outputs[i]->Release();
+    }
+    return busy;
+}
+} // namespace
+
 HRESULT D3D11PassContext::Initialize(ID3D11Device* device, ID3D11DeviceContext* context) {
     scratch_.Reset();
     context_.Reset();
@@ -21,14 +42,8 @@ D3D11StateGuard::D3D11StateGuard(const D3D11PassContext& pass) : context_(pass.c
     // The runtime swaps all pipeline slots together, including shader class instances,
     // constant-buffer ranges, stream-output offsets, OM UAVs and hull/domain state.
     if (!context_ || !pass.scratch_) return;
-    std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> outputs{};
-    context_->OMGetRenderTargetsAndUnorderedAccessViews(static_cast<UINT>(targets_.size()), targets_[0].GetAddressOf(), &depth_,
-                                                        0, static_cast<UINT>(outputs.size()), outputs.data());
-    for (auto* view : outputs)
-        if (view) {
-            hasOutputs_ = true;
-            view->Release();
-        }
+    hasOutputs_ = GetTargetsAndCheckForUavs(context_.Get(), static_cast<UINT>(targets_.size()),
+                                            targets_[0].GetAddressOf(), &depth_);
     context_->OMGetDepthStencilState(&depthState_, &stencil_);
     context_->OMGetBlendState(&blendState_, blendFactor_, &sampleMask_);
     context_->RSGetState(&rasterizer_);
@@ -58,14 +73,9 @@ D3D11DrawGuard::D3D11DrawGuard(ID3D11DeviceContext* context) {
     context->GSGetShader(&geometry, nullptr, nullptr);
     context->HSGetShader(&hull, nullptr, nullptr);
     if (geometry || hull) return;
-    std::array<ID3D11UnorderedAccessView*, D3D11_PS_CS_UAV_REGISTER_COUNT> outputs{};
-    context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, static_cast<UINT>(outputs.size()), outputs.data());
-    bool busy = false;
-    for (auto* view : outputs)
-        if (view) busy = true, view->Release();
-    if (busy) return;
+    if (GetTargetsAndCheckForUavs(context, static_cast<UINT>(targets_.size()), targets_[0].GetAddressOf(), &depth_))
+        return;
     context_ = context;
-    context->OMGetRenderTargets(static_cast<UINT>(targets_.size()), targets_[0].GetAddressOf(), &depth_);
     context->OMGetDepthStencilState(&depthState_, &stencil_);
     context->OMGetBlendState(&blendState_, blend_, &mask_);
     context->RSGetState(&raster_);

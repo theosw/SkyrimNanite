@@ -1,8 +1,8 @@
 # Game versions
 
-This build accepts the six desktop SE/AE combinations below, plus **experimental
-Skyrim VR 1.4.15** when built with `SNAN_VR=ON` (the standard `0.5.0` single-DLL
-package). Install SKSE64 (or SKSEVR 2.0.12 on VR) for your store and game version,
+This build accepts the seven desktop SE/AE combinations below, plus **experimental
+Skyrim VR 1.4.15** when built with `SNAN_VR=ON`. Steam 1.6.1130 support was added
+after 0.5.0. Install SKSE64 (or SKSEVR 2.0.12 on VR) for your store and game version,
 plus the matching Address Library table for that executable.
 **Experimental** means the plugin accepts the version and keeps its hook
 checks enabled. A successful launch alone does not establish that every
@@ -14,6 +14,7 @@ rendering feature works.
 | Steam 1.6.1170 | Standard | 1.6.1170.0 | 1.6.1170.0 | Previously played on LoreRim and HexRim, 42/42 offline checks on a reference image |
 | Steam 1.6.640 | **Experimental** | 1.6.640.0 | 1.6.640.0 | All audited Address Library IDs resolve; 24/24 data, vtable, and getter checks pass on the Steam depot executable (18 `.text` code sites are SteamStub-encrypted on disk and checked live at load) |
 | GOG 1.6.659 | **Experimental** | 1.6.659.1 | 1.6.659.0 | All audited Address Library IDs resolve. Executable still needed |
+| Steam 1.6.1130 | **Experimental** | 1.6.1130.0 | 1.6.1130.0 | 42/42 offline checks on the original depot executable. In-game validation pending |
 | GOG 1.6.1179 | **Experimental** | 1.6.1179.1 | 1.6.1179.0 | 42/42 offline checks on the original executable from a ZIP |
 | Steam 1.7.104 | **Experimental** | 1.7.104.0 | 1.7.104.0 | 42/42 offline checks on the unmodified depot executable |
 
@@ -82,6 +83,35 @@ sites still need those exact executables.
   must lead to `31633`. A mismatch skips that hook.
 - Active-cell submission stays restricted to Steam 1.6.1170.
 
+## Steam 1.6.1130 offline evidence
+
+The depot image recorded in `RuntimeProfiles.h` has readable `.text` and no
+`.bind` section. Its format 2 table resolves all 48 distinct IDs in the 42
+checks. Disassembly confirmed whole, position-independent instruction prefixes
+at all 13 entry detours and these direct calls (offsets from the named ID).
+
+| Site | Caller + offset | Callee |
+| --- | --- | --- |
+| Renderer end fallback | `77246 + 0x09` | `109135` |
+| Render-world anchor | `106583 + 0x84` | `106609` |
+| Render-world deferred | `106583 + 0x308` | `106587` |
+| DetachAll release | `31839 + 0x18A` | `31633` |
+
+The unique null-block branch pattern starts at `31837 + 0x2A5`. Its patched
+jump lands at `+0x2CB`, the instruction after both visibility paths. The
+12-byte subsegment signature matches ID `31847`. ID `523589` is absent.
+
+These additional layout checks used the 1.6.1130 instructions and CommonLib
+accessors. They are separate from the automated inventory.
+
+| Area | Evidence in 1.6.1130 |
+| --- | --- |
+| World and cells | TES world space at `+0x148`. Cell constructor `18876` initializes cell data at `+0x68`, water at `+0x78`, lock at `+0x120` and world space at `+0x128`. |
+| Plugin lists | `13716` reads TESDataHandler full and light arrays at `+0xD70` and `+0xD88`, with counts at `+0xD80` and `+0xD98`. |
+| Scene visibility | `70272` initializes NiAVObject flags at `+0xF4` and user data at `+0xF8`. The OnVisible hook uses the NiCullingProcess base fields at `+0x08`, `+0x18` and `+0x20` (constructor `71079`). |
+| Renderer and camera | Depth stencils start at `+0x2018`. Camera lookup `77503` uses State cache pointer/count `+0xA8/+0xB8`, stride `0x290` and jitter byte `+0x284`. |
+| Shaders | Accumulator flags at `+0x128`, render mode at `+0x150`, shader filename at `+0x88` and ImageSpaceManager sunlight scale at `+0xE0`. |
+
 ## Reproduce the offline checks
 
 Run from the repository root. The audit reads files without launching Skyrim.
@@ -104,14 +134,15 @@ directory to include the optional test against the recorded table hashes.
 The 42 checks cover 18 code sites, 6 virtual function slots, 16 data addresses
 and 2 getters. Calls and virtual slots with known target IDs must lead to the
 expected addresses. A `.bind` section alone says nothing about whether the
-checks will pass. Try the original file first. The 1.7.104 depot file passes
-as supplied. A stock 1.6.1170 file failed most code checks, while the retained
+checks will pass. Try the original file first. The 1.6.1130 and 1.7.104 depot files
+pass as supplied. A stock 1.6.1170 file failed most code checks, while the retained
 1.6.1170 reference passed. A failure on disk needs investigation before
 drawing conclusions about the running game.
 
 The DLL check reads the exports and exercises Query with a stand-in SKSE
-interface in 46 game/editor cases. Unit tests cover all 36 pairings of the
-six SKSE and file identities. These tests do not run Load inside Skyrim.
+interface in 52 game/editor cases. Pass `--vr` for a VR-enabled DLL. Unit tests
+cover all 49 pairings of the seven desktop SKSE and file identities.
+These tests do not run Load inside Skyrim.
 Keep the exact executable SHA-256 and table hashes with the profiles when
 recording new evidence. A complete offline pass alone leaves the support
 label experimental.

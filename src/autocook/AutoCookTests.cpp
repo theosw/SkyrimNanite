@@ -374,6 +374,20 @@ TEST_CASE("Asking whether a drive can be written leaves nothing behind", "[synth
     CHECK_FALSE(Writable("\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\SkyrimNaniteCache"));
 }
 
+TEST_CASE("Panel tree exclusions and shortcuts leave AutoBuild inputs unchanged", "[synthetic][autocook][panel]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto ini = game.data / "SKSE/Plugins/SkyrimNanite.ini", own = temp.path / "own.ini";
+    write(ini, "[Cache]\nAutoBuild=true\nWorlds=Tamriel\n");
+    const auto key = InputKey(game, MakePlan(game, Settings::Load(ini, own)));
+    for (const auto* flag : {"true", "false"}) {
+        write(own, std::string("[SkyrimNanite]\nMenuKey=Alt+P\n[Exclusions]\nExcludeTrees=") + flag + "\n");
+        const auto settings = Settings::Load(ini, own);
+        CHECK(settings.automatic);
+        CHECK(InputKey(game, MakePlan(game, settings)) == key);
+    }
+}
+
 TEST_CASE("Settings come from the mod, then from the player", "[synthetic][autocook]") {
     Folder temp;
     write(temp.path / "mod.ini", "[Cache]\nAutoBuild=true\nDetail=auto\nCachePath=\nWorlds=0x3C, DLC2SolstheimWorld, bad\"name, 0x04000801, tamriel\n");
@@ -684,6 +698,37 @@ TEST_CASE("The key changes with the mod list and not with noise around it", "[sy
     auto other = plan;
     other.detail = Detail::Balanced;
     CHECK(InputKey(game, other) != key());
+}
+
+TEST_CASE("BOS transform contents and discovery folder participate in the bake key", "[synthetic][autocook][swaps]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto plan = MakePlan(game, {});
+    const auto key = [&] { return InputKey(game, plan); };
+    const auto plain = key();
+    const auto folder = game.data / "BaseObjectSwapper";
+    const auto root = game.data / "Trees_SWAP.ini", nested = folder / root.filename();
+    constexpr auto doubleSize = "[Transforms]\nTreePineForest01|scale(2.0)\n";
+    write(folder / "Unrelated.ini", doubleSize);
+    write(folder / "Backup/Trees_SWAP.ini", doubleSize);
+    CHECK(key() == plain);
+    write(root, doubleSize);
+    const auto legacy = key();
+    CHECK(legacy != plain);
+    fs::rename(root, nested);
+    const auto moved = key();
+    CHECK(moved != legacy);
+    CHECK(moved != plain);
+    const auto stamp = fs::last_write_time(nested);
+    fs::last_write_time(nested, stamp + std::chrono::hours(1));
+    CHECK(key() == moved);
+    write(nested, "[Transforms]\nTreePineForest01|scale(0.5)\n");
+    fs::last_write_time(nested, stamp);
+    CHECK(key() != moved);
+    write(root, doubleSize);
+    CHECK(key() != legacy);
+    fs::remove(nested);
+    CHECK(key() == legacy);
 }
 
 TEST_CASE("Only opted-in Tamriel and published seasons require complete terrain files",

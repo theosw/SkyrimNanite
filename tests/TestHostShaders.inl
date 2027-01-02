@@ -104,6 +104,12 @@ namespace SharedData {
     };
     struct LinearLightingSettings { bool enableLinearLighting; bool enableACEScg; float2 pad0; };
     struct IBLSettings { uint EnableIBL; float3 pad0; };
+    struct FoliageLightingSettings { uint EnableFoliageAmbientFlip; uint3 pad; };
+    cbuffer FeatureData : register(b6) {
+        FoliageLightingSettings foliageLightingSettings;
+        float WorldShadow;
+        float AmbientSlope;
+    };
     cbuffer SharedData : register(b5) {
         float3 DirLightDirection;
         float MipBias;
@@ -115,11 +121,11 @@ namespace SharedData {
     static const uint TonemapOwnerPostProcessing = 1;
     static const uint TonemapOwnerPostProcessingFallback = 3;
     static const GrassLightingSettings grassLightingSettings = {false, 0.8, 0, 0};
-    float3 GetAmbient(float3 n) { return 1 + MipBias; }
+    float3 GetAmbient(float3 n) { return 1 + MipBias - AmbientSlope * float3(1, n.y, n.x); }
 }
 namespace FrameBuffer {
     static const float3 CameraPosAdjust = 0, CameraPreviousPosAdjust = 0;
-    static const float3x3 CameraView = float3x3(1,0,0, 0,1,0, 0,0,1);
+    static const float3x3 CameraView = float3x3(1,0,0, 0,0,-1, 0,1,0);
 }
 #endif
 )";
@@ -163,8 +169,8 @@ namespace ColorManagement {
 #include "IBL/IBL.hlsli"
 #endif
 namespace ShadowSampling {
-    float3 GetDirectionalLighting() { return 0; }
-    float GetWorldShadow(float3 pos, float3 offset) { return 1; }
+    float3 GetDirectionalLighting() { return float3(1, 0, 0); }
+    float GetWorldShadow(float3 pos, float3 offset) { return SharedData::WorldShadow; }
 }
 )";
     std::ofstream(common / "MotionBlur.hlsli") << "namespace MotionBlur { float2 GetSSMotionVector(float4 a, float4 b) { return 0; } }\n";

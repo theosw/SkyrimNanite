@@ -10,7 +10,7 @@ profile and a test save.
 ## First build
 
 1. Steam 1.5.97 and 1.6.1170 have been tested in game. **Experimental support**
-   covers Steam 1.6.640 and 1.7.104 and GOG 1.6.659 and 1.6.1179.
+   covers Steam 1.6.640, 1.6.1130 and 1.7.104 and GOG 1.6.659 and 1.6.1179.
    Use Windows x64, SKSE64 for your store and game version, the matching
    Address Library, the Microsoft Visual C++ x64 runtime and a Direct3D 11
    graphics card. Install Python 3.10 or newer with Tcl/Tk.

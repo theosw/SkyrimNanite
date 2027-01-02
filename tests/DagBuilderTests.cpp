@@ -363,6 +363,37 @@ TEST_CASE("Dilation preserves the silhouette area of alpha-tested foliage cards"
     REQUIRE(coarse > plainCoarse);
 }
 
+TEST_CASE("Thin double-sided bough strips retain projected area through the default DAG", "[stage0][pine]")
+{
+    RawSubmeshInput mesh;
+    mesh.material.flags = kMaterialFlagAlphaTest | kMaterialFlagFoliage | kMaterialFlagDoubleSided;
+    mesh.material.alphaThreshold = 128.f / 255.f;
+    // Keep all cards in one partition so each depth is a complete cut.
+    for (unsigned card = 0; card < 24; ++card)
+        for (unsigned i = 0; i <= 8; ++i)
+        {
+            const auto a = unsigned(mesh.vertices.size());
+            for (unsigned side = 0; side < 2; ++side)
+            {
+                RawVertex v;
+                v.position = {float(i) * 2, float(card) * 3 + float(side), 0};
+                v.uv = {float(i) / 8, float(side)};
+                v.normal = {0, 0, 1};
+                mesh.vertices.push_back(v);
+            }
+            if (i < 8) mesh.indices.insert(mesh.indices.end(), {a, a + 2, a + 1, a + 1, a + 2, a + 3});
+        }
+    const auto asset = build({mesh});
+    REQUIRE(asset.submeshes.front().levelCount >= 2);
+    for (unsigned depth = 0; depth < asset.submeshes.front().levelCount; ++depth)
+    {
+        const float area = areaAtLevel(asset, depth);
+        CAPTURE(depth, area);
+        std::cout << "pine depth " << depth << " area " << area << '\n';
+        CHECK(area == Catch::Approx(24 * 16.f).epsilon(.05f));
+    }
+}
+
 TEST_CASE("Mirrored UVs split generated tangent frames at shared corners")
 {
     RawSubmeshInput mesh;

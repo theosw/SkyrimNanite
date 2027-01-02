@@ -82,28 +82,19 @@ std::pair<unsigned, unsigned> dllVersion(const fs::path& file) {
 }
 void findSwaps(Mo2Profile& result, const std::vector<fs::path>& roots,
                const std::unordered_map<std::string, fs::path>& files) {
-    std::vector<SwapFile> swaps;
-    for (const auto& [name, path] : files) {
-        if (name.contains('\\') || path.extension() != L".ini") continue;
-        const auto real = path.filename().string();
-        if (real.contains("_SWAP")) swaps.push_back({real, path});
-    }
-    if (swaps.empty()) return;
     const auto dll = fs::path("SKSE") / "Plugins" / "po3_BaseObjectSwapper.dll";
     const auto owner = std::ranges::find_if(roots, [&](const auto& r) { return fs::exists(r / dll); });
     if (owner == roots.end()) return;
     const auto [major, minor] = dllVersion(*owner / dll);
-    if (major != 3 && !(major == 2 && minor == 6)) {
-        result.swapWarning = "Base Object Swapper " + std::to_string(major) + "." + std::to_string(minor) +
-                             " is not supported. Its swapped objects keep their original models at a distance.";
-        return;
-    }
     constexpr std::array versions{SwapVersion::v30, SwapVersion::v31, SwapVersion::v32,
                                   SwapVersion::v33, SwapVersion::v34, SwapVersion::v35};
-    const auto version = major == 2 ? SwapVersion::v26 : versions[std::min<size_t>(minor, versions.size() - 1)];
-    for (auto& swap : swaps) swap.version = version;
-    std::ranges::sort(swaps, {}, &SwapFile::name);
-    result.swaps = std::move(swaps);
+    if (major == 4 && minor == 0) result.swaps = BaseSwaps::Files(SwapVersion::v40, files);
+    else if (major == 3) result.swaps = BaseSwaps::Files(versions[std::min<size_t>(minor, versions.size() - 1)], files);
+    else if (major == 2 && minor == 6) result.swaps = BaseSwaps::Files(SwapVersion::v26, files);
+    else if (!BaseSwaps::Files(SwapVersion::v35, files).empty() || !BaseSwaps::Files(SwapVersion::v40, files).empty()) {
+        result.swapWarning = "Base Object Swapper " + std::to_string(major) + "." + std::to_string(minor) +
+                             " is not supported. Its swapped objects keep their original models at a distance.";
+    }
 }
 // The few roots with SKSE plugins. Asking every mod for each file takes a while in a big profile.
 std::vector<fs::path> skseRoots(const std::vector<fs::path>& roots) {
@@ -495,7 +486,7 @@ Mo2Profile MountMo2Profile(VirtualFileSystem& vfs, const Mo2Options& o, const st
         }
         roots.push_back(stockPath(o));
     }
-    constexpr std::array<std::string_view, 4> folders{"meshes", "textures", "grass", "seasons"};
+    constexpr std::array<std::string_view, 5> folders{"meshes", "textures", "grass", "seasons", "baseobjectswapper"};
     std::vector<std::string> mounted;
     vfs.MountIndexedLooseRoots(roots, folders, [&] {
         mounted = selectFiles(result, o, profile, roots, vfs.IndexedLoose());

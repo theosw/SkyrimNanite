@@ -363,13 +363,16 @@ std::optional<Hotkey> Hotkey::Parse(std::string_view text) {
     while (!text.empty()) {
         const auto plus = text.find('+');
         std::string part;
-        for (const unsigned char c : text.substr(0, plus))
-            if (!std::isspace(c)) part += static_cast<char>(std::tolower(c));
+        auto token = text.substr(0, plus);
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.front()))) token.remove_prefix(1);
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back()))) token.remove_suffix(1);
+        for (const unsigned char c : token) part += static_cast<char>(std::tolower(c));
         text.remove_prefix(plus == text.npos ? text.size() : plus + 1);
+        if (plus != text.npos && text.empty()) return {};
         int n = 0;
-        if (part == "ctrl") h.ctrl = true;
-        else if (part == "shift") h.shift = true;
-        else if (part == "alt") h.alt = true;
+        if (part == "ctrl" && !h.ctrl) h.ctrl = true;
+        else if (part == "shift" && !h.shift) h.shift = true;
+        else if (part == "alt" && !h.alt) h.alt = true;
         else if (h.key) return {};
         else if (part.size() == 1 && std::isalnum(static_cast<unsigned char>(part[0])))
             h.key = std::toupper(static_cast<unsigned char>(part[0]));
@@ -379,14 +382,14 @@ std::optional<Hotkey> Hotkey::Parse(std::string_view text) {
         else if (part == "home") h.key = 0x24;
         else if (part == "end") h.key = 0x23;
         else if (part == "insert") h.key = 0x2D;
-        else if (part == "none") return Hotkey{};
+        else if (part == "none" && !h.ctrl && !h.shift && !h.alt && text.empty()) return Hotkey{};
         else return {};
     }
-    if (!h.key) return {};
+    if (!Supported(h.key)) return {};
     return h;
 }
 std::string Hotkey::Text() const {
-    if (!key) return "none";
+    if (!Supported(key)) return "none";
     std::string s;
     if (ctrl) s += "Ctrl+";
     if (shift) s += "Shift+";
@@ -416,13 +419,15 @@ bool Config::Save(const std::filesystem::path& own, std::span<const Change> chan
     return ini.SaveFile(own.c_str()) >= 0;
 }
 
-static std::shared_ptr<const viewer::ExclusionRules> LoadExclusions(const std::filesystem::path& file) {
+static std::shared_ptr<const viewer::ExclusionRules> LoadExclusions(const std::filesystem::path& file,
+                                                                 const std::filesystem::path& own) {
     // Only this section is additive. Keep multi-key mode out of the normal last-value-wins settings.
     CSimpleIniA lists(true, true);
     (void)lists.LoadFile(file.c_str());
     (void)lists.LoadFile(CustomIni(file).c_str());
     const auto separate = file.parent_path() / (file.stem().wstring() + L"_Exclude" + file.extension().wstring());
     (void)lists.LoadFile(separate.c_str());
+    if (!own.empty()) (void)lists.LoadFile(own.c_str());
     using Rules = viewer::ExclusionRules;
     Rules rules;
     const auto read = [&](const char* key, Rules::Kind kind) {
@@ -481,16 +486,18 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
         if (text == "auto") ini.SetValue(section, key, value);
     }
     Config c;
-    c.exclusions = LoadExclusions(file);
+    c.exclusions = LoadExclusions(file, own);
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "MenuKey", ""))) c.menuKey = *key;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "CompactMenuKey", ""))) c.compactMenuKey = *key;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "ToggleKey", ""))) c.toggleKey = *key;
     // One press must not do two things. The second key for the settings gives way to a key that was there before it.
+    if (c.toggleKey == c.menuKey) c.toggleKey = {};
     if (c.compactMenuKey == c.menuKey || c.compactMenuKey == c.toggleKey) c.compactMenuKey = {};
     c.evenGroundNoise = ini.GetBoolValue(section, "EvenGroundNoise", c.evenGroundNoise);
     c.enabled = ini.GetBoolValue(section, "Enabled", c.enabled);
     c.suppressVanillaObjectLOD = ini.GetBoolValue(section, "SuppressVanillaObjectLOD", c.suppressVanillaObjectLOD);
-    c.suppressVanillaTreeLOD = ini.GetBoolValue(section, "SuppressVanillaTreeLOD", !c.exclusions || !c.exclusions->ExcludeTrees());
+    // An older INI may explicitly suppress tree LOD. Never hide both sources.
+    c.suppressVanillaTreeLOD = !c.ExcludesTrees() && ini.GetBoolValue(section, "SuppressVanillaTreeLOD", true);
     c.guardNullObjectLodBlocks = ini.GetBoolValue(section, "GuardNullObjectLodBlocks", c.guardNullObjectLodBlocks);
     c.suppressObjectLODViaDrawFilter =
         ini.GetBoolValue(section, "SuppressObjectLODViaDrawFilter", c.suppressObjectLODViaDrawFilter);
@@ -700,9 +707,17 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     return c;
 }
 
+bool Config::ExcludesTrees() const noexcept {
+    return exclusions && exclusions->ExcludeTrees();
+}
+
+std::uint32_t Config::LodFilter(bool active, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept {
+    if (!active) return 0;
+    return (suppressVanillaObjectLOD ? objectsBit : 0u) | (suppressVanillaTreeLOD && !ExcludesTrees() ? treesBit : 0u);
+}
+
 bool Config::DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept {
-    const bool excludeTrees = exclusions && exclusions->ExcludeTrees();
-    return excludeTrees ? (filter & objectsBit) != 0 : filter == (objectsBit | treesBit);
+    return ExcludesTrees() ? (filter & objectsBit) != 0 : filter == (objectsBit | treesBit);
 }
 
 static std::string NgioOverlapWarning(int dyndolodMode, bool extendDistance) {

@@ -245,6 +245,9 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
 #if !defined(SNAN_DYNAMIC_LL) || !defined(SNAN_COLOR_MANAGEMENT) || !defined(SNAN_TONEMAP_OWNER) || !defined(GRASS_LIGHTING) || !defined(IBL)
 #error Expected Open Shaders with all of its features
 #endif
+#ifndef SNAN_FOLIAGE_AMBIENT_FLIP
+#error Missing the host's TREE_ANIM ambient control
+#endif
 #if defined(ENABLE_LL) || defined(ENABLE_ACESCG)
 #error The host defines these itself
 #endif)";
@@ -266,6 +269,14 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     REQUIRE(older);
     CHECK(warnings == "");
     fs::rename(host / "adapter", host / "Common/ColorManagement.hlsli");
+    // Keep the dynamic color API usable without the optional foliage control.
+    const auto sharedFile = host / "Common/SharedData.hlsli";
+    std::string layout{std::istreambuf_iterator<char>(std::ifstream(sharedFile).rdbuf()), {}};
+    const auto flip = layout.find("EnableFoliageAmbientFlip");
+    REQUIRE(flip != layout.npos);
+    std::ofstream(sharedFile) << layout.insert(flip, "Unused");
+    REQUIRE(compile("#ifdef SNAN_FOLIAGE_AMBIENT_FLIP\n#error No foliage control in this layout\n#endif"));
+    CHECK(warnings.empty());
     // The same headers taken for Community Shaders 2.x. This is what 0.2.4 did.
     std::string color{std::istreambuf_iterator<char>(std::ifstream(host / "Common/Color.hlsli").rdbuf()), {}};
     const auto name = color.find("float3 DiffuseToWorking(");
@@ -972,6 +983,7 @@ TEST_CASE("Active-cell submission leaves other executables and modified sites al
     using namespace activecell;
     auto bytes = submitSequence;
     REQUIRE(SupportsSubmission(1, 6, 1170, 0, bytes));
+    CHECK_FALSE(SupportsSubmission(1, 6, 1130, 0, bytes));
     CHECK_FALSE(SupportsSubmission(1, 6, 1179, 0, bytes));
     CHECK_FALSE(SupportsSubmission(1, 5, 97, 0, bytes));
     CHECK_FALSE(SupportsSubmission(1, 6, 1170, 1, bytes));
@@ -5593,6 +5605,7 @@ TEST_CASE("Two keys open the settings, and the second gives way to an older one"
     const auto taken = load("ToggleKey=Ctrl+Shift+N\n");
     CHECK(taken.toggleKey == compact);
     CHECK(taken.compactMenuKey == Hotkey{});
+    CHECK(load("ToggleKey=Shift+Home\n").toggleKey == Hotkey{});
 
     // A keyboard with these keys down.
     std::vector<int> keys;
@@ -5624,13 +5637,110 @@ TEST_CASE("Two keys open the settings, and the second gives way to an older one"
     CHECK_FALSE(Hotkey{}.Pressed(down, held)); // A key that is switched off.
 }
 
-TEST_CASE("Hotkeys are read as they are written") {
+TEST_CASE("Hotkeys are read as they are written", "[hotkey]") {
     CHECK(Hotkey::Parse("Shift+F10") == Hotkey{VK_F10, false, true, false});
     CHECK(Hotkey::Parse(" ctrl + alt + n ") == Hotkey{'N', true, false, true});
     CHECK(Hotkey::Parse("Insert") == Hotkey{VK_INSERT});
     CHECK(Hotkey::Parse("none") == Hotkey{});
-    for (const auto* wrong : {"", "Shift", "F25", "F0", "F1x", "Shift+Q+W", "Escape"}) CHECK_FALSE(Hotkey::Parse(wrong));
+    for (const auto* wrong : {"", "Shift", "F25", "F0", "F1x", "Shift+Q+W", "Escape", "LeftClick", "Ctrl+none",
+                              "none+Q", "Shift++I", "N+", "Alt+alt+X", "H ome", "F 1", "Ctrl+Shift+Alt"})
+        CHECK_FALSE(Hotkey::Parse(wrong));
     for (const auto* text : {"Shift+F10", "Ctrl+Shift+Alt+F24", "Home", "7", "none"}) CHECK(Hotkey::Parse(text)->Text() == text);
+    for (int vk = 1; vk <= 255; ++vk) {
+        if (!Hotkey::Supported(vk)) {
+            CHECK(Hotkey{vk}.Text() == "none");
+            continue;
+        }
+        for (unsigned mods = 0; mods < 8; ++mods) {
+            Hotkey key{vk, bool(mods & 1), bool(mods & 2), bool(mods & 4)};
+            CHECK(Hotkey::Parse(key.Text()) == key);
+        }
+    }
+}
+
+TEST_CASE("Shortcut capture consumes the finishing press until release", "[hotkey][panel]") {
+    CHECK(ShortcutCapture::VirtualKey(0x01) == VK_ESCAPE);
+    CHECK(ShortcutCapture::VirtualKey(0xC7) == VK_HOME);
+    CHECK(ShortcutCapture::VirtualKey(0xCF) == VK_END);
+    CHECK(ShortcutCapture::VirtualKey(0xD2) == VK_INSERT);
+    for (const auto scan : {0x47, 0x4F, 0x52})
+        CHECK_FALSE(Hotkey::Supported(ShortcutCapture::VirtualKey(scan)));
+    CHECK(ShortcutCapture::ScanCode(VK_HOME) == 0xC7);
+    CHECK(ShortcutCapture::ScanCode(VK_END) == 0xCF);
+    CHECK(ShortcutCapture::ScanCode(VK_INSERT) == 0xD2);
+    for (int vk : {VK_F1, VK_F9, VK_F12, int('N'), int('7')})
+        CHECK(ShortcutCapture::VirtualKey(ShortcutCapture::ScanCode(vk)) == vk);
+    for (const auto scan : {0x1D, 0x9D, 0x2A, 0x36, 0x38, 0xB8}) {
+        const int vk = ShortcutCapture::VirtualKey(scan);
+        CHECK((vk == VK_SHIFT || vk == VK_MENU || vk == VK_CONTROL));
+    }
+    ShortcutCapture capture;
+    Config config;
+    capture.Start(0);
+    CHECK(capture.BlockActions());
+    for (int mod : {VK_SHIFT, VK_MENU, VK_CONTROL}) {
+        capture.Press({mod});
+        CHECK_FALSE(capture.Collect(config));
+        CHECK(capture.error == nullptr);
+    }
+    capture.Press({'K', true, false, true});
+    capture.Press({'S'}); // One event batch can contain multiple key-downs.
+    REQUIRE(capture.BlockActions());
+    auto change = capture.Collect(config);
+    REQUIRE(change);
+    CHECK(std::string_view(change->key) == "MenuKey");
+    CHECK(change->value == "Ctrl+Alt+K");
+    config.menuKey = *Hotkey::Parse(change->value);
+    bool held{};
+    const auto poll = [&](bool pressed) {
+        const bool blocked = capture.BlockActions();
+        const auto down = [&](int vk) { return vk == VK_CONTROL || vk == VK_MENU || (vk == 'K' && pressed); };
+        return config.menuKey.Pressed(down, held) && !blocked;
+    };
+    CHECK_FALSE(poll(true));
+    CHECK_FALSE(poll(true));
+    CHECK_FALSE(poll(false));
+    CHECK(poll(true));
+    capture.Start(1);
+    capture.Press({VK_ESCAPE});
+    CHECK_FALSE(capture.Collect(config));
+    CHECK_FALSE(capture.BlockActions());
+    capture.Start(2);
+    capture.Press({'Q'});
+    capture.Cancel();
+    CHECK_FALSE(capture.Collect(config));
+}
+
+TEST_CASE("Shortcut capture rejects collisions and allows a retry", "[hotkey][panel]") {
+    ShortcutCapture capture;
+    Config config;
+    capture.Start(1);
+    const auto reject = [&](Hotkey key) {
+        capture.Press(key);
+        CHECK_FALSE(capture.Collect(config));
+        CHECK(capture.error != nullptr);
+        CHECK(capture.BlockActions());
+    };
+    reject(config.menuKey);
+    reject(config.toggleKey);
+    reject({VK_LBUTTON});
+    reject({'E'});
+    reject({'7'});
+    reject({VK_F4, false, false, true});
+    for (int vk : ShortcutCapture::runtimeKeys)
+        if (vk != VK_F9) reject({vk, true, true, true});
+    config.hotkeysRequireCtrlShift = false;
+    for (int vk : {VK_F8, VK_F9, VK_F10}) reject({vk});
+    capture.Press({VK_F6});
+    const auto fnKey = capture.Collect(config);
+    REQUIRE(fnKey);
+    CHECK(fnKey->value == "F6");
+    capture.Start(1);
+    capture.Press({'N', true, false, false});
+    const auto retry = capture.Collect(config);
+    REQUIRE(retry);
+    CHECK(retry->value == "Ctrl+N");
+    CHECK(capture.error == nullptr);
 }
 
 namespace {
@@ -5747,12 +5857,67 @@ TEST_CASE("Exclusions combine repeated keys and lists without changing normal IN
     CHECK(withTreesOff->exclusions->Size() == 2);
     CHECK_FALSE(withTreesOff->suppressVanillaTreeLOD);
     std::ofstream(CustomIni(ini), std::ios::app) << "[SkyrimNanite]\nSuppressVanillaTreeLOD=true\n";
-    CHECK(Config::Load(ini)->suppressVanillaTreeLOD);
+    CHECK_FALSE(Config::Load(ini)->suppressVanillaTreeLOD);
 
     std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") << "[Exclusions]\nExcludeTrees=false\n";
     const auto overridden = Config::Load(ini);
     REQUIRE(overridden);
     CHECK_FALSE(overridden->exclusions);
+}
+
+TEST_CASE("Panel shortcuts and tree ownership persist over overrides and undo cleanly", "[hotkey][panel][exclusions]") {
+    ExclusionFolder folder;
+    const auto ini = folder.root / "SkyrimNanite.ini", own = folder.root / "profile.ini";
+    std::ofstream(ini) << "[SkyrimNanite]\nSuppressVanillaTreeLOD=true\n";
+    std::ofstream(CustomIni(ini)) << "[SkyrimNanite]\nMenuKey=Alt+P\n[Exclusions]\nExcludeTrees=true\n";
+    std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") << "[Exclusions]\nExcludeTrees=false\nExcludeRef=123\n";
+    const auto read = [&] {
+        const auto c = Config::Load(ini, own);
+        REQUIRE(c);
+        REQUIRE(c->exclusions);
+        CHECK(c->exclusions->MatchesRef(0x123));
+        return *c;
+    };
+    const auto original = read();
+    CHECK_FALSE(original.ExcludesTrees());
+    CHECK(original.LodFilter(true, 1, 2) == 3);
+    ShortcutCapture capture;
+    const std::array shortcuts{Hotkey{'B', true}, Hotkey{VK_END, false, true, true}, Hotkey{VK_F6, true, true}};
+    std::vector<Config::Change> changes;
+    for (std::size_t i = 0; i < shortcuts.size(); ++i) {
+        capture.Start(i);
+        capture.Press(shortcuts[i]);
+        auto edit = capture.Collect(original);
+        REQUIRE(edit);
+        changes.push_back(*edit);
+    }
+    changes.push_back({"Exclusions", "ExcludeTrees", "true"});
+    REQUIRE(Config::Save(own, changes));
+    auto changed = read();
+    CHECK(changed.menuKey == shortcuts[0]);
+    CHECK(changed.compactMenuKey == shortcuts[1]);
+    CHECK(changed.toggleKey == shortcuts[2]);
+    CHECK(changed.ExcludesTrees());
+    CHECK_FALSE(changed.suppressVanillaTreeLOD);
+    CHECK(changed.LodFilter(false, 1, 2) == 0);
+    CHECK(changed.LodFilter(true, 1, 2) == 1);
+    CHECK(changed.DrawFilterReady(changed.LodFilter(true, 1, 2), 1, 2));
+    changed.RestrictToStereoSurfaces();
+    CHECK(changed.MenuKeys().empty());
+    CHECK(changed.LodFilter(true, 1, 2) == 1);
+    changes.clear();
+    for (const auto* name : ShortcutCapture::keys) changes.push_back({"SkyrimNanite", name, ""});
+    REQUIRE(Config::Save(own, changes));
+    CHECK(read().MenuKeys() == original.MenuKeys());
+    CHECK(read().toggleKey == original.toggleKey);
+    CHECK(read().ExcludesTrees());
+    std::ofstream(folder.root / "SkyrimNanite_Exclude.ini", std::ios::app) << "ExcludeTrees=true\n";
+    const std::array restore{Config::Change{"Exclusions", "ExcludeTrees", "false"}};
+    REQUIRE(Config::Save(own, restore));
+    CHECK(read().LodFilter(true, 1, 2) == 3);
+    REQUIRE(Config::Save(own, {}, true));
+    CHECK(read().ExcludesTrees());
+    CHECK(read().LodFilter(true, 1, 2) == 1);
 }
 
 TEST_CASE("Exclusions filter placements, city houses and their FX without dropping shared geometry",
@@ -5861,6 +6026,17 @@ TEST_CASE("ExcludeTrees skips FormType::Tree placements while keeping statics", 
     CHECK(scene.instances.front().formId == 0x902);
     CHECK(scene.instances.back().formId == 0x903);
     CHECK_FALSE(scene.instances.back().treePlacement);
+
+    // Re-enable using the same cooked files. The native filter can only take
+    // the tree bit back once the replacement is active.
+    options.exclusions.reset();
+    viewer::Scene restored;
+    REQUIRE(folder.Load(restored, options, error));
+    REQUIRE(restored.instances.size() == 3);
+    CHECK(restored.instances.front().treePlacement);
+    CHECK(restored.instances.front().formId == 0x901);
+    CHECK(Config{}.LodFilter(false, 1, 2) == 0);
+    CHECK(Config{}.LodFilter(true, 1, 2) == 3);
 }
 
 TEST_CASE("Even overlapping NIF, base and REFR exclusions preserve all six SPAR quest trees", "[exclusions][quest-tree]") {
@@ -5899,6 +6075,7 @@ TEST_CASE("Even overlapping NIF, base and REFR exclusions preserve all six SPAR 
     rules->Add(Rules::Kind::Nif, "*.nif");
     rules->Add(Rules::Kind::Base, "820,821,822");
     rules->Add(Rules::Kind::Ref, "840,FE004845");
+    rules->SetExcludeTrees(true);
     viewer::RealTamrielLoadOptions options;
     options.runtimeWorldspace = 60;
     options.exclusions = rules;
@@ -8185,6 +8362,7 @@ TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][run
         {{1, 5, 97, 0}, {1, 5, 97, 0}, "Steam 1.5.97", false, Evidence::Played},
         {{1, 6, 640, 0}, {1, 6, 640, 0}, "Steam 1.6.640", true, Evidence::AddressLibrary},
         {{1, 6, 659, 1}, {1, 6, 659, 0}, "GOG 1.6.659", true, Evidence::AddressLibrary},
+        {{1, 6, 1130, 0}, {1, 6, 1130, 0}, "Steam 1.6.1130", true, Evidence::Executable},
         {{1, 6, 1170, 0}, {1, 6, 1170, 0}, "Steam 1.6.1170", false, Evidence::Played},
         {{1, 6, 1179, 1}, {1, 6, 1179, 0}, "GOG 1.6.1179", true, Evidence::Executable},
         {{1, 7, 104, 0}, {1, 7, 104, 0}, "Steam 1.7.104", true, Evidence::Executable},
@@ -8208,12 +8386,14 @@ TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][run
     CHECK_FALSE(FindSkse({1, 6, 1179, 0}));
     CHECK_FALSE(FindSkse({1, 6, 659, 0}));
     CHECK_FALSE(FindSkse({1, 6, 640, 1}));
+    CHECK_FALSE(FindSkse({1, 6, 1130, 1}));
     CHECK_FALSE(FindSkse({1, 6, 1170, 1}));
     CHECK_FALSE(Admit({1, 6, 1179, 1}, {1, 6, 1179, 1}));
     CHECK_FALSE(Admit({1, 6, 659, 1}, {1, 6, 659, 1}));
     // Other releases have Address Library tables but no profile.
     for (const auto v : {Version{1, 5, 80, 0}, Version{1, 6, 317, 0}, Version{1, 6, 353, 0}, Version{1, 6, 629, 0},
-                         Version{1, 6, 1130, 0}, Version{1, 7, 99, 0}, Version{1, 7, 103, 0}, Version{1, 7, 104, 1},
+                         Version{1, 6, 1129, 0}, Version{1, 6, 1131, 0}, Version{1, 7, 99, 0},
+                         Version{1, 7, 103, 0}, Version{1, 7, 104, 1},
                          Version{1, 7, 105, 0}, Version{1, 4, 15, 0}, Version{2, 0, 0, 0}}) {
         CHECK_FALSE(FindSkse(v));
         CHECK_FALSE(FindFile(v));
@@ -8243,6 +8423,7 @@ TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected calle
     using namespace snan::skse::profiles;
     const auto& steam640 = *FindFile({1, 6, 640, 0});
     const auto& gog659 = *FindFile({1, 6, 659, 0});
+    const auto& steam1130 = *FindFile({1, 6, 1130, 0});
     const auto& gog1179 = *FindFile({1, 6, 1179, 0});
     const auto& steam1170 = *FindFile({1, 6, 1170, 0});
     const auto& steam17104 = *FindFile({1, 7, 104, 0});
@@ -8255,7 +8436,7 @@ TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected calle
         CHECK_FALSE(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // another function, or another plugin's stub
         CHECK_FALSE(TrustCallSite(*p, 0u, 0u));                      // not a call at all
     }
-    for (const auto* p : {&steam1597, &steam1170, &gog1179, &steam17104}) {
+    for (const auto* p : {&steam1597, &steam1130, &steam1170, &gog1179, &steam17104}) {
         INFO(p->label);
         CHECK(p->CallSitesChecked());
         CHECK(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // chains whatever is there, as before
@@ -8274,9 +8455,10 @@ TEST_CASE("AE 1.7.99+ subsegment guard selection", "[guards][se-parity]") {
     CHECK(ae1170.addressLibId == kAeUpdateSubsegIdPre1799);
     CHECK(ae1170.prologue.size() == kAeSubsegProloguePre1799.size());
 
-    for (const std::uint16_t patch : {std::uint16_t{640}, std::uint16_t{659}}) {
+    for (const std::uint16_t patch : {std::uint16_t{640}, std::uint16_t{659}, std::uint16_t{1130}}) {
         const auto older = SelectAeSubsegmentsGuard(1, 6, patch);
         CHECK(older.addressLibId == kAeUpdateSubsegIdPre1799);
+        CHECK(older.prologue.data() == kAeSubsegProloguePre1799.data());
     }
 
     const auto gog1179 = SelectAeSubsegmentsGuard(1, 6, 1179);

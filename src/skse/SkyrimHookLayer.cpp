@@ -1100,6 +1100,7 @@ struct Runtime {
     unsigned nullExteriorFrames{}, resumedHoldFrames{};
     std::atomic<std::uint64_t> lodLoggedModes{};
     std::optional<std::uint32_t> worldId; // dataset, including while the native grid is in a child
+    bool datasetExcludesTrees{};
     std::uint32_t gridWorldId{};
     struct Child {
         const RE::TESWorldSpace* dataset{};
@@ -1141,7 +1142,7 @@ struct Runtime {
     bool snanV2FormatAtStart{}, compressedVramPoolAtStart{};
     std::uint32_t decodedCacheMBAtStart{32u};
     std::uint64_t frameNumber{};
-    std::array<bool, 9> keysDown{};
+    std::array<bool, ShortcutCapture::runtimeKeys.size()> keysDown{};
     bool menuKeyDown{}, compactMenuKeyDown{}, toggleKeyDown{};
     photo::Session photoMode;
     bool ribbonTracePending{}, summaryWritten{};
@@ -1643,26 +1644,26 @@ void DrawPanel() {
 }
 thread_local bool tlsAuxWorldPass{};
 bool PollHotkeys() {
-    static constexpr std::array kHotkeyVks{VK_F9, VK_F10, VK_F8, VK_F7, VK_F11, VK_F3, VK_F4, VK_F2, VK_F1};
-    static_assert(kHotkeyVks.size() == std::tuple_size_v<decltype(runtime.keysDown)>);
+    static constexpr auto kHotkeyVks = ShortcutCapture::runtimeKeys;
     auto down = [](int key) { return (::GetAsyncKeyState(key) & 0x8000) != 0; };
     DWORD pid{};
     ::GetWindowThreadProcessId(::GetForegroundWindow(), &pid);
     const bool chord = down(VK_CONTROL) && down(VK_SHIFT);
     const bool foreground = pid == ::GetCurrentProcessId();
-    SettingsPanel::SyncModifiers(foreground, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
-    const auto pressedNow = [&](const Hotkey& key, bool& held) { return key.Pressed(down, held) && foreground; };
+    const bool blocked = SettingsPanel::BlockShortcuts(foreground, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+    const auto pressedNow = [&](const Hotkey& key, bool& held) { return key.Pressed(down, held) && foreground && !blocked; };
     const bool homeKey = pressedNow(runtime.settings.menuKey, runtime.menuKeyDown);
     const bool compactKey = pressedNow(runtime.settings.compactMenuKey, runtime.compactMenuKeyDown);
     const bool menuKey = runtime.inputInstalled && runtime.presentInstalled && (homeKey || compactKey);
     if (homeKey) SettingsPanel::NoteKeyTriggered(0);
     if (compactKey) SettingsPanel::NoteKeyTriggered(1);
     if (menuKey) SettingsPanel::Toggle();
-    if (pressedNow(runtime.settings.toggleKey, runtime.toggleKeyDown)) {
+    const bool toggleKey = pressedNow(runtime.settings.toggleKey, runtime.toggleKeyDown);
+    if (toggleKey) {
         SettingsPanel::NoteKeyTriggered(2);
         ToggleRenderer();
     }
-    const bool accept = foreground && !menuKey && (!runtime.settings.hotkeysRequireCtrlShift || chord);
+    const bool accept = foreground && !blocked && !menuKey && !toggleKey && (!runtime.settings.hotkeysRequireCtrlShift || chord);
     for (unsigned i = 0; i < runtime.keysDown.size(); ++i) {
         const bool pressed = down(kHotkeyVks[i]);
         if (!std::exchange(runtime.keysDown[i], pressed) && pressed && accept) {
@@ -2035,9 +2036,7 @@ bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
         }
         active = runtime.lighting.HidesVanilla(eligible, drewMain, resumeReady, ready, runtime.settings.forceVanillaLODSuppression);
     }
-    const auto baseMask = active ? (runtime.settings.suppressVanillaObjectLOD ? objects : 0u) |
-                                   (runtime.settings.suppressVanillaTreeLOD ? trees : 0u)
-                                 : 0u;
+    const auto baseMask = runtime.settings.LodFilter(active, objects, trees);
     const auto mask = (mapEligible && baseMask != 0u) ? (baseMask | mapAllow) : baseMask;
     const bool reflSuppress = !inMapMode && runtime.reflectionGate.ShouldSuppress(
         runtime.settings.enabled, runtime.settings.enableWaterReflections, baseMask != 0u, loadingMenu,
@@ -3931,9 +3930,13 @@ void PrepareFrame() {
     // Limit DXGI queries to entry, exit and occasional checks indoors.
     const bool checkBudget = entering || (runtime.interiorReturn && (id || runtime.frameNumber % 120 == 0));
     const bool discard = inactive || !runtime.settings.enabled || (checkBudget && !runtime.perf.CanKeepExterior(id != 0));
-    const bool gridOnly = !hotLoaded && id && runtime.worldId == id && runtime.gridWorldId != gridId && !seasonChanged;
-    if (runtime.haveDevice && (gridOnly || hotLoaded || (!keepWarm && runtime.worldId != id) || (runtime.interiorReturn && discard) ||
-                               (seasonChanged && runtime.worldId == id))) {
+    // SceneBuilder filters TREE placements on load. Replace even a pending scene before
+    // UpdateCull can suppress native LOD using the new policy. A grid-only change reuses it.
+    const bool treesChanged = id && runtime.worldId == id && runtime.datasetExcludesTrees != runtime.settings.ExcludesTrees();
+    const bool gridOnly = !hotLoaded && !treesChanged && id && runtime.worldId == id && runtime.gridWorldId != gridId && !seasonChanged;
+    if (runtime.haveDevice && (gridOnly || hotLoaded || treesChanged || (!keepWarm && runtime.worldId != id) ||
+                               (runtime.interiorReturn && discard) || (seasonChanged && runtime.worldId == id))) {
+        if (treesChanged && runtime.activeAtStart) activecell::Invalidate();
         ClearShadowScene();
         parentTracking = {};
         verifiedFog = {};
@@ -3964,6 +3967,7 @@ void PrepareFrame() {
             const char* name = dataset ? dataset->GetFormEditorID() : nullptr;
             // Do not fill the graphics card with a world that can only be drawn after a restart.
             runtime.backend->OnWorldspaceChanged(runtime.lighting.UntilRestart() ? 0u : id, name ? name : "", runtime.settings, change);
+            runtime.datasetExcludesTrees = runtime.settings.ExcludesTrees();
         }
         runtime.worldId = id;
         shadowImmediateDirty.store(true, std::memory_order_release);

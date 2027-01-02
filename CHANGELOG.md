@@ -1,33 +1,55 @@
 # Changelog
 
+All notable changes to Skyrim Nanite are documented here.
+
+## 0.5.1
+
+### Upgrade behavior
+
+- **Keep your existing 0.5.0 cache.** No `.snan`, `.swld`, or `.sgrs` binary format change is introduced.
+- Profiles containing Base Object Swapper `_SWAP.ini` files refresh once automatically under `AutoBuild=true` to apply BOS 4.0 transforms and named reference overrides.
+- To pick up the improved sparse pine needle coverage (atlas recipe `7`) and stacked Complex Grass boundary fixes on an existing 0.5.0 cache, click **Rebuild at the next launch** once in `Shift+Home -> Build & Cache` (unchanged rigid meshes and unaffected atlas slices are reused incrementally).
+
+### Highlights
+
+- **Experimental Steam `1.6.1130` support:** Passed all 48 Address Library ID checks and 42 offline executable checks on the original depot `SkyrimSE.exe` (`1.6.1130.0`, `UpdateActiveGridObjectSubsegments` ID `31847`). Marked experimental pending live in-game validation (active-cell submission stays `1.6.1170`-only).
+- **In-game keybind rebinding & live tree toggle (`Shift+Home`):**
+  - Added a **Keys** tab to rebind the primary menu shortcut, alternate shortcut, and renderer toggle in game (`Ctrl`/`Shift`/`Alt` combos, `Esc` cancel, conflict and bare-alphanumeric guards, DirectInput navigation-key `Home`/`End`/`Insert` mapping fix, per-mod-list INI and Undo persistence).
+  - Added **Picture -> Use Skyrim's distant trees** (`ExcludeTrees`) to switch live between Nanite distant trees and Skyrim's native tree LODs via async exterior reload from the existing cache without invalidating the cache or triggering AutoBuild, while ensuring native tree LOD suppression is disabled.
+- **`Shift+Home` D3D11 state-guard & ImGui context fixes (#1207415):** Preserves all 64 Feature Level `11.1` output-merger UAV slots (previously only slots `0-7` were checked before replaying `OMSetRenderTargets`) and saves/restores the caller's `ImGuiContext*` across panel draws, toast draws, and shutdown — eliminating state corruption even when Nanite rendering is toggled off.
+- **Open Shaders shadowed-tree lighting parity:** Matches Open Shaders' `TREE_ANIM` ambient/IBL normal reorientation (including optional `EnableFoliageAmbientFlip` and Open Shaders `2.25` Snow Cover compatibility) so shadowed distant leaves no longer turn near-black relative to sunlit leaves, without altering Vanilla, ENB, Community Shaders, Bottled Shaders, or VR.
+- **Distant pine needle fullness (atlas recipe `7`):** Extends bounded mip-0 alpha-coverage calibration up to `8x` (with a 10% overcoverage guard and fallback) for single-cutoff foliage sheets so thin 1 px needle strokes survive downsampling into 256 px Balanced atlases at high alpha cutoffs without making foliage blocky.
+- **Stacked Complex Grass boundary fixes (#1204262):** Stops normal-half color/alpha bleeding across the `V = 0.5` split in square stacked DDS crops, shared stacked base samples (`NaniteGrass.hlsl`), and baked grass LOD cards.
+- **Base Object Swapper `4.0` `[Transforms]` & named reference overrides:** Adds BOS `4.0` `Data\BaseObjectSwapper` discovery and compound place-filter semantics, reference EditorID resolution, exact-rotation clamping fixes, and BOS `4.0` cache `InputKey` tracking.
+- **ESM parser bounds & diagnostics:** Fixes compressed-record speculative read-ahead to stay strictly inside parent group bounds without 32-bit size overflow, and reports exact record signature, FormID, offset, declared size, parent end, and file size when a malformed plugin triggers `Record exceeds group`.
+
 ## 0.5.0
 
-**One download now covers Skyrim SE, AE and experimental Skyrim VR.** The update restores missing distant trees and scenery, improves grass detail and changes how older caches refresh.
+### Upgrade behavior
 
-### Installation
+- **Keep your existing cache and install the matching `SkyrimNanite.dll`, `SkyrimNaniteBuilder.exe`, and `snan_cook_world.exe` together.**
+- **Managed automatic caches (`AutoBuild=true`):** On the next launch, older profiles refresh once (rest-pose geometry recipe `v10`, even when your mod list has not changed) to recover tree and plant faces stored only in Skyrim skin partitions, refresh distant grass, and reuse unchanged rigid meshes and compatible texture slices while keeping your selected worlds and seasons. Subsequent launches with unchanged mods go straight into Skyrim.
+- **Manual / `AutoBuild=false`:** Skyrim uses its own distance while an older build is outdated (check `Shift+Home -> Build & Cache` for the status). To refresh once, temporarily set `AutoBuild=true` under `[Cache]` in `SkyrimNanite_Custom.ini`, launch Skyrim to let the refresh finish, and turn `AutoBuild=false` back on afterward.
+- **Kit / Data-installed caches:** A cache installed as a mod under `Data` takes priority and must be rebuilt with the matching builder kit (`docs/MO2_CACHE.md`).
+- **Optional `.snan` v2 caches (`SnanV2Format=false` by default):** Recipe 10 rest-pose repacks use `meshes_v2/<hash>-rest.r10.snan2`. Stale unversioned `*-rest.snan2` overlays are ignored and fall back cleanly to `.snan` v1.
 
-Install `SkyrimNanite-0.5.0.zip` in MO2 or Vortex. Replace the previous version as a unit so the plugin, Builder and cooker match. Disable any older VR overlay. Launch through [SKSE](https://skse.silverlock.org/).
+### Highlights
 
-- **SE and AE** use SKSE64 and the [Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/32444) for your game version. No VR libraries are needed.
-- **Skyrim VR 1.4.15** uses SKSEVR 2.0.12 and the [VR Address Library](https://www.nexusmods.com/skyrimspecialedition/mods/58101). The same DLL handles both eyes and uses a separate cache. This build has not been tested in a headset. The desktop settings panel, world map rendering, shadows and several effects stay off in VR.
+- **One universal DLL for desktop SE/AE and experimental Skyrim VR 1.4.15:** `SkyrimNanite-0.5.0.zip` now ships a single `SkyrimNanite.dll` and one shared desktop-default `SkyrimNanite.ini` covering Steam `1.5.97` and `1.6.1170` (tested in game), experimental Steam `1.6.640` / `1.7.104` and GOG `1.6.659` / `1.6.1179`, and **experimental Skyrim VR 1.4.15** (requires SKSEVR `2.0.12` and VR Address Library; desktop SE/AE requires no VR runtime DLLs). On Skyrim VR, `Config::RestrictToStereoSurfaces()` enforces stereo safety after every config load and hot reload, and VR keeps an isolated cache identity so it never collides with a desktop MO2 profile. **Skyrim VR 1.4.15 has not yet been validated on a VR headset.**
+- **Legacy skin-partition tree geometry recovery:** Recovers tree and foliage faces stored only inside Skyrim `BSDismemberSkinInstance` / `NiSkinPartition` blocks (restoring legacy trees such as Beyond Skyrim: Bruma aspens that earlier builds skipped or cooked as bare trunks), paired with automatic one-time managed cache refresh (`v10`).
+- **Mixed-border native LOD preservation:** Preserves native object LOD beyond cooked edges in mixed border tiles (such as Beyond Skyrim: Bruma's Imperial City skyline border).
+- **Distant grass blade & color retention (PR #18):** Preserves distant grass color and blade definition on fresh and refreshed caches, with stacked-sheet 64 px fine grass UV taps inset to `0.008..0.492` to prevent cross-sheet bilinear bleed.
+- **Active-cell handoff, seasonal swap, and pre-water depth hardening:** Keeps cooked interactive and seasonal-swap placements covered in partial cells until native 3D attaches without static probe delays or dissolves, handles Seasons-to-base world returns without restarting resolved waits, and protects pre-water depth at rounded D24 cell edges.
+- **Opt-in experimental options (all OFF by default in `SkyrimNanite.ini` and `Shift+Home -> Experimental`):**
+  - Optional `.snan` v2 compressed geometry container (`SnanV2Format=false`, separate `meshes_v2/` storage leaving v1 caches intact) and 2-tier compressed GPU VRAM pool (`CompressedVramPool=false`, `DecodedCacheMB=32`, allocates `0 B` extra VRAM when off; restart required).
+  - Optional cluster bitstream GPU transcode (`NaniteBitstreamCompression=false`), GPU BVH minimum-cluster threshold (`GpuBvhMinClusters=64`), distant tree wind-sway disable distance (`TreeSwayDisableDistance=0`), and opt-in early `OnVisible` active-cell suppression / near-range cascade shadows (`ActiveCellEarlySuppress=false`, `ActiveCellNearShadows=false`).
 
-### Upgrading from 0.4.x
+### Known visual caveats
 
-Keep your existing cache. With the default `AutoBuild=true`, the first launch refreshes older profiles once, even if the mod list is unchanged. The builder reuses compatible meshes and textures. Allow extra time and disk space for this first launch.
-
-If you disabled automatic builds, temporarily enable `AutoBuild` under `[Cache]` in `SkyrimNanite_Custom.ini` for one launch. You can turn it off again after the refresh. A generated cache installed as a separate mod takes priority. Disable that cache mod to switch to automatic builds, or rebuild it separately with the matching kit.
-
-If the update fails, keep the old files and check `build.log` for a missing world or season. Fix the input before retrying. Skyrim can show its own distant scenery while the old cache is out of date.
-
-### Changes in game
-
-- Restored foliage on trees that could appear as bare trunks or disappear, including green aspens in Beyond Skyrim: Bruma.
-- Preserved more of the Imperial City skyline where generated scenery meets the original distant landscape.
-- Improved distant grass color and blade detail.
-- Reduced gaps as Skyrim takes over nearby objects and when returning from seasonal variants.
-- Added optional geometry compression, GPU memory controls and a distance cutoff for tree sway. These options start disabled.
-
-Some rocks and small trees near the Bruma shoreline can still change as the view loads. Some modded standing stones can briefly flash on approach. In a river scene tested with ENB, the water seam remained visible with Skyrim Nanite disabled. Its cause is still unknown.
+- **Skyrim VR 1.4.15:** Experimental and unverified on a real VR headset; stereo restrictions disable `Shift+Home`, `WorldMap`, ENB/CS hooks, shadows, and experimental options on VR.
+- **Bruma mixed-border clipping:** Right at the baked-only border edge of Bruma's Imperial City tile (`bsheartland.4.20.32.bto`), some border rocks and small trees at the immediate seam can still differ from native LOD (the Imperial City skyline, bridges, shoreline, and restored aspen slopes render intact).
+- **Close-range FullLOD handoff flash:** Some close-range FullLOD structures (such as modded standing stones) can briefly flash before fading in on approach.
+- **Native river water-cell transitions:** Sharp diagonal seams on distant river water under ENB/water mods are native Skyrim/ENB water-cell transitions (reproducible with `Ctrl+Shift+F9` off) and are not altered by Skyrim Nanite's fog repair.
 
 ## 0.4.5
 

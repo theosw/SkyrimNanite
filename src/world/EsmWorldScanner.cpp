@@ -273,13 +273,51 @@ bool decodeLand(Bytes data, Land& land) {
     return true;
 }
 
-std::string recordLabel(uint32_t recTag, uint32_t recForm) {
-    if (!recTag) return {};
+std::string signature(uint32_t recTag) {
     char sig[4]{static_cast<char>(recTag & 0xffu), static_cast<char>((recTag >> 8) & 0xffu),
                 static_cast<char>((recTag >> 16) & 0xffu), static_cast<char>((recTag >> 24) & 0xffu)};
     for (char& c : sig) if (c < 32 || c > 126) c = '?';
-    if (recForm) return std::format("{} {:08X}: ", std::string_view(sig, 4), recForm);
-    return std::format("{}: ", std::string_view(sig, 4));
+    return {sig, 4};
+}
+
+std::string recordLabel(uint32_t recTag, uint32_t recForm) {
+    if (!recTag) return {};
+    if (recForm) return std::format("{} {:08X}: ", signature(recTag), recForm);
+    return std::format("{}: ", signature(recTag));
+}
+
+struct PluginEntry {
+    uint32_t id, label, form; // GRUP label/type or record flags/local FormID.
+    Bytes data;
+};
+
+// Discovery, cooking and read-ahead advance by the stored size, even when
+// skipping a group. Only GRUP counts the header in its declared length.
+constexpr size_t recordHeaderSize = 24;
+constexpr unsigned maxGroupDepth = 32;
+PluginEntry nextEntry(Bytes& rest, Bytes file) {
+    if (rest.size() < recordHeaderSize)
+        throw std::runtime_error(std::format("Truncated record header at 0x{:X} ({} bytes left)",
+                                            rest.data() - file.data(), rest.size()));
+    const auto id = field<uint32_t>(rest), size = field<uint32_t>(rest, 4);
+    const auto label = field<uint32_t>(rest, 8), form = field<uint32_t>(rest, 12);
+    const bool group = id == tag("GRUP");
+    if (group && size < recordHeaderSize)
+        throw std::runtime_error(std::format("Invalid group length {} at 0x{:X}", size, rest.data() - file.data()));
+    const size_t length = group ? size - recordHeaderSize : size;
+    if (length > rest.size() - recordHeaderSize) {
+        const auto offset = size_t(rest.data() - file.data());
+        const auto entry = !group ? std::format("{} {:08X}", signature(id), form)
+                         : !form ? std::format("GRUP {}", signature(label))
+                                 : std::format("GRUP type {} label {:08X}", form, label);
+        throw std::runtime_error(std::format(
+            "Record exceeds group ({} at 0x{:X}, payload={} bytes, available={}, parent end=0x{:X}, file size={})",
+            entry, offset, length, rest.size() - recordHeaderSize, offset + rest.size(), file.size()));
+    }
+    // Keep the cursor arithmetic in size_t even for a UINT32_MAX payload.
+    const auto data = rest.subspan(recordHeaderSize, length);
+    rest = rest.subspan(recordHeaderSize + length);
+    return {id, label, form, data};
 }
 
 // The fields of a record. The result can point into `scratch`.
@@ -341,11 +379,11 @@ struct LoadOrder {
     // Consume TES4. A missing MAST must suppress the whole record set: dropping
     // just that entry would redirect every subsequent local index to the wrong owner.
     std::string bind(const std::string& name, Bytes& bytes, std::vector<uint8_t>& scratch) {
-        if (bytes.size() < 24 || field<uint32_t>(bytes) != tag("TES4")) throw std::runtime_error("Missing TES4");
+        if (bytes.size() < recordHeaderSize || field<uint32_t>(bytes) != tag("TES4")) throw std::runtime_error("Missing TES4");
         const auto size = field<uint32_t>(bytes, 4), flags = field<uint32_t>(bytes, 8);
         const auto self = slots.at(name);
         if (lightPlugin(name, flags) != self.light) throw std::runtime_error("Plugin changed during scan");
-        bytes = bytes.subspan(24);
+        bytes = bytes.subspan(recordHeaderSize);
         if (size > bytes.size()) throw std::runtime_error("Truncated TES4");
         const auto h = header(unpack(bytes.first(size), (flags & 0x40000u) != 0, scratch, tag("TES4"), 0));
         bytes = bytes.subspan(size);
@@ -416,32 +454,12 @@ bool textureName(Bytes bytes, std::string& out) {
 // Either side takes a record first, so nobody waits for more than the one being unpacked.
 class Unpacked {
 public:
-    // Only skips over records. The parser reports what is wrong with a damaged plugin.
+    // Speculative only. Stop on a broken boundary and let the parser decide
+    // whether it needs that group and report the error in plugin order.
     void Find(Bytes file) {
-        constexpr size_t limit = size_t(128) << 20;
         size_t total = 0;
-        bool interior = false;
-        for (Bytes rest = file; rest.size() >= 24;) {
-            const auto id = field<uint32_t>(rest), size = field<uint32_t>(rest, 4), flags = field<uint32_t>(rest, 8);
-            if (id == tag("GRUP")) {
-                if (field<uint32_t>(rest, 12) == 0) {
-                    interior = flags == tag("CELL"); // The label of a group.
-                    if (size < 24 || size > rest.size()) break;
-                    if (!interior && flags != tag("WRLD") && !read(flags)) { rest = rest.subspan(size); continue; }
-                }
-                rest = rest.subspan(24);
-                continue;
-            }
-            if (size > rest.size() - 24) break;
-            const auto data = rest.subspan(24, size);
-            rest = rest.subspan(24 + size);
-            if (!(flags & 0x40000u) || size < 4 || !read(id) ||
-                ((interior || id == tag("ACHR")) && (id == tag("REFR") || id == tag("ACHR")) && !(flags & 0x400u))) continue;
-            const size_t length = std::max(field<uint32_t>(data), 1u);
-            if (length > limit - total) continue;
-            items_.push_back({data, total});
-            total += length;
-        }
+        try { findRecords(file, file, total, false, 0); }
+        catch (const std::runtime_error&) {}
         if (items_.empty()) return;
         buffer_ = std::make_unique_for_overwrite<uint8_t[]>(total);
         states_ = std::make_unique<std::atomic<State>[]>(items_.size());
@@ -464,6 +482,25 @@ public:
 private:
     enum class State : uint8_t { Waiting, Taken, Good, Bad };
     struct Item { Bytes data; size_t at; };
+    void findRecords(Bytes file, Bytes rest, size_t& total, bool interior, unsigned depth) {
+        constexpr size_t limit = size_t(128) << 20;
+        if (depth > maxGroupDepth) return;
+        while (!rest.empty()) {
+            const auto [id, flags, form, data] = nextEntry(rest, file);
+            if (id == tag("GRUP")) {
+                // In a top-level group the flags field is the record type.
+                if (!form && flags != tag("CELL") && flags != tag("WRLD") && !read(flags)) continue;
+                findRecords(file, data, total, form ? interior : flags == tag("CELL"), depth + 1);
+                continue;
+            }
+            if (!(flags & 0x40000u) || data.size() < 4 || !read(id) ||
+                ((interior || id == tag("ACHR")) && (id == tag("REFR") || id == tag("ACHR")) && !(flags & 0x400u))) continue;
+            const size_t length = std::max(field<uint32_t>(data), 1u);
+            if (length > limit - total) continue;
+            items_.push_back({data, total});
+            total += length;
+        }
+    }
     static bool read(uint32_t id) {
         switch (id) {
         case tag("GRAS"): case tag("MATO"): case tag("CELL"): case tag("WRLD"): case tag("TXST"): case tag("LTEX"): case tag("DOBJ"):
@@ -783,6 +820,7 @@ struct Scanner : LoadOrder {
     // Only filled when swap files are supplied.
     std::span<const SwapFile> swapFiles;
     std::unordered_map<std::string, uint32_t> places; // Location, region, cell and world editor IDs.
+    std::unordered_map<uint32_t, std::string> swapRefNames; // Only the few named placements, by winning REFR.
     std::unordered_set<uint32_t> swapPlaces; // Numeric filters can have no editor ID.
     std::unordered_map<uint32_t, uint32_t> swapWorldParents;
     std::unordered_map<uint32_t, uint32_t> parentLocation;
@@ -1477,6 +1515,7 @@ struct Scanner : LoadOrder {
             }
         } else if ((id == tag("REFR") || (parents && actor)) && refGroup) {
             auto key = resolve(local);
+            if (!swapRefNames.empty()) swapRefNames.erase(key);
             // A persistent marker in another world or an interior can control
             // exterior children. Actors are controls only, never placements.
             bool candidate = parents && (flags & 0x400) && !(flags & (0x20 | 0x1000)) && strictForm(local);
@@ -1629,6 +1668,9 @@ struct Scanner : LoadOrder {
                     if (cityBuildings && (sub == tag("XESP") || sub == tag("VMAD") || sub == tag("XTEL")))
                         ref.cityConditional = true;
                     switch (sub) {
+                    case tag("EDID"):
+                        if (!swapFiles.empty() && !v.empty()) swapRefNames[key] = lowerText(str(v));
+                        break;
                     case tag("NAME"): r.baseFormId = resolve(field<uint32_t>(v)); break;
                     case tag("DATA"):
                         r.pos = field<std::array<float, 3>>(v);
@@ -1705,20 +1747,10 @@ struct Scanner : LoadOrder {
             if (placement) refs.Put(ref);
         }
     }
-    void walk(Bytes bytes, Context ctx = {}, unsigned depth = 0) {
-        if (depth > 32) throw std::runtime_error("Excessive group nesting");
+    void walk(Bytes file, Bytes bytes, Context ctx = {}, unsigned depth = 0) {
+        if (depth > maxGroupDepth) throw std::runtime_error("Excessive group nesting");
         while (!bytes.empty()) {
-            if (bytes.size() < 24) throw std::runtime_error("Truncated record header");
-            auto id = field<uint32_t>(bytes), size = field<uint32_t>(bytes, 4);
-            const auto label = field<uint32_t>(bytes, 8), form = field<uint32_t>(bytes, 12);
-            bytes = bytes.subspan(24);
-            if (id == tag("GRUP")) {
-                if (size < 24) throw std::runtime_error("Invalid group length");
-                size -= 24;
-            }
-            if (size > bytes.size()) throw std::runtime_error("Record exceeds group");
-            auto data = bytes.first(size);
-            bytes = bytes.subspan(size);
+            const auto [id, label, form, data] = nextEntry(bytes, file);
             if (id != tag("GRUP")) {
                 record(id, form, label, data, ctx);
                 continue;
@@ -1741,19 +1773,20 @@ struct Scanner : LoadOrder {
             if (form == 6 || form == 8 || form == 9 || form == 10) child.cell = resolve(label);
             if (form == 1 && lenient && result.worldspaceFormId && child.world != result.worldspaceFormId &&
                 !trackCity(child.world)) {
-                try { walk(data, child, depth + 1); }
+                try { walk(file, data, child, depth + 1); }
                 catch (const std::runtime_error& e) {
                     std::cerr << "[Warning] Skipped " << currentPlugin
                               << std::format(" WRLD {:08X}: {}\n", child.world, e.what());
                 }
             } else {
-                walk(data, child, depth + 1);
+                walk(file, data, child, depth + 1);
             }
         }
     }
 
     void plugin(const fs::path& path, Bytes bytes, std::span<const std::string> omittedRecords) {
         ++result.stats.plugins;
+        const auto file = bytes;
         const auto name = NormalizeVirtualPath(utf8(path.filename()));
         if (const auto problem = bind(name, bytes, scratch); !problem.empty()) {
             // Bake captures the cooker's stderr in build.log even with discovery disabled.
@@ -1772,7 +1805,7 @@ struct Scanner : LoadOrder {
                 if (name == "skyrim.esm" && slot.prefix == 0)
                     parentCandidates.emplace(0x14u, ParentSource{{0x14u, 0x7u, 0u}});
             }
-            walk(bytes);
+            walk(file, bytes);
         }
     }
     bool simpleStatic(const WorldInstance& r, uint32_t expectedFlags, bool allowAlternates = false) const {
@@ -2828,8 +2861,11 @@ struct Scanner : LoadOrder {
     }
     void settleNames() {
         auto names = std::make_shared<Names>();
-        if (!swapFiles.empty())
+        if (!swapFiles.empty()) {
             for (const auto& [id, base] : bases) if (!base.editorId.empty()) names->swaps.emplace(lowerText(base.editorId), id);
+            for (auto& [id, name] : swapRefNames) names->swaps.emplace(std::move(name), id);
+            swapRefNames.clear();
+        }
         if (collectSeasons) {
             for (const auto& [id, name] : landNames) names->season.emplace(name, id);
             for (const auto& [id, base] : bases) if (!base.editorId.empty()) names->season.emplace(lowerText(base.editorId), id);
@@ -2843,6 +2879,8 @@ struct Scanner : LoadOrder {
     BaseSwaps readSwaps() {
         if (swapFiles.empty()) return BaseSwaps{};
         BaseSwaps rules(swapFiles.front().version);
+        const auto version = static_cast<uint32_t>(swapFiles.front().version);
+        result.loadOrderHash = XXH64(&version, sizeof(version), result.loadOrderHash);
         for (const auto& [prefix, name] : pluginNames) rules.AddPlugin(prefix, name);
         const auto& names = forms->swaps;
         const auto find = [&](std::string_view text) -> uint32_t {
@@ -3057,6 +3095,8 @@ struct Scanner : LoadOrder {
             }
             if (base->second.ambientFlight) continue;
             r.type = base->second.type;
+            // The owning exterior cell still loads a moved temporary REFR.
+            // Persistent cells have no grid, so use the final placement there.
             r.cellX = cell->second.grid ? cell->second.x : gridCoord(r.pos[0]);
             r.cellY = cell->second.grid ? cell->second.y : gridCoord(r.pos[1]);
             if (city || (landscapeTextures && IsLandscapeMesh(base->second.path))) resolveSwaps(base->second);
@@ -3245,22 +3285,10 @@ struct WorldEnumerator : LoadOrder {
         return unpack(bytes, (flags & 0x40000u) != 0, scratch, recTag, recForm);
     }
 
-    void walk(Bytes bytes, uint32_t curWorld = 0, uint32_t curCell = 0, unsigned depth = 0) {
-        if (depth > 32) throw std::runtime_error("Excessive group nesting");
+    void walk(Bytes file, Bytes bytes, uint32_t curWorld = 0, uint32_t curCell = 0, unsigned depth = 0) {
+        if (depth > maxGroupDepth) throw std::runtime_error("Excessive group nesting");
         while (!bytes.empty()) {
-            if (bytes.size() < 24) throw std::runtime_error("Truncated record header");
-            const auto id = field<uint32_t>(bytes);
-            auto size = field<uint32_t>(bytes, 4);
-            const auto label = field<uint32_t>(bytes, 8);
-            const auto form = field<uint32_t>(bytes, 12);
-            bytes = bytes.subspan(24);
-            if (id == tag("GRUP")) {
-                if (size < 24) throw std::runtime_error("Invalid group length");
-                size -= 24;
-            }
-            if (size > bytes.size()) throw std::runtime_error("Record exceeds group");
-            const auto data = bytes.first(size);
-            bytes = bytes.subspan(size);
+            const auto [id, label, form, data] = nextEntry(bytes, file);
             if (id == tag("GRUP")) {
                 if (form == 0 && label != tag("WRLD")) continue;
                 // A world-children group contains cells and references. Its
@@ -3271,9 +3299,9 @@ struct WorldEnumerator : LoadOrder {
                 if (form == 1) nextWorld = resolve(label);
                 if (form == 6 || form == 8 || form == 9 || form == 10) nextCell = resolve(label);
                 if (form == 1 && warnings) {
-                    try { walk(data, nextWorld, nextCell, depth + 1); }
+                    try { walk(file, data, nextWorld, nextCell, depth + 1); }
                     catch (const std::runtime_error& e) { skipWorld(nextWorld, e); }
-                } else walk(data, nextWorld, nextCell, depth + 1);
+                } else walk(file, data, nextWorld, nextCell, depth + 1);
                 continue;
             }
             if (id == tag("WRLD")) {
@@ -3357,7 +3385,8 @@ struct WorldEnumerator : LoadOrder {
             file.resize(static_cast<size_t>(length));
             if (!f.seekg(0).read(reinterpret_cast<char*>(file.data()), length)) throw std::runtime_error("Read failed");
         }
-        auto bytes = mapping ? mapping->bytes() : Bytes(file);
+        const auto all = mapping ? mapping->bytes() : Bytes(file);
+        auto bytes = all;
         currentPlugin = utf8(path.filename());
         const auto name = NormalizeVirtualPath(currentPlugin);
         if (const auto problem = bind(name, bytes, scratch); !problem.empty()) {
@@ -3365,7 +3394,7 @@ struct WorldEnumerator : LoadOrder {
             return;
         }
         if (std::ranges::find(omittedRecords, name) != omittedRecords.end()) return;
-        walk(bytes);
+        walk(all, bytes);
     }
 };
 

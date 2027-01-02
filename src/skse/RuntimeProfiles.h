@@ -56,16 +56,19 @@ struct Profile {
 // Nexus 32444 file 13; v11 has the same AE tables up to 1.6.1179):
 //   1.6.640   4E4BEC0AF54CC99580908A714EA1418C877D634437F97BB208EA07F889850EC7
 //   1.6.659   74116DFC7D9CFE591C1363E95AD144609262566F78B6CB18F4CE880085F441F1
+//   1.6.1130  5314EF0ECE3B9300E811030329628F3917C04FAA7DD600300540D74FF71A527A
 //   1.6.1170  C4093C569A3C83B26587F4B9EA4C55DE9AE6E73B84A2AF9FB3FBD30E2FE0D452
 //   1.6.1179  3EE46B2F3A8A24B9CDA1F2AA63B0F0F47DEA347E52701A6739327E5EA1B5838E
 //   1.7.104   8AAB3DD251D135B849BD983F86A4A205C920FA3E81F8E30C0E63CCFEF9423842
 // Executables verified offline (SHA-256):
+//   Steam 1.6.1130  93C5D690B517DD3E5C5359C45F41E9464203521178273A02F90F657C845DC4A5
 //   GOG 1.6.1179    9B0FC7880C4B12D436BFB59BCAE64868F176DBC04010ADBD9BC2ECB64BC8ED3F
 //   Steam 1.7.104   846EFCCF0C1374D71F892907F46549560F2FCB0A75CB87A3EED438BAA0F1402F
 inline constexpr std::array kProfiles{
     Profile{{1, 5, 97, 0}, {1, 5, 97, 0}, Store::Steam, Support::Standard, Evidence::Played, "Steam 1.5.97"},
     Profile{{1, 6, 640, 0}, {1, 6, 640, 0}, Store::Steam, Support::Experimental, Evidence::AddressLibrary, "Steam 1.6.640"},
     Profile{{1, 6, 659, 0}, {1, 6, 659, 1}, Store::GOG, Support::Experimental, Evidence::AddressLibrary, "GOG 1.6.659"},
+    Profile{{1, 6, 1130, 0}, {1, 6, 1130, 0}, Store::Steam, Support::Experimental, Evidence::Executable, "Steam 1.6.1130"},
     Profile{{1, 6, 1170, 0}, {1, 6, 1170, 0}, Store::Steam, Support::Standard, Evidence::Played, "Steam 1.6.1170"},
     Profile{{1, 6, 1179, 0}, {1, 6, 1179, 1}, Store::GOG, Support::Experimental, Evidence::Executable, "GOG 1.6.1179"},
     Profile{{1, 7, 104, 0}, {1, 7, 104, 0}, Store::Steam, Support::Experimental, Evidence::Executable, "Steam 1.7.104"},
@@ -109,7 +112,7 @@ inline constexpr Profile kVrProfile{{1, 4, 15, 0}, {1, 4, 15, 1}, Store::Steam, 
     return "unknown";
 }
 
-// These AE targets agree on Steam 1.6.1170, GOG 1.6.1179 and Steam 1.7.104.
+// These AE targets agree on Steam 1.6.1130, Steam 1.6.1170, GOG 1.6.1179 and Steam 1.7.104.
 inline constexpr std::uint64_t kAeDeferredCalleeId = 106587u; // Main::RenderWorld +0x308
 inline constexpr std::uint64_t kAeAnchorCalleeId = 106609u;   // Main::RenderWorld +0x84 (also TRP's 1.6.640 evidence)
 inline constexpr std::uint64_t kAePresentCalleeId = 109135u;  // Renderer::End +9

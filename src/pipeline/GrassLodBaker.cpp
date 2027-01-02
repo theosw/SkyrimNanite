@@ -34,9 +34,12 @@ struct Mip
 {
     int size;
     std::vector<Color> values;
+    bool stacked{};
     Color sample(float u, float v) const
     {
         float x = u * size - .5f, y = v * size - .5f;
+        // Guard each bilinear footprint separately. U still wraps within the sheet.
+        if (stacked) y = std::clamp(y, 0.f, float(size / 2 - 1));
         int a = int(std::floor(x)), b = int(std::floor(y));
         auto get = [&](int i, int j) { return values[(j & (size - 1)) * size + (i & (size - 1))]; };
         return mix(mix(get(a, b), get(a + 1, b), x - a), mix(get(a, b + 1), get(a + 1, b + 1), x - a), y - b);
@@ -72,7 +75,7 @@ void decodeBlock(Mip &mip, int x, int y, const uint8_t *block)
         }
 }
 
-std::vector<Mip> decode(const SnanTextureAtlas &atlas, uint32_t slice)
+std::vector<Mip> decode(const SnanTextureAtlas &atlas, uint32_t slice, bool stacked)
 {
     const bool bc = atlas.format == AtlasFormat::BC3;
     size_t stride = 0;
@@ -82,9 +85,10 @@ std::vector<Mip> decode(const SnanTextureAtlas &atlas, uint32_t slice)
         throw std::runtime_error("Invalid diffuse atlas payload");
     const uint8_t *src = atlas.pixels.data() + slice * stride;
     std::vector<Mip> result;
-    for (int w = int(atlas.sliceSize); w > 0; w >>= 1)
+    // A 1x1 mip has already averaged the two halves of a shared sheet.
+    for (int w = int(atlas.sliceSize); w >= (stacked ? 2 : 1); w >>= 1)
     {
-        Mip mip{w, std::vector<Color>(size_t(w) * w)};
+        Mip mip{w, std::vector<Color>(size_t(w) * w), stacked};
         if (bc)
         {
             for (int y = 0; y < w; y += 4)
@@ -291,7 +295,8 @@ std::vector<uint8_t> bake(const GrassLod::Entry &entry, const SnanTextureAtlas &
     const auto vertices = std::span(grass.vertices).subspan(m.vertexOffset, m.vertexCount);
     const auto indices = std::span(grass.indices).subspan(m.indexOffset, m.indexCount);
     const auto radius = entry.radius;
-    const auto maps = decode(atlas, entry.diffuse);
+    const auto maps = decode(atlas, entry.diffuse, (m.flags & kSgrsMeshUncroppedComplex) != 0u);
+    if (maps.empty()) return {};
     std::vector<Hit> hits(raster * raster * layers * GrassLod::mipCount);
     std::vector<Projected> pts(vertices.size());
     std::vector<uint8_t> data(GrassLod::sliceBytes);

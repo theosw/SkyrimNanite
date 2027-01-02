@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.5.0
+    VERSION 0.5.1
     LANGUAGES C CXX
 )
 
@@ -473,6 +473,8 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/Startup.cpp
         src/skse/SettingsPanel.h
         src/skse/SettingsPanel.cpp
+        src/skse/SettingsPanelInput.cpp
+        src/skse/SettingsPanelInput.h
         src/skse/GroundNoiseSwap.h
         src/skse/GroundNoiseSwap.cpp
         src/skse/OnVisibleHook.h
@@ -654,6 +656,8 @@ if(SNAN_BUILD_TESTS)
     if(SNAN_BUILD_PLUGIN)
         add_executable(SkyrimNaniteSkseUnitTests
             src/skse/UnitTests.cpp
+            src/skse/SettingsPanel.cpp
+            tests/SettingsPanelStateTests.cpp
             tests/ActiveSourceTests.cpp
             tests/ActiveCoverageTests.cpp
             tests/ActiveTrialTests.cpp

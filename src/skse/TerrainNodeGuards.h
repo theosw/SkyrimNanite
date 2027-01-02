@@ -10,7 +10,7 @@
 namespace snan::skse::guards {
 
 // The admitted runtimes (Steam and GOG, with both of their version identities) are in RuntimeProfiles.h.
-// The AE guard bytes were checked on 1.6.1170, GOG 1.6.1179 and 1.7.104. Address Library spacing alone
+// The AE guard bytes were checked on 1.6.1130, 1.6.1170, GOG 1.6.1179 and 1.7.104. Address Library spacing alone
 // cannot predict prologues on 1.6.640 and GOG 1.6.659. Keep the runtime byte checks on every version.
 
 constexpr bool IsAe1799OrNewer(std::uint16_t major, std::uint16_t minor, std::uint16_t patch) noexcept {
@@ -138,14 +138,14 @@ inline std::optional<SeDetachAllReleaseSite> FindSeDetachAllReleaseSite(std::spa
     return SeDetachAllReleaseSite{ripLoad, callOff};
 }
 
-// Verified AE (1.6.1170, GOG 1.6.1179, 1.7.104) and shared SE/AE byte signatures.
+// Verified AE (1.6.1130, 1.6.1170, GOG 1.6.1179, 1.7.104) and shared SE/AE byte signatures.
 // Note: BGSTerrainNode::UpdateObjects null-deref branch (38B), DetachAll prologue (15B),
 // EnterMapMode prologue (10B), ExitMapMode prologue (10B), and SetVisible prologue (10B)
 // are byte-for-byte identical between SE 1.5.97, AE 1.6.1170, and AE 1.7.104.
 inline constexpr std::array<std::uint8_t, 10> kAeFinishPrologue{
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x51, 0x18};
 
-// AE 1.6.1170, GOG 1.6.1179 & 1.7.104 BGSTerrainNode::UpdateObjects null-deref bug:
+// AE 1.6.1130, 1.6.1170, GOG 1.6.1179 & 1.7.104 BGSTerrainNode::UpdateObjects null-deref bug:
 //   mov rax, [rax+0x28] ; block
 //   test rax, rax
 //   je +0x12            ; jumps to [rax+8] (hide branch) instead of +0x1D (past if/else)

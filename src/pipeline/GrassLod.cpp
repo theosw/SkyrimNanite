@@ -60,6 +60,7 @@ uint64_t grassId(const SgrsGrassCache &g)
     if (anyUncropped)
     {
         d.number(0x554E4352u); // "UNCR"
+        d.number(2u); // Per-mip diffuse bounds on shared complex sheets.
         for (uint32_t i = 0; i < g.meshes.size(); ++i)
             if ((g.meshes[i].flags & kSgrsMeshUncroppedComplex) != 0u) d.number(i);
     }

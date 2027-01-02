@@ -1,6 +1,10 @@
 /* Resolve our private surface into the installed renderer's opaque G-buffer.
    Host includes come from Data/Shaders, never from a bundled shader cache. */
 #include "NativeSurface.hlsli"
+#if defined(SNAN_DYNAMIC_LL) && defined(SNAN_SNOW_COVER)
+// Open Shaders guards the snow fields in FeatureData with its own switch.
+#define SNOW_COVER 1
+#endif
 #include "Common/SharedData.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/MotionBlur.hlsli"
@@ -410,8 +414,13 @@ OpaqueSurface Resolve(float4 position : SV_Position)
             n, snowUv, alt, snowUvDdx, snowUvDdy, 0.0f, worldPos, 1.0f, waterDist, viewDist, 0.0f);
 #endif
 #else
+#if SNAN_SNOW_BASE_STYLE == 4
+        const float solidSnowFactor = SnowCover::ApplySnowBase(
+            n, snowUv, alt, 0.0f, worldPos, 1.0f, waterDist, viewDist, 0.0f);
+#else
         const float solidSnowFactor = SnowCover::ApplySnowBase(
             n, snowUv, alt, 0.0f, worldPos, 1.0f, waterDist, viewDist);
+#endif
         const float2 snowUvDdx = snowUvDdxBase;
         const float2 snowUvDdy = snowUvDdyBase;
 #endif
@@ -506,15 +515,33 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
-    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView[NaniteEyeIndex], n);
+    const float3x3 cameraView = (float3x3)FrameBuffer::CameraView[NaniteEyeIndex];
 #else
-    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
+    const float3x3 cameraView = (float3x3)FrameBuffer::CameraView;
 #endif
+    const float3 viewNormal = mul(cameraView, n);
     // Match CS Lighting.hlsl TREE_ANIM: keep two-sided leaf G-buffer normals facing the camera
     // so DeferredCompositeCS / SSGI never hit EncodeNormal singularity or rear-hemisphere occlusion.
     const float3 gbufViewNormal = treeLeaf
         ? float3(viewNormal.x, viewNormal.y, -abs(viewNormal.z))
         : viewNormal;
+
+#ifdef SNAN_DYNAMIC_LL
+    if (treeLeaf)
+    {
+        // Open Shaders' non-PBR TREE_ANIM evaluates DALC and IBL with the
+        // camera-facing normal in world space. VR skips this view-space fold.
+        // Keep the authored normal for Nanite's direct wrap and transmission.
+#ifndef VR
+        ambientNormal = normalize(mul(gbufViewNormal, cameraView));
+#endif
+#ifdef SNAN_FOLIAGE_AMBIENT_FLIP
+        // At grazing angles the folded normal may still face away from the eye.
+        if (SharedData::foliageLightingSettings.EnableFoliageAmbientFlip != 0 && dot(ambientNormal, p.rel) > 0)
+            ambientNormal = -ambientNormal;
+#endif
+    }
+#endif
 
 #ifdef SNAN_LEGACY_CS_DIR_LIGHT
     float3 sun = SharedData::DirLightColor.xyz * normalization;

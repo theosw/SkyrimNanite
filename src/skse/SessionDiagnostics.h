@@ -11,7 +11,7 @@
 
 namespace snan::skse::diagnostics {
 
-inline constexpr unsigned major = 0, minor = 5, patch = 0;
+inline constexpr unsigned major = 0, minor = 5, patch = 1;
 inline std::string Version() { return std::format("{}.{}.{}", major, minor, patch); }
 
 // Errors from the filesystem or a third-party library can include paths too.

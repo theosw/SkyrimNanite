@@ -318,7 +318,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     struct UploadSettings {
         std::uint32_t pool{}, budget{};
         bool disk{}, grass{}, land{}, lights{}, masks{}, virtualTerrain{}, streamedMaterials{};
-        bool keepWhitelistFull{};
+        bool excludeTrees{}, keepWhitelistFull{};
         std::uint32_t materialStreamPoolMB{}, materialStreamBudgetMBPerFrame{};
         Config::HalfTextures half{};
         explicit UploadSettings(const Config& c, bool streamedMaterialsAtStart,
@@ -327,6 +327,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
               disk(c.diskBackedStreaming), grass(c.enableDistantGrass), land(c.landSurface),
               lights(c.staticLights), masks(c.surfaceMasks), virtualTerrain(c.virtualTerrain),
               streamedMaterials(streamedMaterialsAtStart),
+              excludeTrees(c.ExcludesTrees()),
               keepWhitelistFull(smallCard && c.geometryPoolMB > 0u &&
                                 c.halfTextures == Config::HalfTextures::SmallCards &&
                                 c.activeCellWhitelist && !streamedMaterialsEffective),

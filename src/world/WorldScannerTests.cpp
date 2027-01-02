@@ -13,10 +13,12 @@
 #include "WorldCacheFormat.h"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <algorithm>
 #include <barrier>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <thread>
 #include <cstring>
 #include <format>
@@ -142,6 +144,121 @@ void save(const fs::path& path, const Blob& b) {
     std::ofstream out(path, std::ios::binary);
     REQUIRE(out.write(reinterpret_cast<const char*>(b.data()), b.size()).good());
 }
+}
+
+TEST_CASE("Discover and scan the HearthFires world overrides in isolation", "[corpus][hearthfires]") {
+    wchar_t path[32768]{};
+    size_t length{};
+    REQUIRE(_wgetenv_s(&length, path, std::size(path), L"SNAN_TEST_HEARTHFIRES") == 0);
+    const fs::path master = length ? path : LR"(D:\Lorerim\Stock Game\Data\HearthFires.esm)";
+    if (!length && !fs::exists(master)) SKIP("Missing " << master);
+    INFO(master);
+    // Only register the possible dependencies. Every world and placement
+    // observed below must come from the real, read-only DLC.
+    TempDir tmp;
+    std::vector<fs::path> files;
+    for (const auto* name : {"Skyrim.esm", "Update.esm", "Dawnguard.esm"}) {
+        files.push_back(tmp.path / name);
+        save(files.back(), tes4(1, {}));
+    }
+    files.push_back(master);
+    const auto worlds = EnumerateWorldspaces(files);
+    REQUIRE(worlds.size() == 6);
+    CHECK(worlds.front().formId == 0x3c);
+    CHECK(worlds.front().cellCount > 0);
+    CHECK(worlds.front().refCount > 0);
+    CHECK(FindWorldspaceId(files, "Tamriel") == 0x3c);
+    const auto scan = ScanWorldspace(files, 0x3c);
+    CHECK(scan.worldspaceEditorId == "Tamriel");
+    CHECK(scan.stats.refsSeen > 0);
+
+    // A short copy still has a complete WRLD. Even an unused final group
+    // must fit in the file, or the load order could be silently incomplete.
+    Blob shortened(fs::file_size(master) - 1);
+    std::ifstream source(master, std::ios::binary);
+    REQUIRE(source.read(reinterpret_cast<char*>(shortened.data()), shortened.size()).good());
+    files.back() = tmp.path / "HearthFires.esm";
+    save(files.back(), shortened);
+    const auto error = Catch::Matchers::ContainsSubstring("HearthFires.esm: Record exceeds group (GRUP SNDR");
+    CHECK_THROWS_WITH(EnumerateWorldspaces(files), error);
+    CHECK_THROWS_WITH(FindWorldspaceId(files, "Tamriel"), error);
+    CHECK_THROWS_WITH(ScanWorldspace(files, 0x3c), error);
+}
+
+TEST_CASE("Discovery and cooking diagnose the same stored record boundaries", "[synthetic][plugin-read]") {
+    using Catch::Matchers::ContainsSubstring;
+    TempDir tmp;
+    const auto path = tmp.path / "HearthFires.esm";
+    const auto header = tes4(1, {});
+    const auto world = record("WRLD", 0x3c, 0, sub("EDID", zstr("Tamriel")));
+    const auto reject = [&](const Blob& body, const std::string& detail) {
+        save(path, join({header, body}));
+        const auto error = ContainsSubstring("HearthFires.esm: " + detail);
+        CHECK_THROWS_WITH(EnumerateWorldspaces({path}), error);
+        CHECK_THROWS_WITH(FindWorldspaceId({path}, "Tamriel"), error);
+        CHECK_THROWS_WITH(ScanWorldspace({path}, 0x3c), error);
+    };
+    // One missing byte inside a complete GRUP. A sibling follows, so a
+    // file-only bounds check would consume the first byte of its header.
+    auto truncated = world;
+    truncated.pop_back();
+    const auto parent = top("WRLD", truncated);
+    reject(join({parent, top("DIAL", {})}), std::format(
+        "Record exceeds group (WRLD 0000003C at 0x{:X}, payload=14 bytes, available=13, parent end=0x{:X}",
+        header.size() + 24, header.size() + parent.size()));
+
+    auto bad = top("QUST", {});
+    bad[4] = 25;
+    reject(bad, "Record exceeds group (GRUP QUST");
+    bad[4] = 0;
+    reject(bad, "Invalid group length 0");
+    reject(Blob(23), "Truncated record header");
+    reject(top("WRLD", join({textBytes("WRLD"), pod(UINT32_MAX), Blob(16)})),
+           "Record exceeds group (WRLD 00000000");
+    reject(top("WRLD", join({textBytes("GRUP"), pod(UINT32_MAX), pod(0x3cu), pod(1u), Blob(8)})),
+           "Record exceeds group (GRUP type 1 label 0000003C");
+    Blob deep;
+    for (int i = 0; i < 33; ++i) deep = top("WRLD", deep);
+    reject(deep, "Excessive group nesting");
+
+    // Irrelevant group contents are opaque. A valid extended subrecord in
+    // a compressed WRLD must not change where the following group begins.
+    const auto extended = join({sub("XXXX", pod(65536u)), sub("MHDT", Blob(65536)), sub("EDID", zstr("Tamriel"))});
+    save(path, join({header, top("DIAL", truncated), top("QUST", {}),
+                     top("WRLD", record("WRLD", 0x3c, 0x40000, extended)), top("PACK", {})}));
+    const auto worlds = EnumerateWorldspaces({path});
+    REQUIRE(worlds.size() == 1);
+    CHECK(worlds.front().editorId == "Tamriel");
+    CHECK(FindWorldspaceId({path}, "Tamriel") == 0x3c);
+    CHECK(ScanWorldspace({path}, 0x3c).worldspaceEditorId == "Tamriel");
+    reject(top("WRLD", record("WRLD", 0x3c, 0, join({sub("XXXX", pod(UINT32_MAX)), sub("MHDT", {})}))),
+           "Truncated subrecord");
+}
+
+TEST_CASE("A broken child cannot consume the next world's compressed record", "[synthetic][plugin-read]") {
+    TempDir tmp;
+    const auto path = tmp.path / "Skyrim.esm";
+    auto cell = record("CELL", 0x801, 0x40000, sub("XCLC", Blob(12)));
+    cell.pop_back();
+    save(path, join({tes4(1, {}), top("WRLD", join({
+        record("WRLD", 0x800, 0x40000, sub("EDID", zstr("Broken"))),
+        group(pod(0x800u), 1, cell),
+        record("WRLD", 0x3c, 0x40000, sub("EDID", zstr("Tamriel")))
+    }))}));
+    const auto error = Catch::Matchers::ContainsSubstring("Record exceeds group (CELL 00000801");
+    CHECK_THROWS_WITH(EnumerateWorldspaces({path}), error);
+    CHECK_THROWS_WITH(ScanWorldspace({path}, 0x3c), error);
+    std::vector<std::string> warnings;
+    const auto worlds = EnumerateWorldspaces({path}, {}, &warnings);
+    REQUIRE(warnings.size() == 1);
+    CHECK_THAT(warnings.front(), error);
+    REQUIRE(worlds.size() == 1);
+    CHECK(worlds.front().editorId == "Tamriel");
+    WorldScanOptions options;
+    options.lenient = true;
+    CHECK_THROWS_WITH(WorldScan({path}, 0x800, {}, options), error);
+    WorldScan scan({path}, 0x3c, {}, options);
+    CHECK(scan.Finish(options, nullptr, true).worldspaceEditorId == "Tamriel");
 }
 
 TEST_CASE("Large plugins keep the complete load-order hash and the same filtered records", "[synthetic][plugin-read]") {
@@ -968,6 +1085,112 @@ TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as th
     CHECK(scan.loadOrderHash != plain.loadOrderHash);
 }
 
+TEST_CASE("BOS pine transforms survive extraction and SWLD with the correct handoff cells", "[synthetic][swaps]") {
+    TempDir tmp;
+    const auto esm = tmp.path / "Skyrim.esm", ini = tmp.path / "Pines_SWAP.ini";
+    const auto tree = record("TREE", 0x830, 0, join({sub("EDID", zstr("TreePineForest01")), sub("MODL", zstr("pine.nif"))}));
+    const auto grid = join({record("CELL", 0x810, 0, sub("XCLC", Blob(12))),
+        children(0x810, 9, join({ref(0x900, 0, 0x830, 10, 20), ref(0x901, 0, 0x830, 30, 40, sub("XSCL", pod(1.25f))),
+            ref(0x902, 0, 0x830, 4090, 1, sub("EDID", zstr("EdgePineRef")))}))});
+    const auto persistent = join({record("CELL", 0x811, 0x400, {}),
+        children(0x811, 8, ref(0x903, 0x400, 0x830, 1, 2))});
+    save(esm, join({tes4(1, {}), top("TREE", tree), wrld(persistent, grid)}));
+    std::ofstream(ini) << "[Transforms]\nTreePineForest01|scale(2.0)\n"
+                          "EdgePineRef|posR(20,-4,2),rotR(90,0,-45),scale(0.5)\n"
+                          "0x903~Skyrim.esm|posA(-1,8192,30),rotA(0,45,450),scaleA(150)\n";
+    uint64_t priorHash{};
+    for (const auto version : {SwapVersion::v34, SwapVersion::v35, SwapVersion::v40}) {
+        const std::vector<SwapFile> files{{"Pines_SWAP.ini", ini, version}};
+        WorldScanOptions options;
+        options.swapFiles = files;
+        const auto world = WorldScan({esm}, 0x3c, {}, options).Finish({}, nullptr, true);
+        CHECK(world.stats.swapped == 4);
+        CHECK(world.stats.swapUnresolved == 0);
+        CHECK(world.loadOrderHash != priorHash);
+        priorHash = world.loadOrderHash;
+        SaveSwldFile(tmp.path / "world.swld", world);
+        const auto cached = LoadSwldFile(tmp.path / "world.swld");
+        REQUIRE(cached.instances == world.instances);
+        REQUIRE(cached.instances.size() == 4);
+        CHECK(cached.instances[0].scale == 2.f);
+        CHECK(cached.instances[1].scale == 2.5f);
+        const auto& edge = cached.instances[2];
+        CHECK(edge.type == FormType::Tree);
+        CHECK(edge.pos == std::array{4110.f, -3.f, 3.f});
+        CHECK(edge.cellX == 0);
+        CHECK(edge.cellY == 0);
+        CHECK(std::abs(edge.rot[0] - 2.0707963f) < 1e-5f);
+        CHECK(edge.rot[1] == .25f);
+        CHECK(std::abs(edge.rot[2] + .03539816f) < 1e-5f);
+        CHECK(edge.scale == .5f);
+        const auto& moved = cached.instances[3];
+        CHECK(moved.cellX == -1);
+        CHECK(moved.cellY == 2);
+        CHECK(moved.pos == std::array{-1.f, 8192.f, 30.f});
+        CHECK(moved.rot[0] == 0);
+        CHECK(std::abs(moved.rot[1] - .78539816f) < 1e-5f);
+        CHECK(std::abs(moved.rot[2] - 7.8539816f) < 1e-5f);
+        CHECK(moved.scale == 1.5f);
+    }
+}
+
+TEST_CASE("BOS uses one property source from the winning swap or original placement", "[synthetic][swaps]") {
+    const auto find = [](std::string_view name) -> uint32_t { return name == "Town" ? 9 : 0; };
+    for (const auto version : {SwapVersion::v35, SwapVersion::v40}) {
+        BaseSwaps swaps(version);
+        swaps.Read("[Forms]\n0x1|0x2\n0x3|0x2|scale(1.5)\n"
+                   "[References]\n0x10|0x4|posR(1,2,3)\n"
+                   "[Transforms]\n0x1|scale(2)\n0x2|scale(10)\n0x10|scale(8)\n0x11|scale(7)\n"
+                   "[Transforms|Town]\n0x1|scale(5)\n", find);
+        const auto run = [&](uint32_t refId, uint32_t base, bool town) {
+            SwapPose p{base};
+            CHECK(swaps.Apply(refId, p, [=](uint32_t id) { return town && id == 9; }));
+            return p;
+        };
+        auto p = run(0x10, 1, true);
+        CHECK(p.base == 4);
+        CHECK(p.scale == 1.f);
+        CHECK(p.pos == std::array{1.f, 2.f, 3.f});
+        CHECK(run(0x11, 3, true).scale == 1.5f);
+        CHECK(run(0x11, 1, true).scale == 7.f);
+        CHECK(run(0x12, 1, true).scale == 5.f);
+        p = run(0x12, 1, false);
+        CHECK(p.base == 2);
+        CHECK(p.scale == 2.f);
+    }
+}
+
+TEST_CASE("BOS 4 preserves file priority and rejects unresolved transform requirements", "[synthetic][swaps]") {
+    const auto find = [](std::string_view name) -> uint32_t { return name == "Town" ? 9 : 0; };
+    const auto here = [](uint32_t id) { return id == 9; };
+    BaseSwaps swaps(SwapVersion::v40);
+    swaps.Read("[Transforms]\n0x1|scale(9)\n", find);
+    swaps.Read("[Transforms]\n0x1|scale(2),flags(0xC00)\n0x1|scale(3)\n"
+               "0x2|scale(4),rotR(1,2)\n0x2|scale(2/1)\n0x2|scale(1/2)|chanceR(100)\n"
+               "0x2|scale(2)|Town|chance(50)\n0x2|posA(1,2,3),scale(nan)\n"
+               "[Transforms|Town,*Item]\n0x2|scale(5)\n[Transforms|Town,Town+Keyword]\n0x2|scale(6)\n"
+               "[Properties|Town,-Keyword]\n0x2|scale(7)\n", find);
+    SwapPose p{1};
+    REQUIRE(swaps.Apply(0x10, p, here));
+    CHECK(p.scale == 2.f);
+    CHECK(p.flags == 0xc00);
+    p = {2};
+    CHECK_FALSE(swaps.Apply(0x10, p, here));
+    CHECK(p.scale == 1.f);
+    CHECK(p.pos == std::array<float, 3>{});
+
+    swaps.Read("[Transforms|Town,0xA+0xB,0xC+-0xD]\n0x3|scale(2)\n", find);
+    const auto matches = [&](std::initializer_list<uint32_t> places) {
+        SwapPose tree{3};
+        return swaps.Apply(0x10, tree, [&](uint32_t id) { return std::ranges::contains(places, id); });
+    };
+    CHECK_FALSE(matches({9, 10}));
+    CHECK_FALSE(matches({10, 11}));
+    CHECK(matches({9, 10, 11}));
+    CHECK(matches({9, 12}));
+    CHECK_FALSE(matches({9, 12, 13}));
+}
+
 TEST_CASE("BOS 3 property overrides respect reference priority and flag masks", "[synthetic][swaps]") {
     const auto find = [](std::string_view name) -> uint32_t {
         return name == "Old" ? 1 : name == "Pine" ? 2 : name == "Oak" ? 3 : name == "Town" ? 4 : 0;
@@ -1078,6 +1301,23 @@ TEST_CASE("BOS 3 fixed rolls track DLL versions, local IDs and the original plug
     CHECK(run(SwapVersion::v35, seeded, 0x902).base == 2);
     CHECK(run(SwapVersion::v35, seeded, 0x903).scale == 1.08f);
     CHECK(run(SwapVersion::v35, "[Forms]\n0x830|0x2|NONE|chanceR(100)", 1).base == 2);
+
+    // 4.0 salts the form hash with the complete entry and a separate
+    // transform tag. Only ranged components advance the property sequence.
+    constexpr auto scale = "[Transforms]\n0x830|scale(1/2)";
+    CHECK(run(SwapVersion::v40, scale, 0x900).scale == 1.63f);
+    CHECK(run(SwapVersion::v40, scale, 0x901).scale == 1.21f);
+    CHECK(run(SwapVersion::v40, local, 0x900, 0x810).scale == 1.55f);
+    CHECK(run(SwapVersion::v40, local, 0x901, 0x810).scale == 1.55f);
+    constexpr auto repeatable = "[Transforms]\n0x830|scale(1/2)|chanceR(100,42)";
+    CHECK(run(SwapVersion::v40, repeatable, 0x900).scale == 1.62f);
+    CHECK(run(SwapVersion::v40, repeatable, 0x901).scale == 1.34f);
+    constexpr auto vector = "[Transforms]\n0x830|posR(0/1,0/1,0),rotR(0,0,0/90),scale(1/2)";
+    const auto moved = run(SwapVersion::v40, vector, 0x900);
+    CHECK(std::abs(moved.pos[0] - .19030016f) < 1e-5f);
+    CHECK(std::abs(moved.pos[1] - .10909588f) < 1e-5f);
+    CHECK(std::abs(moved.rot[2] - .3185411f * 1.5707963f) < 1e-5f);
+    CHECK(moved.scale == 1.99f);
 }
 
 TEST_CASE("BOS 3 skips uncertain and malformed entries without applying partial overrides", "[synthetic][swaps]") {
@@ -3316,19 +3556,35 @@ TEST_CASE("Profile discovery sees priority winners before the full loose asset s
     for (unsigned i = 0; i < 10; ++i) {
         const auto& root = roots.emplace_back(tmp.path / std::to_string(i));
         fs::create_directories(root / "Seasons");
+        fs::create_directories(root / "BaseObjectSwapper/Backup");
         fs::create_directories(root / "Meshes/Rocks");
         save(root / "Early.esp", textBytes("plugin"));
+        save(root / "Legacy_SWAP.ini", textBytes("legacy"));
         save(root / "Seasons/Rules_WIN.ini", textBytes("season"));
+        save(root / "BaseObjectSwapper/Pines_SWAP.ini", textBytes("swap"));
+        save(root / "BaseObjectSwapper/ash_SWAP.ini", textBytes("second"));
+        save(root / "BaseObjectSwapper/Fir_swap.ini", textBytes("ignored"));
+        save(root / "BaseObjectSwapper/Backup/Old_SWAP.ini", textBytes("ignored"));
         save(root / "Meshes/Rocks/one.nif", textBytes("asset"));
     }
     for (size_t n : {2u, 10u}) {
         VirtualFileSystem vfs;
         unsigned calls{};
-        const std::array<std::string_view, 2> folders{"seasons", "meshes"};
+        const std::array<std::string_view, 3> folders{"seasons", "meshes", "baseobjectswapper"};
         vfs.MountIndexedLooseRoots(std::span(roots).first(n), folders, [&] {
             ++calls;
             CHECK(vfs.IndexedLoose().at("early.esp") == roots.front() / "Early.esp");
             CHECK(vfs.IndexedLoose().at("seasons\\rules_win.ini") == roots.front() / "Seasons/Rules_WIN.ini");
+            CHECK(vfs.IndexedLoose().at("baseobjectswapper\\pines_swap.ini") == roots.front() / "BaseObjectSwapper/Pines_SWAP.ini");
+            CHECK_FALSE(vfs.IndexedLoose().contains("baseobjectswapper\\backup\\old_swap.ini"));
+            const auto legacy = BaseSwaps::Files(SwapVersion::v35, vfs.IndexedLoose());
+            REQUIRE(legacy.size() == 1);
+            CHECK(legacy.front().name == "Legacy_SWAP.ini");
+            const auto swaps = BaseSwaps::Files(SwapVersion::v40, vfs.IndexedLoose());
+            REQUIRE(swaps.size() == 2);
+            CHECK(swaps.front().path == roots.front() / "BaseObjectSwapper/Pines_SWAP.ini");
+            CHECK(swaps.front().version == SwapVersion::v40);
+            CHECK(swaps.back().name == "ash_SWAP.ini");
             CHECK_FALSE(vfs.IndexedLoose().contains("meshes\\rocks\\one.nif"));
         });
         CHECK(calls == 1);

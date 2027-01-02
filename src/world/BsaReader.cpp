@@ -461,6 +461,12 @@ void VirtualFileSystem::MountIndexedLooseRoots(std::span<const fs::path> roots,
             auto name = entry.path().filename().u8string();
             auto key = NormalizeVirtualPath({reinterpret_cast<const char*>(name.data()), name.size()});
             if (std::ranges::find(subdirs, key) == subdirs.end()) continue;
+            // BOS 4 enumerates only direct children. Publish them before the
+            // scanner starts, even when large profiles defer asset indexing.
+            if (key == "baseobjectswapper") {
+                for (const auto& inner : fs::directory_iterator(entry)) index(i, inner, false);
+                continue;
+            }
             if (key == "seasons") { deep(i, entry.path()); continue; }
             if (!split) { later[i].push_back(entry.path()); continue; }
             for (const auto& inner : fs::directory_iterator(entry)) {

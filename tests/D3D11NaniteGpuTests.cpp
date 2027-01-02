@@ -2482,7 +2482,8 @@ struct BladeView {
     int plants = 16;
     bool striped = false; // green blades on a brown sheet, which plain averages mix in the small levels
     bool stacked = false; // the lower half of that sheet holds normals, here solid red
-    bool pureStackedBoundary = false; // upper half pure green (0,255,0,255), lower half pure red (255,0,0,255)
+    bool pureStackedBoundary = false; // upper half pure green, lower half pure red
+    bool testStackedAlpha = false; // diffuse just above cutout, normal alpha zero
     float vMin = 0.f;
     float vMax = 1.f;
     double* greenToRed = nullptr; // of what was drawn
@@ -2522,8 +2523,8 @@ static std::size_t CountBladePixels(const BladeView& v)
                 for (unsigned i = 0; i < size * size; ++i) {
                     if (v.pureStackedBoundary) {
                         const bool lowerHalf = (i / size >= std::max(size / 2, 1u));
-                        if (lowerHalf) atlas.pixels.insert(atlas.pixels.end(), {255, 0, 0, 255});
-                        else atlas.pixels.insert(atlas.pixels.end(), {0, 255, 0, 255});
+                        if (lowerHalf) atlas.pixels.insert(atlas.pixels.end(), {255, 0, 0, std::uint8_t(v.testStackedAlpha ? 0 : 255)});
+                        else atlas.pixels.insert(atlas.pixels.end(), {0, 255, 0, std::uint8_t(v.testStackedAlpha ? 160 : 255)});
                         continue;
                     }
                     if (!v.striped) {
@@ -2680,6 +2681,21 @@ TEST_CASE("Distant grass stacked sheet fine color taps do not bleed across norma
             CHECK(px > 200);
             // Base 16-texel fallback weight is 0.02 / 4.02 (~0.005); any bleed > 0.015 comes from the 4 fine 64-texel taps.
             CHECK(maxRed < 0.015);
+        }
+    }
+}
+
+TEST_CASE("Stacked grass keeps diffuse alpha at both ends of the sheet", "[gpu][external][grass][stacked-boundary]")
+{
+    for (const bool lit : {false, true}) {
+        const auto whole = CountBladePixels({.lit = lit});
+        REQUIRE(whole > 200);
+        for (const float v : {0.f, 1.f}) {
+            CAPTURE(lit, v);
+            // U selects a coarse mip. V sits at the seam, so only the base sample's
+            // alpha can remove these blades even when all four color taps are clean.
+            CHECK(CountBladePixels({.lit = lit, .stacked = true, .pureStackedBoundary = true,
+                                    .testStackedAlpha = true, .vMin = v, .vMax = v}) == whole);
         }
     }
 }
@@ -11033,12 +11049,13 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         barkMat.flags = 0u;
         barkMat.baseColor[0] = 0.45f; barkMat.baseColor[1] = 0.35f; barkMat.baseColor[2] = 0.25f; barkMat.baseColor[3] = 1.0f;
 
-        const auto addQuad = [&](float cx, float cz, float hw, float hh, float ny, bool isBark, std::uint32_t repeats) {
+        const auto addQuad = [&](float cx, float cz, float hw, float hh, float ny, bool isBark, std::uint32_t repeats,
+                                 float nx = 0.f) {
             const auto baseV = static_cast<std::uint32_t>(pine.vertices.size());
             const auto addV = [&](float x, float z) {
                 SnanGpuVertex v{};
                 v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
-                v.octNormal = EncodeOctahedralSnorm16(0.f, ny, 0.f);
+                v.octNormal = EncodeOctahedralSnorm16(nx, ny, 0.f);
                 v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
                 v.uvHalf = PackHalf2(0.5f, 0.5f);
                 v.colorRgba8 = 0xffffffffu;
@@ -11074,6 +11091,7 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         for (int rep = 0; rep < 12; ++rep)
             addQuad(0.f, -246.f, 10.f, 10.f, -1.f, false, 60u);
         addQuad(-110.f, 180.f, 24.f, 24.f, +1.f, false, 60u); // Back-facing vertical spire card (normal +Y away from cam)
+        addQuad( 120.f, 180.f, 24.f, 24.f,  0.f, false,  1u, 1.f); // Grazing +X card to the right of the eye
         addQuad(-110.f,   0.f, 24.f, 24.f, -1.f, true,  1u);  // Opaque tree bark trunk
 
         SnanGpuGroup g{};
@@ -11158,6 +11176,7 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
     const auto pxCore     = projectPixel(-40.f +   0.f, 1200.f,    0.f);
     const auto pxLowSun   = projectPixel(-40.f + 170.f, 1200.f, -180.f);
     const auto pxBackCard = projectPixel(-40.f - 110.f, 1200.f,  180.f);
+    const auto pxGrazing  = projectPixel(-40.f + 120.f, 1200.f,  180.f);
     const auto pxBark     = projectPixel(-40.f - 110.f, 1200.f,    0.f);
     const auto pxStatic   = projectPixel(260.f,         1200.f,    0.f);
 
@@ -11352,6 +11371,60 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         CHECK(std::abs(staticRef.viewX) < 0.05f);
         CHECK(staticViewZ < -0.95f);
         CHECK(staticRef.alpha > 0.99f);
+    }
+
+    // Open Shaders TREE_ANIM. Separate red sun from green (-Y) and blue (-X)
+    // directional ambient. The back card used to sample zero green in shadow
+    // even though its encoded normal agreed with the front card above.
+    TempDir open("snan_tree_open");
+    WriteOpenShadersHost(open.path);
+    REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", open.path, &error));
+    NativeLightingInputs os;
+    os.targets[0] = color.rtv.Get();
+    p.nativeLighting = &os;
+    p.sunDir = {.8f, -.6f, 0};
+    const auto bind = [&](UINT slot, const auto& values) {
+        const D3D11_BUFFER_DESC bd{sizeof(values), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA data{&values, 0, 0};
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&bd, &data, os.constants[slot].ReleaseAndGetAddressOf())));
+    };
+    for (const bool linear : {false, true}) {
+        CAPTURE(linear);
+        std::array<float, 37 * 4> shared{p.sunDir.x, p.sunDir.y, p.sunDir.z};
+        shared[12] = linear ? 1.f : 0.f; // linearLightingSettings.enableLinearLighting
+        bind(5, shared);
+        const auto picture = [&](UINT flip, float visibility) {
+            struct Features { UINT flip, pad[3]; float visibility, slope, tail[2]; };
+            bind(6, Features{flip, {}, visibility, 1.f, {}});
+            auto result = renderForward();
+            REQUIRE(r.NativeLightingResolved());
+            return result;
+        };
+        const auto [shade, depthShade] = picture(0, 0.f);
+        const auto [sun, depthSun] = picture(0, 1.f);
+        const auto [flip, depthFlip] = picture(1, 1.f);
+        const auto back = sampleRgb(shade, depthShade, pxBackCard);
+        const auto front = sampleRgb(shade, depthShade, pxUpperSun);
+        CHECK(back[1] > .25f);
+        CHECK(std::abs(back[1] - front[1]) < .03f);
+        CHECK(sampleRgb(shade, depthShade, pxCore)[1] < front[1] - .04f);
+        for (auto pt : {pxUpperSun, pxBackCard, pxGrazing, pxBark, pxStatic}) {
+            CAPTURE(pt.first, pt.second);
+            const auto dark = sampleRgb(shade, depthShade, pt);
+            const auto lit = sampleRgb(sun, depthSun, pt);
+            const auto flipped = sampleRgb(flip, depthFlip, pt);
+            CHECK(dark[0] == 0.f);
+            CHECK(lit[0] > 0.f);
+            CHECK(lit[0] == flipped[0]);
+            CHECK(dark[1] == lit[1]);
+            CHECK(dark[2] == lit[2]);
+            if (pt == pxGrazing) {
+                CHECK(lit[2] < .01f);
+                CHECK(flipped[2] > .15f);
+            } else {
+                CHECK(lit == flipped);
+            }
+        }
     }
 
     CHECK(r.DrainDebugMessages().empty());

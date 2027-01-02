@@ -158,6 +158,8 @@ class TableTest(unittest.TestCase):
         self.assertEqual(subseg.ident((1, 5, 97, 0)), 31060)
         self.assertEqual(subseg.ident((1, 6, 640, 0)), 31847)
         self.assertEqual(subseg.ident((1, 6, 659, 0)), 31847)
+        self.assertEqual(subseg.ident((1, 6, 1130, 0)), 31847)
+        self.assertEqual(subseg.expected((1, 6, 1130, 0)), subseg.expected((1, 6, 1170, 0)))
         self.assertEqual(subseg.ident((1, 7, 104, 0)), 523589)
         self.assertEqual(len(subseg.expected((1, 7, 104, 0))), 21)
 
@@ -373,7 +375,8 @@ class RealTablesTest(unittest.TestCase):
 
     def test_admitted_runtimes_resolve_every_site(self):
         tables = {t.version: t for t in ra.find_tables([Path(os.environ["SNAN_ADDRLIB_DIR"])])}
-        for version in ((1, 6, 640, 0), (1, 6, 659, 0), (1, 6, 1170, 0), (1, 6, 1179, 0), (1, 7, 104, 0)):
+        for version in ((1, 6, 640, 0), (1, 6, 659, 0), (1, 6, 1130, 0),
+                        (1, 6, 1170, 0), (1, 6, 1179, 0), (1, 7, 104, 0)):
             self.assertIn(version, tables)
             rows = ra.coverage(tables[version])
             self.assertEqual([r["site"] for r in rows if not r["ok"]], [], version)

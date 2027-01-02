@@ -14,7 +14,7 @@
 
 namespace snan::world {
 // The DLL, not the config file, determines the selection and seeding rules.
-enum class SwapVersion { v26, v30, v31, v32, v33, v34, v35 };
+enum class SwapVersion { v26, v30, v31, v32, v33, v34, v35, v40 };
 
 // Base Object Swapper replaces placed models while the game loads them. No plugin
 // records that, so a bake has to apply the same *_SWAP.ini rules to match the game.
@@ -39,10 +39,16 @@ struct SwapRule {
     float chance{100};
     enum class Roll { reference, location, random } roll{};
     uint64_t seed{};
+    uint64_t entryHash{}; // BOS 4 mixes the original INI key into every fixed roll.
 };
 struct SwapCondition {
+    struct Group {
+        std::vector<uint32_t> require, exclude;
+        bool operator==(const Group&) const = default;
+    };
     std::vector<uint32_t> any, exclude;
     std::vector<SwapRule> rules;
+    std::vector<Group> alternatives; // BOS 4 also requires one complete '+' group to match.
 };
 struct SwapPose {
     uint32_t base{};
@@ -57,6 +63,8 @@ public:
     using Holds = std::function<bool(uint32_t)>; // Location, region, cell or worldspace.
 
     explicit BaseSwaps(SwapVersion version = SwapVersion::v35) : version_(version) {}
+    static std::vector<SwapFile> Files(SwapVersion version,
+        const std::unordered_map<std::string, std::filesystem::path>& indexedLoose);
     void AddPlugin(uint32_t prefix, std::string_view name);
     void Read(std::string_view ini, const Lookup& find, const Holds& knownFilter = {});
     // Reject most placements before looking up cell data. Low-bit collisions

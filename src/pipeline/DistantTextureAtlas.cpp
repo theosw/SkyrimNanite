@@ -43,7 +43,7 @@ struct TextureRecord
 };
 static_assert(sizeof(TextureRecord) == 11 * sizeof(uint64_t));
 // Bump when baking changes (shaders, sampling, alpha coverage or mip generation).
-constexpr uint32_t textureRecipe = 6;
+constexpr uint32_t textureRecipe = 7;
 // Highest source mip dimension read to measure ground-truth cutout alpha coverage and downsample cleanly.
 // Reads exact mip 0 for <= 2K sheets while bounding RAM/IO on 4K/8K leaf sheets.
 constexpr uint32_t kCutoutReferenceMaxSize = 2048u;
@@ -140,11 +140,16 @@ float4 panelDiffuse(Vertex v):SV_Target {
     return float4(src.Sample(samp, v.uv * repeatOffset.xy + repeatOffset.zw).rgb * gain, 1);
 }
 float4 grassDiffuse(Vertex v):SV_Target {
-    uint w, h;
-    src.GetDimensions(w, h);
-    // Clamp to the final diffuse texel if a small stacked texture is upsampled.
-    float2 uv = float2(v.uv.x, min(v.uv.y * 0.5, 0.5 - 0.5 / h));
-    return src.Sample(samp, uv);
+    uint w, h, levels;
+    src.GetDimensions(0, w, h, levels);
+    float2 uv = v.uv * float2(1, 0.5);
+    // A square stack stretches n/2 diffuse rows over n output rows. The last
+    // pixel otherwise gets 25% normal/specular, even with a clamp sampler.
+    // Use the coarser trilinear level's last diffuse center, never a 1-row mip.
+    float lod = clamp(src.CalculateLevelOfDetail(samp, uv), 0.0, min(levels - 1u, firstbithigh(h) - 1u));
+    uint rows = max(h >> (uint)ceil(lod), 2u);
+    uv.y = min(uv.y, (float(rows / 2u) - 0.5) / float(rows));
+    return src.SampleLevel(samp, uv, lod);
 }
 float4 grassCorner(Vertex v):SV_Target {
     uint w, h;
@@ -689,6 +694,10 @@ struct CutoutFit
     {
         return count && consumers == foliage && cutoffs[count - 1] < 127.5f;
     }
+    bool singleFoliageTest() const
+    {
+        return count == 1 && consumers == foliage;
+    }
 
     void add(float threshold)
     {
@@ -765,7 +774,7 @@ uint8_t terminalAlpha(const std::vector<Texel> &src, unsigned size, AtlasFormat 
 // Solve the uniform alpha multiplier minimizing worst-case filtered coverage error
 // across all authored cutoffs in `fit` after UNORM/BC3 quantization.
 float fitCutoutAlpha(std::vector<Texel> &dst, std::span<const float> alpha, unsigned n,
-                     AtlasFormat format, const CutoutFit &fit)
+                     AtlasFormat format, const CutoutFit &fit, bool sourceFoliage = false)
 {
     auto apply = [&](float scale) {
         for (size_t i = 0; i < alpha.size(); ++i)
@@ -787,6 +796,9 @@ float fitCutoutAlpha(std::vector<Texel> &dst, std::span<const float> alpha, unsi
             under = std::max(under, -e);
         }
         const double err = std::max(over, under);
+        // A quantized plateau can jump from missing needles to a solid patch.
+        // Never accept that trade in the extended search.
+        if (scale > 4.f && over > .10 * fit.targets[0]) return over - under;
         if (err < bestError || (err == bestError && std::abs(scale - 1.f) < std::abs(best - 1.f)))
         {
             best = scale;
@@ -802,12 +814,24 @@ float fitCutoutAlpha(std::vector<Texel> &dst, std::span<const float> alpha, unsi
         return 1.f;
     }
     measure(low);
-    measure(high);
-    for (unsigned step = 0; step < 10; ++step)
+    const double atLimit = measure(high);
+    auto search = [&](float lo, float hi) {
+        for (unsigned step = 0; step < 10; ++step)
+        {
+            const float mid = (lo + hi) * 0.5f;
+            if (measure(mid) < 0) lo = mid;
+            else hi = mid;
+        }
+    };
+    search(low, high);
+    // A one-pixel needle in an 8x8 source footprint averages at most 32.
+    // At 4x even a cutoff of 128 can lose the entire sheet. Only extend
+    // mip zero, with an independently measured source target. Keep the
+    // original candidates in case the BC3 search is non-monotone.
+    if (sourceFoliage && atLimit < 0 && bestError > .05 * fit.targets[0])
     {
-        const float mid = (low + high) * 0.5f;
-        if (measure(mid) < 0) low = mid;
-        else high = mid;
+        measure(8.f);
+        search(high, 8.f);
     }
     apply(best);
     return best;
@@ -1537,7 +1561,7 @@ class Baker
                 fit.targets = sourceTargets;
                 colorWeights.resize(mip.size());
                 for (size_t i = 0; i < mip.size(); ++i) colorWeights[i] = float(mip[i][3]);
-                topScale = fitCutoutAlpha(mip, colorWeights, size, options_.format, fit);
+                topScale = fitCutoutAlpha(mip, colorWeights, size, options_.format, fit, fit.singleFoliageTest());
                 ++counts.sourceCalibrated;
             }
             else
@@ -2089,7 +2113,7 @@ struct Previous
         if (version != 1 && version != 2)
             throw std::runtime_error("unsupported texture index version");
         recipe = reader.number<uint32_t>();
-        const bool canUpgrade = recipe >= 1 && recipe <= 5 && textureRecipe == 6;
+        const bool canUpgrade = recipe >= 1 && recipe <= 6 && textureRecipe == 7;
         if ((!canUpgrade && recipe != textureRecipe) || reader.number<uint32_t>() != atlas.sliceSize ||
             reader.number<uint32_t>() != uint32_t(atlas.kind) || reader.number<uint32_t>() != uint32_t(atlas.format))
             throw std::runtime_error("atlas recipe or dimensions changed");
@@ -2315,12 +2339,14 @@ SnanTextureAtlas BakeDistantTextureAtlas(const world::VirtualFileSystem &vfs, st
             // Bind the optional crop policy to the mip chain and source hash. Switching a
             // path between ordinary and grass-only consumers also invalidates fast reuse.
             const uint64_t grassRecipe = options.sliceSize < grassProbeSize ?
-                (job.fullHeight ? 0x475241535300000aull : 0x475241535300001aull) :
-                (job.fullHeight ? 0x4752415353000009ull : 0x4752415353000019ull);
+                (job.fullHeight ? 0x475241535300000cull : 0x475241535300001cull) :
+                (job.fullHeight ? 0x475241535300000bull : 0x475241535300001bull);
             if (const auto found = fits.find(path); found != fits.end()) job.fit = found->second;
             const auto &fit = job.fit;
             // Keep both reuse paths byte-identical for all unaffected slices.
-            const auto foliageRecipe = fit.sourceEligible() && !job.grassCandidate ? 0x4c45414600000001ull : 0ull;
+            const auto foliageRecipe = job.grassCandidate ? 0ull :
+                fit.singleFoliageTest() ? 0x4c45414600000002ull :
+                fit.sourceEligible() ? 0x4c45414600000001ull : 0ull;
             const auto opaqueRecipe = fit.opaqueLandscape(job.grassCandidate) ? 0x4f50415100000001ull : 0ull;
             job.policy = fit.salt() ^ (job.grassCandidate ? grassRecipe : 0ull) ^ foliageRecipe ^ opaqueRecipe ^ adapter.salt;
             job.sheet = options.cityBuildings && diffuse && !job.grassCandidate && !fit.foliage

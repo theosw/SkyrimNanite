@@ -647,12 +647,21 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
         const auto text = ReadText(folder / name);
         add(std::format(L"{}|{:016x}", name, XXH64(text.data(), text.size(), 0)), 0, 0, false);
     };
+    // BOS sorts case-sensitive filenames. Retain their spelling and folder,
+    // and refresh only profiles with swap files when the reader changes.
+    const auto addSwap = [&](const fs::path& relative) {
+        const auto text = ReadText(game.data / relative);
+        names.insert(std::format("bos-4|{}|{:016x}", Utf8(relative), XXH64(text.data(), text.size(), 0)));
+    };
     // A changed plugin or archive that the bake used is found through world.ssrc. This only has to notice new ones.
     list(game.data / L"*", [&](std::wstring_view name, std::uint64_t size, std::uint64_t written) {
         const auto text = lower(Utf8(fs::path(name)));
         if (text.ends_with(".bsa") || text.ends_with(".esp") || text.ends_with(".esm") || text.ends_with(".esl"))
             add(name, size, written, false);
-        else if (text.ends_with(".ini") && text.contains("_swap")) addText(game.data, name);
+        else if (text.ends_with(".ini") && text.contains("_swap")) addSwap(name);
+    });
+    list(game.data / L"BaseObjectSwapper" / L"*.ini", [&](std::wstring_view name, std::uint64_t, std::uint64_t) {
+        if (lower(Utf8(fs::path(name))).contains("_swap")) addSwap(fs::path(L"BaseObjectSwapper") / name);
     });
     if (!plan.seasons.empty())
         list(game.data / L"Seasons" / L"*.ini", [&](std::wstring_view name, std::uint64_t, std::uint64_t) {

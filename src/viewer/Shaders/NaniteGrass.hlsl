@@ -566,7 +566,7 @@ GrassVSOut TransformGrassVertex(GrassInstance inst, GrassMesh mesh, uint index)
     o.position = mul(float4(worldPos, 1.0f), ViewProj);
     o.uv = UnpackHalf2(v.uvHalf);
     // When a complex grass sheet is shared with a world object, diffuse.satl keeps full height;
-    // sample strictly inside the upper diffuse half so LinearWrap never bleeds the normal half.
+    // SampleGrass also guards the filter footprint at the actual pixel mip.
     if ((mesh.materialFlags & 4u) != 0u)
         o.uv.y = clamp(o.uv.y * 0.5f, 0.004f, 0.496f);
     o.mat = uint2(mesh.diffuseSlice | (inst.packed & 0xff000000u), asuint(mesh.alphaThreshold));
@@ -736,7 +736,27 @@ float4 SampleGrass(float2 uv, uint slice, float footprint, uint flags)
     const float2 dx = ddx(uv), dy = ddy(uv);
     const float size = sqrt(max(dot(dx, dx), dot(dy, dy)));
     footprint = min(footprint, 1.0f / max(16.0f * size, 1.0e-6f));
-    float4 texel = SampleDiffuseAtlasGrad(uv, slice, dx * footprint, dy * footprint);
+    float4 texel;
+    float2 fineBounds = 0.0f;
+    [branch] if ((flags & 4u) != 0u)
+    {
+        // Shared complex sheets keep normals below the diffuse. The base tap
+        // controls alpha even when the four fine samples replace its color.
+        // Clamp to texel centers at the coarser of the two trilinear levels.
+        uint w, h, layers;
+        if (slice >= 2048u) OverflowAtlas.GetDimensions(w, h, layers);
+        else DiffuseAtlas.GetDimensions(w, h, layers);
+        h = max(h, 2u);
+        const float lod = log2(max(1.0f, size * footprint * h));
+        const uint rows = h >> (uint)ceil(lod);
+        const float2 bounds = float2(0.5f, float(rows / 2u) - 0.5f) / rows;
+        const float2 base = float2(uv.x, clamp(uv.y, bounds.x, bounds.y));
+        if (slice >= 2048u) texel = OverflowAtlas.SampleLevel(LinearWrap, float3(base, slice - 2048u), lod);
+        else texel = DiffuseAtlas.SampleLevel(LinearWrap, float3(base, slice), lod);
+        const uint fineRows = h >> (uint)ceil(log2(max(1.0f, h / 64.0f)));
+        fineBounds = float2(0.5f, float(fineRows / 2u) - 0.5f) / fineRows;
+    }
+    else texel = SampleDiffuseAtlasGrad(uv, slice, dx * footprint, dy * footprint);
     // Below 64 texels a level also mixes the blades with the empty sheet around them, often brown, and green fields
     // faded to its color. Keep the alpha, but take the color from what is solid within the pixel at that level.
     const float fine = 1.0f / max(64.0f * size, 1.0e-6f);
@@ -750,7 +770,7 @@ float4 SampleGrass(float2 uv, uint slice, float footprint, uint flags)
         {
             // The lower half of a stacked sheet holds normals, not color. Stay inside the 64-texel mip half-texel
             // centers (0.5/64 = 0.0078125) so LinearWrap bilinear filtering never crosses y=0 or y=0.5.
-            if ((flags & 4u) != 0u) taps[i].y = clamp(taps[i].y, 0.008f, 0.492f);
+            if ((flags & 4u) != 0u) taps[i].y = clamp(taps[i].y, fineBounds.x, fineBounds.y);
             const float4 tap = SampleDiffuseAtlasGrad(taps[i], slice, gx, gy);
             sum += float4(tap.rgb, 1.0f) * tap.a;
         }

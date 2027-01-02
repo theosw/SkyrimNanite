@@ -33,7 +33,7 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.5.0.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.5.1.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",
@@ -124,8 +124,8 @@ class PackageModTests(unittest.TestCase):
             ini = expected_ini.decode().splitlines()
             self.assertIn("DoubleTriangleCapacity=auto", ini)
             self.assertIn("WorldMap=auto", ini)
-        custom = package_mod.package(self.build, self.root / "out2", name="SkyrimNanite-0.5.0-Universal-Proof")
-        self.assertEqual(custom.name, "SkyrimNanite-0.5.0-Universal-Proof.zip")
+        custom = package_mod.package(self.build, self.root / "out2", name="SkyrimNanite-0.5.1-Universal-Proof")
+        self.assertEqual(custom.name, "SkyrimNanite-0.5.1-Universal-Proof.zip")
 
     def test_two_sided_canopy_snow(self):
         shaders = package_mod.ROOT / "src/viewer/Shaders"

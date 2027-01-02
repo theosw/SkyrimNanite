@@ -234,7 +234,7 @@ namespace snan::viewer
                 feature("LODBlending", "SNAN_TERRAIN_LOD_BLEND", "Features/LODBlending.ini");
         }
         // Open Shaders has a ColorManagement.hlsli too, but only as a thin adapter. Its Color.hlsli holds the
-        // conversions and defines ENABLE_LL itself, as a setting in b5 that can change at any time.
+        // conversions and defines ENABLE_LL itself, as a host setting that can change at any time.
         const auto color = ReadFile(host / "Common/Color.hlsli");
         const std::string_view colorApi = color ? std::string_view(color->data(), color->size()) : std::string_view{};
         const auto colorMgmt = ReadFile(host / "Common/ColorManagement.hlsli");
@@ -278,6 +278,11 @@ namespace snan::viewer
         };
         const bool dynamicLinear = colorApi.contains("float3 DiffuseToWorking(");
         if (dynamicLinear) macros.push_back({"SNAN_DYNAMIC_LL", "1"});
+        // Open Shaders' TREE_ANIM can flip the ambient normal independently of sunlight.
+        // Some CS forks also declare this setting, and older host layouts may omit it.
+        if (dynamicLinear && layout.contains("FoliageLightingSettings foliageLightingSettings;") &&
+            layout.contains("uint EnableFoliageAmbientFlip;"))
+            macros.push_back({"SNAN_FOLIAGE_AMBIENT_FLIP", "1"});
         if (layout.contains("TonemapOwnerPostProcessingFallback")) {
             macros.push_back({"SNAN_TONEMAP_OWNER", "1"});
             feature("Effects11", "EFFECTS11", "Features/Effects11.ini");
@@ -361,13 +366,17 @@ namespace snan::viewer
             macros.push_back({"SNAN_SNOW_COVER", "1"});
             if (snowApi.contains("GetFireMelt(")) macros.push_back({"SNAN_SNOW_FIRE_MELT", "1"});
             else if (snowApi.contains("GetFireAttenuation(")) macros.push_back({"SNAN_SNOW_FIRE_ATTEN", "1"});
+            const auto base = snowApi.substr(snowApi.find("ApplySnowBase("));
+            const auto parameters = base.substr(0, base.find(')'));
             if (snowApi.contains("out float2 uvDdx, out float2 uvDdy, out bool alt"))
                 macros.push_back({"SNAN_SNOW_BASE_STYLE", "2"});
             else if (snowApi.contains("out bool alt, out float2 uvDdx, out float2 uvDdy")) {
                 // Some Bottled builds added cover before moving alt after the gradients.
-                const auto base = snowApi.substr(snowApi.find("ApplySnowBase("));
-                const bool cover = base.substr(0, base.find(')')).contains("float cover");
+                const bool cover = parameters.contains("float cover");
                 macros.push_back({"SNAN_SNOW_BASE_STYLE", cover ? "3" : "1"});
+            } else if (dynamicLinear && parameters.ends_with("float viewDist, float lift")) {
+                // Open Shaders 2.25 takes a final lift but no explicit gradients.
+                macros.push_back({"SNAN_SNOW_BASE_STYLE", "4"});
             } else
                 macros.push_back({"SNAN_SNOW_BASE_STYLE", "0"});
             if (snowApi.contains("TransferFunctions::LinearToGamma22(")) macros.push_back({"SNAN_SNOW_GAMMA22", "1"});
@@ -427,6 +436,7 @@ namespace snan::viewer
                 dropMacro("SNAN_SNOW_SURFACE_ALBEDO");
                 dropMacro("SNAN_SNOW_LINEAR_SRGB");
                 dropMacro("SNAN_SNOW_WATER");
+                dropMacro("SNAN_FOLIAGE_AMBIENT_FLIP");
                 snowCoverIncluded = false;
                 skipped = skipped.empty() ? "SnowCover" : (skipped + "+SnowCover");
                 ok = SUCCEEDED(compile());

@@ -45,7 +45,7 @@ std::string Describe(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderP
             throw std::runtime_error("Invalid spot position or settings");
     return std::format(R"({{
   "version": 1,
-  "build": "0.5.0",
+  "build": "0.5.1",
   "preset": "{:016X}", "parentMask": {}, "parentLoadOrder": "{:016X}",
   "world": "{:08X}",
   "frame": {},

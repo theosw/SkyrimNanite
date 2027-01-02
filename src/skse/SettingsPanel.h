@@ -10,6 +10,89 @@
 #include <vector>
 
 namespace snan::skse {
+// Shared by the DirectInput sink, the panel and the asynchronous shortcut poll.
+// Access under input.lock. Keep collecting key edges even when actions are blocked.
+struct ShortcutCapture {
+    static constexpr std::array keys{"MenuKey", "CompactMenuKey", "ToggleKey"};
+    static constexpr std::array labels{"Open settings", "Alternate shortcut", "Toggle distance"};
+    static constexpr std::array runtimeKeys{VK_F9, VK_F10, VK_F8, VK_F7, VK_F11, VK_F3, VK_F4, VK_F2, VK_F1};
+    std::optional<std::size_t> slot;
+    std::optional<Hotkey> candidate;
+    const char* error{};
+    bool drain{};
+
+    // DirectInput sets bit 7 for E0-prefixed keys. Round-trip the physical
+    // scan so that keypad aliases cannot bind a different key (e.g. Home).
+    static unsigned ScanCode(int vk) {
+        // Some Windows layouts return the non-extended keypad scan for
+        // these navigation keys even with MAPVK_VK_TO_VSC_EX.
+        if (vk == VK_HOME) return 0xC7;
+        if (vk == VK_END) return 0xCF;
+        if (vk == VK_INSERT) return 0xD2;
+        const auto scan = ::MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC_EX);
+        return (scan & 0xFF) | ((scan & 0xFF00) == 0xE000 ? 0x80u : 0u);
+    }
+    static int VirtualKey(unsigned scan) {
+        if (scan == 0xC7) return VK_HOME;
+        if (scan == 0xCF) return VK_END;
+        if (scan == 0xD2) return VK_INSERT;
+        if (scan == 0x1D || scan == 0x9D) return VK_CONTROL;
+        if (scan == 0x2A || scan == 0x36) return VK_SHIFT;
+        if (scan == 0x38 || scan == 0xB8) return VK_MENU;
+        const auto code = (scan & 0x7Fu) | ((scan & 0x80u) ? 0xE000u : 0u);
+        const int vk = int(::MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX));
+        return vk && ScanCode(vk) == scan ? vk : 0;
+    }
+    void Cancel() {
+        slot.reset();
+        candidate.reset();
+        error = nullptr;
+    }
+    void Start(std::size_t index) {
+        Cancel();
+        if (index < keys.size()) slot = index;
+    }
+    void Press(Hotkey key) {
+        if (!slot) return;
+        if (key.key == VK_ESCAPE) return Cancel();
+        if (candidate || key.key == VK_CONTROL || key.key == VK_SHIFT || key.key == VK_MENU) return;
+        candidate = key;
+    }
+    // A press can arrive between polls, including the press that just became the
+    // new menu shortcut. Seed all held bits once under the new bindings.
+    bool BlockActions() { return slot.has_value() || std::exchange(drain, false); }
+    std::optional<Config::Change> Collect(const Config& config) {
+        if (!slot || !candidate) return {};
+        const auto key = *std::exchange(candidate, std::nullopt);
+        const std::array bindings{config.menuKey, config.compactMenuKey, config.toggleKey};
+        const bool chord = key.ctrl && key.shift;
+        const bool legacy = !config.hotkeysRequireCtrlShift;
+        const bool alphaNum = (key.key >= 'A' && key.key <= 'Z') || (key.key >= '0' && key.key <= '9');
+        const bool anyMod = key.ctrl || key.shift || key.alt;
+        if (!Hotkey::Supported(key.key)) {
+            error = "Use a letter, digit, F1-F24, Home, End or Insert.";
+        } else if (alphaNum && !anyMod) {
+            error = "Add Ctrl, Shift or Alt for letter and number keys.";
+        } else if ((key.alt && key.key == VK_F4) ||
+                   (key.key == VK_F9 && legacy && !chord) ||
+                   ((key.key == VK_F8 || key.key == VK_F10) && (legacy || chord)) ||
+                   (chord && std::find(runtimeKeys.begin() + 3, runtimeKeys.end(), key.key) != runtimeKeys.end())) {
+            error = "Reserved shortcut. Try another combination.";
+        } else {
+            for (std::size_t i = 0; i < bindings.size(); ++i)
+                if (i != *slot && bindings[i] == key) {
+                    error = "Already assigned. Try another combination.";
+                    return {};
+                }
+            const auto name = keys[*slot];
+            Cancel();
+            drain = true;
+            return Config::Change{"SkyrimNanite", name, key.Text()};
+        }
+        return {};
+    }
+};
+
 // The player's settings window. It has an ImGui context of its own, takes the mouse and keyboard while it
 // is open, and needs no other mod. Game thread only.
 class SettingsPanel {
@@ -86,8 +169,8 @@ class SettingsPanel {
     static void KeepKeys(const std::array<Hotkey, 3>& keys);
     // Tell the input sink that PollHotkeys just fired ownKeys[index], so late DirectInput button events stay swallowed.
     static void NoteKeyTriggered(std::size_t index);
-    // Keep DirectInput modifier tracking aligned with window focus and async key state (clears stuck Alt after Alt-Tab).
-    static void SyncModifiers(bool foreground, bool ctrl, bool shift, bool alt);
+    // Sync DirectInput modifiers and block actions during capture and its first poll after completion.
+    static bool BlockShortcuts(bool foreground, bool ctrl, bool shift, bool alt);
     static void Toggle();
     static Result Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, const View& view);
     // Passive non-interactive corner pill shown during background modded-worldspace cooking.

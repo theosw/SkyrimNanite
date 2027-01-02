@@ -178,6 +178,29 @@ TEST_CASE("Grass LOD bakes opaque cutouts into every direction and mip", "[synth
     REQUIRE(offset == lod.rgba.size());
 }
 
+TEST_CASE("Stacked grass cards never bake the normal half into diffuse", "[synthetic][grass-lod][stacked-boundary]")
+{
+    Fixture f;
+    f.grass.meshes[0].flags = kSgrsMeshComplex | kSgrsMeshUncroppedComplex;
+    f.atlas.pixels.clear();
+    for (int slice = 0; slice < 2; ++slice)
+        for (unsigned w = f.atlas.sliceSize; w; w >>= 1)
+            for (unsigned i = 0; i < w * w; ++i)
+                f.atlas.pixels.insert(f.atlas.pixels.end(), {std::uint8_t(i >= w * w / 2 ? 255 : 0), 255, 0, 255});
+    for (const float v : {0.f, 1.f})
+    {
+        CAPTURE(v);
+        for (auto &vertex : f.grass.vertices)
+            vertex.uvHalf = PackHalf2(vertex.pos[2] / 40.f, v);
+        const auto lod = BakeGrassLod(f.grass, f.atlas);
+        REQUIRE(lod.entries.size() == 1);
+        unsigned red = 0;
+        for (size_t i = 0; i < lod.rgba.size(); i += 4)
+            if (lod.rgba[i + 3]) red += lod.rgba[i];
+        CHECK(red == 0);
+    }
+}
+
 TEST_CASE("Grass cards keep priority, fill rejected views and stop at the slice limit", "[synthetic][grass-lod]")
 {
     Fixture f;
