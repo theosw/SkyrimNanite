@@ -4326,7 +4326,7 @@ TEST_CASE("EnumerateWorldspaces and ResolveWorldspaceSpec discover exterior, DLC
     CHECK_FALSE(find(0x1a26fu).hasLodCandidate);
     CHECK_FALSE(find(0x1b000u).hasLodCandidate);
     CHECK(find(0x1c000u).outOfActiveCellWindow);
-    CHECK_FALSE(find(0x1c000u).hasLodCandidate);
+    CHECK(find(0x1c000u).hasLodCandidate);
 
     // ResolveWorldspaceSpec supports EditorID (case-insensitive), 0x hex, 8-char hex, decimal, and optional "all".
     for (const auto& w : worlds)

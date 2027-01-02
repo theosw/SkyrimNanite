@@ -3416,7 +3416,7 @@ std::vector<WorldspaceSummary> readWorlds(const std::vector<fs::path>& plugins,
             if (active) ++s.refCount;
         const bool inheritsLod = s.parentWorld != 0 && (s.parentUseFlags & 0x03u) != 0;
         const bool smallWorld = (s.flags & 0x01u) != 0;
-        s.hasLodCandidate = !inheritsLod && !smallWorld && s.refCount > 0 && !s.outOfActiveCellWindow;
+        s.hasLodCandidate = !inheritsLod && !smallWorld && s.refCount > 0;
         out.push_back(std::move(s));
     }
     std::ranges::sort(out, [](const WorldspaceSummary& a, const WorldspaceSummary& b) {

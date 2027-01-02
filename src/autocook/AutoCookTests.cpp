@@ -453,7 +453,8 @@ TEST_CASE("Only installed DLC joins the default bake, independently of plugins.t
     const auto game = makeGame(temp.path);
     using Worlds = std::vector<std::string>;
     const auto settings = Settings::Load(temp.path / "missing.ini", {});
-    CHECK(settings.worlds == Worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"});
+    CHECK(settings.worlds.empty());
+    CHECK(settings.worldsUseDefaults);
     const auto plan = [&] { return MakePlan(game, settings); };
     CHECK(plan().worlds == Worlds{"Tamriel"});
     const auto key = InputKey(game, plan());
@@ -461,7 +462,7 @@ TEST_CASE("Only installed DLC joins the default bake, independently of plugins.t
     CHECK(plan().worlds == Worlds{"Tamriel", "DLC2SolstheimWorld"});
     CHECK(InputKey(game, plan()) != key);
     write(game.data / "Dawnguard.esm", "TES4");
-    CHECK(plan().worlds == settings.worlds);
+    CHECK(plan().worlds == Worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"});
     fs::remove(game.data / "Dragonborn.esm");
     CHECK(plan().worlds == Worlds{"Tamriel", "DLC01FalmerValley"});
     write(temp.path / "own.ini", "[Cache]\nWorlds=dlc2solstheimworld,MyIsland,0x06000800\n");
@@ -1570,6 +1571,58 @@ TEST_CASE("Worlds=all cooks every eligible outdoor worldspace while Worlds=auto 
     CHECK(RecordVisitNow(temp.path, sel.cook.front()));
     CHECK(RecordVisitNow(temp.path, sel.cook.front())); // idempotent
     CHECK(LoadVisits(temp.path).size() == 1);
+}
+
+TEST_CASE("Enderal defaults to Vyn without overriding explicit worlds", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    using Worlds = std::vector<std::string>;
+
+    // Skyrim retains its existing defaults.
+    const auto defaults = Settings::Load({}, {});
+    CHECK(defaults.worldsUseDefaults);
+    CHECK(MakePlan(game, defaults).worlds == Worlds{"Tamriel"});
+
+    // Enderal uses Vyn by default.
+    write(game.data.parent_path() / "Enderal Launcher.exe", "");
+    const auto enderal = MakePlan(game, defaults);
+    CHECK(enderal.worlds == Worlds{"Vyn"});
+    CHECK(enderal.discover);
+    CHECK(enderal.visited);
+
+    // An explicit Worlds= setting takes precedence.
+    const auto ini = temp.path / "enderal.ini";
+    write(ini, "[Cache]\nWorlds=MyIsland\n");
+
+    const auto explicitSettings = Settings::Load(ini, {});
+    CHECK_FALSE(explicitSettings.worldsUseDefaults);
+
+    const auto explicitPlan = MakePlan(game, explicitSettings);
+    CHECK(explicitPlan.worlds == Worlds{"MyIsland"});
+    CHECK_FALSE(explicitPlan.discover);
+
+    // AUTO uses game-specific defaults.
+    write(ini, "[Cache]\nWorlds=auto\n");
+
+    const auto autoSettings = Settings::Load(ini, {});
+    CHECK(autoSettings.worlds.empty());
+    CHECK(autoSettings.worldsUseDefaults);
+    CHECK(autoSettings.discover);
+
+    CHECK(MakePlan(game, autoSettings).worlds == Worlds{"Vyn"});
+
+    // Explicit Tamriel remains selected alongside Enderal defaults.
+    write(ini, "[Cache]\nWorlds=Tamriel,auto\n");
+
+    const auto mixedSettings = Settings::Load(ini, {});
+    CHECK(mixedSettings.worldsUseDefaults);
+    CHECK(MakePlan(game, mixedSettings).worlds == Worlds{"Vyn", "Tamriel"});
+
+    // AUTO retains discovery while respecting the explicit configuration.
+    write(ini, "[Cache]\nWorlds=Vyn,AUTO\n");
+    const auto automatic = MakePlan(game, Settings::Load(ini, {}));
+    CHECK(automatic.discover);
+    CHECK(automatic.worlds == Worlds{"Vyn"});
 }
 
 namespace {

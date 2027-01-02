@@ -28,13 +28,14 @@ struct Settings {
     bool seasons = true;
     bool discover = true;
     bool allWorlds = false;
+    bool worldsUseDefaults = true;
     bool visited = true;
     bool inGameCook = true;
     Detail detail = Detail::Auto;
     fs::path location; // Empty chooses a drive.
     fs::path logs;     // LogPath: an absolute folder for build.log and a copy of SkyrimNanite.log.
     bool logsWithCache{}; // LogPath=cache: <CachePath>\Logs once a cache folder is set.
-    std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
+    std::vector<std::string> worlds;
     std::vector<std::string> excludeWorlds;
     bool virtualTerrain{};
     static Settings Load(const fs::path& ini, const fs::path& own);
