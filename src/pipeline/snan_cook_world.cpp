@@ -1094,6 +1094,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                     }
                     if (!candidates.empty())
                     {
+                        // Every sampled tile and diffuse can affect the median, even if a
+                        // missing or unreadable input currently excludes its block.
+                        sourcePaths.append_range(samplePaths);
                         AtlasOptions sampleOpts;
                         sampleOpts.sliceSize = 64;
                         sampleOpts.maxSlices = 256;
@@ -1123,8 +1126,6 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                         };
                         std::vector<GroundBlockLuminance> blockLumas;
                         blockLumas.reserve(candidates.size());
-                        std::unordered_set<std::string> trackedDiffuse;
-                        size_t trackedTiles = 0;
                         for (const auto& cand : candidates)
                         {
                             std::array<float, 3> tileRgb{};
@@ -1133,7 +1134,6 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                             float resolvedWeight = 0.f;
                             const float totalWeight = float(cand.block->cells);
                             if (cand.block->layers.empty() || totalWeight <= 0.f) continue;
-                            std::vector<const std::string*> blockDiffuses;
                             for (const auto& layer : cand.block->layers)
                             {
                                 std::array<float, 3> diffRgb{};
@@ -1144,20 +1144,12 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                                 nearSum[0] += layer.r * diffRgb[0];
                                 nearSum[1] += layer.g * diffRgb[1];
                                 nearSum[2] += layer.b * diffRgb[2];
-                                blockDiffuses.push_back(&groundSample.diffusePaths[layer.diffuseIndex]);
                             }
                             if (resolvedWeight < 0.95f * totalWeight) continue;
                             const float invWeight = 1.f / resolvedWeight;
                             const std::array<float, 3> nearRgb{nearSum[0] * invWeight, nearSum[1] * invWeight,
                                                                nearSum[2] * invWeight};
                             blockLumas.push_back({luma(tileRgb), luma(nearRgb)});
-                            if (trackedTiles < 8)
-                            {
-                                sourcePaths.push_back(cand.tilePath);
-                                ++trackedTiles;
-                            }
-                            for (const auto* dp : blockDiffuses)
-                                if (trackedDiffuse.insert(*dp).second) sourcePaths.push_back(*dp);
                         }
                         tileRatio = MedianGroundTileRatio(blockLumas, &measuredBlocks);
                         if (tileRatio)
