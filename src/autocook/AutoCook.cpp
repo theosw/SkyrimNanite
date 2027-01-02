@@ -8,6 +8,7 @@
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
 #include "world/Mo2Profile.h"
+#include "world/GameIdentity.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -193,6 +194,7 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         }
         if (const char* v = in.GetValue(section, "Worlds"); v && !trim(v).empty()) {
             s.worlds.clear();
+            s.worldsUseDefaults = false;
             s.discover = false;
             s.allWorlds = false;
             for (std::string_view rest = v; !rest.empty();) {
@@ -201,9 +203,11 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
                 // These end up on a command line.
                 if (lower(name) == "auto") {
                     s.discover = true;
+                    s.worldsUseDefaults = true;
                 } else if (lower(name) == "all") {
                     s.discover = true;
                     s.allWorlds = true;
+                    s.worldsUseDefaults = true;
                 } else if (worldName(name)) {
                     const auto id = lower(name);
                     // The other steps know this one by name.
@@ -214,12 +218,8 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
                 if (comma == rest.npos) break;
                 rest.remove_prefix(comma + 1);
             }
-            if (s.discover || s.worlds.empty()) {
-                auto defaults = Settings{}.worlds;
-                for (auto& extra : s.worlds)
-                    if (std::ranges::none_of(defaults, [&](const auto& w) { return lower(w) == lower(extra); }))
-                        defaults.push_back(std::move(extra));
-                s.worlds = std::move(defaults);
+            if (s.worlds.empty() && !s.discover) {
+                s.worldsUseDefaults = true;
             }
         }
         if (const char* v = in.GetValue(section, "ExcludeWorlds")) {
@@ -256,6 +256,8 @@ Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myG
     if (isVr) {
         readProfile(L"Skyrim VR");
         g.vrOrder = myGames / L"Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt";
+    } else if (world::IsEnderal(folder / L"Data")) {
+        readProfile(L"Enderal Special Edition");
     } else if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
         // Before a GOG profile has been initialized, the unsuffixed files can belong to a separate Steam install.
         readProfile(L"Skyrim Special Edition GOG");
@@ -408,7 +410,21 @@ bool SimpleSnow(std::string_view text) { return value(text, "Display", "bEnableI
 Plan MakePlan(const Game& game, const Settings& settings) {
     Plan plan;
     plan.detail = settings.detail;
-    plan.worlds = settings.worlds;
+    const bool enderal = world::IsEnderal(game.data);
+    if (settings.worldsUseDefaults) {
+        plan.worlds = enderal
+            ? std::vector<std::string>{"Vyn"}
+            : std::vector<std::string>{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
+        for (const auto& world : settings.worlds) {
+            if (std::ranges::none_of(plan.worlds, [&](const auto& existing) {
+                return lower(existing) == lower(world);
+            })) {
+                plan.worlds.push_back(world);
+            }
+        }
+    } else {
+        plan.worlds = settings.worlds;
+    }
     plan.excludeWorlds = settings.excludeWorlds;
     plan.discover = settings.discover;
     plan.allWorlds = settings.discover && settings.allWorlds;

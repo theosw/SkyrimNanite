@@ -1,4 +1,5 @@
 #include "Mo2Profile.h"
+#include "GameIdentity.h"
 #include "Inflate.h"
 #include "core/Parallel.h"
 #include <algorithm>
@@ -206,13 +207,18 @@ std::vector<std::string> readPluginMasters(const fs::path& file) {
     }
     return masters;
 }
-bool baseArchive(const std::string& name) {
-    return name.starts_with("skyrim - ") || name == "_resourcepack.bsa";
+bool baseArchive(const std::string& name, bool enderal) {
+    return name.starts_with("skyrim - ") ||
+           name == "_resourcepack.bsa" ||
+           (enderal && (name.starts_with("e - ") ||
+                        name.starts_with("l - ")));
 }
 std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, const fs::path& profile,
                                      const std::vector<fs::path>& roots,
                                      const std::unordered_map<std::string, fs::path>& files) {
     const bool plain = !o.gameData.empty();
+    const fs::path gameData = plain ? o.gameData : stockPath(o);
+    const bool enderal = IsEnderal(gameData);
     auto trim = [](std::string_view s) {
         while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
         while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
@@ -249,8 +255,27 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
     std::vector<std::string> baseEsms;
     std::vector<std::string> fallback;
     std::unordered_map<std::string, std::string> rawNames;
-    for (auto name : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) {
-        if (resolvePlugin(name)) { active.insert(name); baseEsms.emplace_back(name); fallback.emplace_back(name); }
+    const std::vector<std::string> baseOrder = enderal
+        ? std::vector<std::string>{
+            "skyrim.esm",
+            "dawnguard.esm",
+            "hearthfires.esm",
+            "dragonborn.esm",
+            "update.esm"
+          }
+        : std::vector<std::string>{
+            "skyrim.esm",
+            "update.esm",
+            "dawnguard.esm",
+            "hearthfires.esm",
+            "dragonborn.esm"
+          };
+    for (const auto& name : baseOrder) {
+        if (resolvePlugin(name)) {
+            active.insert(name);
+            baseEsms.push_back(name);
+            fallback.push_back(name);
+        }
     }
     // MO2 keeps loadorder.txt in step with the game. Elsewhere it may be left over from another tool,
     // so the Creation Club list and plugins.txt decide, as they do in the game.
@@ -401,7 +426,10 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
     std::vector<std::string> stock;
     for (const auto& [name, path] : files) {
         if (!name.ends_with(".bsa") || name.contains('\\')) continue;
-        if (baseArchive(name)) { stock.push_back(name); continue; }
+        if (baseArchive(name, enderal)) {
+            stock.push_back(name);
+            continue;
+        }
         auto stem = name.substr(0, name.size() - 4);
         while (!enabled.contains(stem)) {
             auto pos = stem.rfind(" - ");
