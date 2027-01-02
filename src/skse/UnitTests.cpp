@@ -7,6 +7,10 @@
 #include "ActiveCellMask.h"
 #include "ActiveCellWhitelist.h"
 #include "ActiveCellWhitelistCensus.h"
+#include "EarlySuppressTable.h"
+#include "OnVisibleHook.h"
+#include <RE/F/FormTypes.h>
+#include "viewer/NativeNearShadows.h"
 #include "ActiveCellPass.h"
 #include "ActiveCellPair.h"
 #include "ActiveCellProbe.h"
@@ -31,6 +35,7 @@
 #include <atomic>
 #include <bit>
 #include <semaphore>
+#include <thread>
 #include "ImageFogHistory.h"
 #include "EnbExterior.h"
 #include <limits>
@@ -53,6 +58,7 @@
 #include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "TerrainOwnership.h"
+#include "VrStereo.h"
 #include "WaterReflection.h"
 #include "WorldMapPolicy.h"
 #include "viewer/NativeLighting.h"
@@ -228,12 +234,12 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
     WriteOpenShadersHost(host);
     std::string error, warnings;
-    UINT mipBiasRow = 36;
+    UINT mipBiasIndex = 0;
     // The macros of the real build, checked in front of the real shader.
     const auto compile = [&](std::string_view contract) {
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
         error = warnings = {};
-        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value();
+        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value();
     };
     constexpr auto dynamic = R"(
 #if !defined(SNAN_DYNAMIC_LL) || !defined(SNAN_COLOR_MANAGEMENT) || !defined(SNAN_TONEMAP_OWNER) || !defined(GRASS_LIGHTING) || !defined(IBL)
@@ -251,7 +257,7 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
         REQUIRE(compiled);
         CHECK(warnings == "");
         CHECK(error == "");
-        CHECK(mipBiasRow == 0);
+        CHECK(mipBiasIndex == 3);
     }
     // Before 2.27 there was no adapter.
     fs::rename(host / "Common/ColorManagement.hlsli", host / "adapter");
@@ -276,6 +282,17 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     const bool community = compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected Community Shaders\n#endif");
     INFO(error);
     CHECK(community);
+    CHECK(mipBiasIndex == 3);
+    // CSX for Skyrim VR has it in the middle of a row.
+    std::string shared{std::istreambuf_iterator<char>(std::ifstream(host / "Common/SharedData.hlsli").rdbuf()), {}};
+    const std::string_view usual = "float3 DirLightDirection; float MipBias;";
+    REQUIRE(shared.find(usual) != shared.npos);
+    std::ofstream(host / "Common/SharedData.hlsli")
+        << shared.replace(shared.find(usual), usual.size(), "float3 DirLightDirection; uint InMapMenu; bool HideSky; uint pad1; float MipBias; float pad2;");
+    const bool expanded = compile("");
+    INFO(error);
+    CHECK(expanded);
+    CHECK(mipBiasIndex == 6);
 }
 
 TEST_CASE("Community Shaders 1.0.0 headers compile cleanly without MipBias or newer Color helpers", "[community-lighting]") {
@@ -418,13 +435,13 @@ namespace GBuffer {
         << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
 
     std::string error, warnings;
-    UINT mipBiasRow = 36;
-    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    UINT mipBiasIndex = 36;
+    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(compiled.has_value());
     CHECK(error.empty());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == UINT_MAX);
+    CHECK(mipBiasIndex == UINT_MAX);
 
     // Disabling ScreenSpaceGI at boot must turn off SNAN_LEGACY_SSGI.
     std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":true}})";
@@ -433,7 +450,7 @@ namespace GBuffer {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(noSsgi.has_value());
     CHECK(warnings.empty());
@@ -451,7 +468,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs12.has_value());
     CHECK(warnings.empty());
@@ -494,12 +511,12 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs13Ibl.has_value());
     CHECK(warnings.empty());
-    CHECK(mipBiasRow == 5);
+    CHECK(mipBiasIndex == 5 * 4 + 3);
 
     std::ofstream(host / "IBL/IBL.hlsli") << R"(
 #ifndef __IBL_HLSLI__
@@ -516,7 +533,7 @@ namespace ImageBasedLighting {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value());
+    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings).has_value());
     CHECK(error.contains("LinearToGamma"));
 
     std::ofstream(common / "Color.hlsli") << R"(
@@ -529,7 +546,7 @@ namespace Color {
 )";
     error.clear();
     warnings.clear();
-    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs140Ibl.has_value());
     CHECK(warnings.empty());
@@ -548,7 +565,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs147Ibl.has_value());
     CHECK(warnings.empty());
@@ -562,7 +579,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs136Ssgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs136Ssgi.has_value());
     CHECK(warnings.empty());
@@ -575,7 +592,7 @@ namespace Color {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs14Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs14Stale.has_value());
     CHECK(warnings.empty());
@@ -624,7 +641,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto cs2Stale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(cs2Stale.has_value());
     CHECK(warnings.empty());
@@ -672,7 +689,7 @@ namespace SharedData {
         << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
     error.clear();
     warnings.clear();
-    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    const auto openShadersStale = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     REQUIRE(openShadersStale.has_value());
     CHECK(warnings.empty());
@@ -703,8 +720,8 @@ namespace SharedData {
     }
     error.clear();
     warnings.clear();
-    mipBiasRow = 36;
-    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    mipBiasIndex = 36;
+    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings);
     INFO(error);
     CHECK_FALSE(rejected.has_value());
     CHECK(error.contains("unrecognized SharedData layout for grass"));
@@ -3371,6 +3388,512 @@ TEST_CASE("Object holds end on cancellation, timeout or discontinuity", "[object
     CHECK(tracker.Exceptions().empty());
 }
 
+TEST_CASE("The handoff checks live Seasons even when the backend has no season folder",
+          "[seasons][object-handoff][season-return]") {
+    using Model = ObjectHandoff::Model;
+    using State = ObjectHandoff::State;
+    using Match = snan::viewer::CookedMatchStatus;
+    SeasonTracker seasons;
+    snan::viewer::CookedPlacementQuery cooked{};
+    cooked.cookedBaseFormId = 0x1001;
+    cooked.instanceCount = 2;
+    cooked.inObjectPlacements = true;
+    unsigned queries{};
+    auto check = [&](Model model, unsigned liveBase, std::string_view folder = {}, bool blend = false) {
+        const ObjectHandoff::PlacementPolicy policy(seasons, folder, blend);
+        return policy.Check(RE::FormType::Tree, liveBase, model, false, [&] {
+            ++queries;
+            cooked.status = liveBase == cooked.cookedBaseFormId ? Match::Matched : Match::BaseMismatch;
+            return cooked;
+        }).state;
+    };
+    // Save metadata alone must not enable the exception or extra ready lookups.
+    seasons.LoadSave("1");
+    CHECK_FALSE(seasons.Detected());
+    CHECK(check(Model::Ready, 0x2001) == State::Ready);
+    CHECK(queries == 0);
+    CHECK(check(Model::Ready, 0x2001, {}, true) == State::Hidden);
+    CHECK(queries == 1);
+    CHECK(check(Model::Missing, 0x2001) == State::Hidden);
+    CHECK(check(Model::Missing, 0x2001, "win") == State::Waiting);
+    seasons.Settings("[Settings]\nSeason Type=0");
+    CHECK(seasons.Detected());
+    CHECK(check(Model::Missing, 0x2001) == State::Hidden);
+
+    // Winter without a bake. The ordinary model initially matches. The swap
+    // may happen before 3D arrives, but an actual different model wins.
+    seasons.Settings("");
+    seasons.Check(1, 0);
+    REQUIRE(seasons.Current(0) == SeasonTracker::Winter);
+    CHECK(check(Model::Missing, 0x1001) == State::Waiting);
+    CHECK(check(Model::Missing, 0x2001) == State::Waiting);
+    CHECK(check(Model::Detached, 0x2001) == State::Hidden);
+    CHECK(check(Model::Fading, 0x2001) == State::Hidden);
+    CHECK(check(Model::Ready, 0x2001) == State::Hidden);
+    CHECK(check(Model::Ready, 0x1001) == State::Ready);
+}
+
+TEST_CASE("Returning from winter clears partial or held pieces before the ordinary base is restored",
+          "[seasons][object-handoff][season-return]") {
+    using Model = ObjectHandoff::Model;
+    using Match = snan::viewer::CookedMatchStatus;
+    constexpr unsigned cell = 128 * 256 + 129;
+    const std::array partial{cell}, large{7u};
+    for (bool held : {false, true}) {
+        CAPTURE(held);
+        SeasonTracker seasons;
+        seasons.Settings("[Settings]\nSeason Type=5");
+        seasons.Check(1, 0);
+        REQUIRE(seasons.Current(0) == SeasonTracker::Winter);
+        ObjectHandoff tracker;
+        ActiveCellMask cells;
+        cells.Reset(0x3Cu);
+        cells.Exclude(0, 0);
+        const auto distant = cells;
+        std::array pieces{ObjectHandoff::Piece{cell, 7, 55}, ObjectHandoff::Piece{cell, 7, 56}};
+        std::string_view folder = "win";
+        auto step = [&](unsigned frame, bool joined, unsigned liveBase, Model model) {
+            cells = distant;
+            if (joined) cells.Exclude(1, 0);
+            const ObjectHandoff::PlacementPolicy policy(seasons, folder, false);
+            auto probe = [&](unsigned, unsigned) {
+                return policy.Check(RE::FormType::Tree, liveBase, model, false, [&] {
+                    snan::viewer::CookedPlacementQuery q{};
+                    q.cookedBaseFormId = folder.empty() ? 0x1001u : 0x2001u;
+                    q.status = liveBase == q.cookedBaseFormId ? Match::Matched : Match::BaseMismatch;
+                    q.inObjectPlacements = true;
+                    q.instanceCount = 2;
+                    return q;
+                });
+            };
+            auto eye = [&] {
+                return tracker.Update(frame, frame * .1, cells, joined ? std::span<const unsigned>{} : partial,
+                                      [&](unsigned) { return std::span(pieces); }, probe, large);
+            };
+            const auto stats = eye();
+            CHECK(eye().probes == 0);
+            return stats;
+        };
+        step(1, false, 0x1001, Model::Missing);
+        CHECK(step(2, held, 0x1001, Model::Missing).firstWait);
+        CHECK(tracker.WithoutHeld(large).empty());
+        CHECK(tracker.Exceptions().size() == (held ? 2u : 0u));
+        // SetSeason changed the dataset. ClearLiveNativeRefs resets the
+        // tracker even when the new dataset has the same worldspace ID.
+        seasons.Check(2, 7);
+        REQUIRE(seasons.Current(7) == SeasonTracker::Summer);
+        folder = {};
+        tracker.Reset();
+        CHECK(tracker.Exceptions().empty());
+        CHECK(tracker.WithoutHeld(large).size() == 1);
+        pieces[0].instance = 81;
+        pieces[1].instance = 82;
+        CHECK(step(3, false, 0x2001, Model::Missing).probes == 0);
+        const auto returning = step(4, false, 0x2001, Model::Missing);
+        CHECK(returning.liveBase == 0x2001u);
+        CHECK(returning.cookedBase == 0x1001u);
+        CHECK(returning.early == 0);
+        CHECK(tracker.WithoutHeld(large).empty());
+        CHECK(step(5, true, 0x2001, Model::Missing).held == 1);
+        CHECK(std::ranges::equal(tracker.Exceptions(), pieces));
+        CHECK(step(6, true, 0x1001, Model::Missing).held == 1);
+        CHECK(step(7, true, 0x1001, Model::Ready).released == 1);
+        CHECK(tracker.Exceptions().empty());
+    }
+}
+
+TEST_CASE("A rejected held mismatch cannot mask a waiting partial reference in the summary",
+          "[object-handoff][season-return]") {
+    using Model = ObjectHandoff::Model;
+    SeasonTracker seasons;
+    seasons.Settings("");
+    const ObjectHandoff::PlacementPolicy policy(seasons, {}, false);
+    ObjectHandoff tracker;
+    ActiveCellMask cells;
+    cells.Reset(0x3Cu);
+    cells.Exclude(0, 0);
+    constexpr unsigned joined = 128 * 256 + 129, loading = joined + 1;
+    const std::array rows{ObjectHandoff::Piece{joined, 7, 1}, ObjectHandoff::Piece{loading, 8, 2},
+                          ObjectHandoff::Piece{loading, 8, 3}};
+    const std::array partial{loading};
+    auto step = [&](unsigned frame, std::span<const unsigned> pending = {}) {
+        return tracker.Update(frame, frame * .1, cells, pending, [&](unsigned cell) {
+            const std::span<const ObjectHandoff::Piece> all(rows);
+            return cell == joined ? all.first(1) : all.subspan(1);
+        }, [&](unsigned form, unsigned) {
+            const bool changed = form == 7 && frame > 2;
+            return policy.Check(RE::FormType::Tree, 0x2000 + form, changed ? Model::Ready : Model::Missing, false, [&] {
+                snan::viewer::CookedPlacementQuery cooked{};
+                cooked.status = snan::viewer::CookedMatchStatus::BaseMismatch;
+                cooked.cookedBaseFormId = 0x1000 + form;
+                cooked.instanceCount = form == 7 ? 1 : 2;
+                cooked.inObjectPlacements = true;
+                return cooked;
+            });
+        });
+    };
+    step(1);
+    cells.Exclude(1, 0);
+    CHECK(step(2).mismatches.waiting == 1);
+    const auto mixed = step(3, partial);
+    CHECK(mixed.firstRef == 7);
+    CHECK_FALSE(mixed.firstWait);
+    CHECK(mixed.mismatches.held == 1);
+    CHECK(mixed.mismatches.partial == 1);
+    CHECK(mixed.mismatches.waiting == 1);
+    CHECK(tracker.Exceptions().empty());
+    CHECK(step(4).mismatches.waiting == 0);
+}
+
+TEST_CASE("A seasonal placement stays covered while its live base catches up at model queue time",
+          "[object-handoff][pop-in][seasonal-handoff]") {
+    using Form = RE::FormType;
+    using State = ObjectHandoff::State;
+    using Model = ObjectHandoff::Model;
+    using Match = snan::viewer::CookedMatchStatus;
+    constexpr unsigned cell = 128 * 256 + 129;
+    const std::array rows{ObjectHandoff::Piece{cell, 7, 55}, ObjectHandoff::Piece{cell, 7, 56}};
+    const std::array partial{cell}, large{7u};
+    for (bool stereo : {false, true}) {
+        Config cfg;
+        if (stereo) cfg.RestrictToStereoSurfaces();
+        REQUIRE(cfg.objectHandoff);
+        for (auto base : {Form::Tree, Form::Static, Form::Activator, Form::Furniture, Form::MovableStatic}) {
+            CAPTURE(stereo, static_cast<unsigned>(base));
+            const bool rigid = base == Form::Static;
+            ObjectHandoff tracker;
+            ActiveCellMask cells;
+            cells.Reset(0x3Cu);
+            cells.Exclude(0, 0);
+            const auto distant = cells;
+            snan::viewer::CookedPlacementQuery cooked{};
+            cooked.cookedBaseFormId = 0x2001;
+            cooked.instanceCount = 2;
+            cooked.inObjectPlacements = true;
+            auto step = [&](unsigned frame, Match match, Model model, bool joined, bool showCooked) {
+                CAPTURE(frame);
+                cooked.status = match;
+                const auto state = ObjectHandoff::Classify(base, model, cooked, rigid, true);
+                if (match == Match::BaseMismatch && model == Model::Missing) CHECK(state == State::Waiting);
+                if (match == Match::Matched && model == Model::Missing)
+                    CHECK(state == (rigid ? State::Streaming : State::Waiting));
+                cells = distant;
+                if (joined) cells.Exclude(1, 0);
+                auto update = [&] {
+                    return tracker.Update(frame, frame * .125, cells, joined ? std::span<const unsigned>{} : partial,
+                        [&](unsigned) { return std::span(rows); }, [&](unsigned, unsigned) {
+                            return ObjectHandoff::ProbeResult{state, 0x1001, cooked};
+                        }, large);
+                };
+                auto stats = update();
+                const bool mismatch = match == Match::BaseMismatch;
+                CHECK(stats.mismatches.partial == (mismatch && !joined ? 1u : 0u));
+                CHECK(stats.mismatches.joined == (mismatch && stats.joined ? 1u : 0u));
+                CHECK(stats.mismatches.held == (mismatch && joined && !stats.joined ? 1u : 0u));
+                CHECK(stats.firstRef == (mismatch ? 7u : 0u));
+                CHECK(stats.liveBase == (mismatch ? 0x1001u : 0u));
+                CHECK(stats.cookedBase == (mismatch ? 0x2001u : 0u));
+                CHECK(stats.firstWait == mismatch);
+                for (unsigned eye = 0; eye < (cfg.stereo ? 2u : 1u); ++eye) {
+                    if (eye) CHECK(update().probes == 0);
+                    // Partial cells draw by default. Joined cells require the opposite XOR.
+                    if (joined == showCooked) CHECK(std::ranges::equal(tracker.Exceptions(), rows));
+                    else CHECK(tracker.Exceptions().empty());
+                    CHECK(tracker.WithoutHeld(large).empty() == showCooked);
+                    CHECK(tracker.Dissolving().empty());
+                }
+                return stats;
+            };
+            auto start = [&](unsigned frame) {
+                tracker.Reset();
+                tracker.Update(frame, frame * .125, distant, {}, [&](unsigned) { return std::span(rows); },
+                               [](unsigned, unsigned) { return State::Ignore; });
+            };
+            start(1);
+            CHECK(step(2, Match::BaseMismatch, Model::Missing, false, true).early == 0);
+            step(3, Match::Matched, Model::Missing, false, true);
+            step(4, Match::Matched, Model::Fading, false, true);
+            CHECK(step(5, Match::Matched, Model::Ready, false, false).early == 1);
+            // On a new approach the cell joins before the swap. Static fades are staggered,
+            // so the next probe after frame 9 is frame 17 for form 7.
+            start(4);
+            step(5, Match::BaseMismatch, Model::Missing, false, true);
+            CHECK(step(6, Match::BaseMismatch, Model::Missing, true, true).held == 1);
+            CHECK(step(7, Match::BaseMismatch, Model::Missing, true, true).held == 1);
+            CHECK(step(8, Match::Matched, Model::Missing, true, true).held == 1);
+            CHECK(step(9, Match::Matched, Model::Fading, true, true).held == 1);
+            const unsigned ready = ObjectHandoff::Interactive(base) ? 10 : 17;
+            for (unsigned i = 10; i < ready; ++i) step(i, Match::Matched, Model::Fading, true, true);
+            CHECK(step(ready, Match::Matched, Model::Ready, true, false).released == 1);
+        }
+    }
+}
+
+TEST_CASE("Only an unresolved seasonal base can borrow the ordinary join deadline",
+          "[object-handoff][pop-in][seasonal-handoff]") {
+    using Form = RE::FormType;
+    using Model = ObjectHandoff::Model;
+    using State = ObjectHandoff::State;
+    using Match = snan::viewer::CookedMatchStatus;
+    snan::viewer::CookedPlacementQuery cooked{};
+    cooked.status = Match::BaseMismatch;
+    cooked.cookedBaseFormId = 0x2001;
+    cooked.instanceCount = 1;
+    cooked.inObjectPlacements = true;
+    for (auto base : {Form::Door, Form::Container, Form::StaticCollection, Form::NPC})
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, cooked, false, true) == State::Hidden);
+    for (auto base : {Form::Tree, Form::Static, Form::Activator}) {
+        CAPTURE(static_cast<unsigned>(base));
+        const bool rigid = base == Form::Static;
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, cooked, rigid, false) == State::Hidden);
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, cooked, false, true) == State::Waiting);
+        for (auto model : {Model::Detached, Model::Fading, Model::Ready})
+            CHECK(ObjectHandoff::Classify(base, model, cooked, rigid, true) == State::Hidden);
+        auto invalid = cooked;
+        invalid.status = Match::TransformMismatch;
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, invalid, rigid, true) == State::Hidden);
+        invalid = cooked;
+        invalid.inObjectPlacements = false;
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, invalid, rigid, true) == State::Hidden);
+        invalid = cooked;
+        invalid.cookedBaseFormId = 0;
+        CHECK(ObjectHandoff::Classify(base, Model::Missing, invalid, rigid, true) == State::Hidden);
+
+        ObjectHandoff tracker;
+        tracker.dissolveSeconds = .6;
+        ActiveCellMask cells;
+        cells.Reset(0x3Cu);
+        cells.Exclude(0, 0);
+        const auto distant = cells;
+        constexpr unsigned cell = 128 * 256 + 129;
+        const std::array rows{ObjectHandoff::Piece{cell, 7, 55}};
+        const std::array large{7u};
+        auto step = [&](unsigned frame, Model model, Match match = Match::BaseMismatch) {
+            auto live = cooked;
+            live.status = match;
+            return tracker.Update(frame, frame * .125, cells, {}, [&](unsigned) { return std::span(rows); },
+                [&](unsigned, unsigned) {
+                    const auto state = ObjectHandoff::Classify(base, model, live, rigid, true);
+                    return ObjectHandoff::ProbeResult{state, 0x1001, live};
+                }, large);
+        };
+        step(1, Model::Missing);
+        cells.Exclude(1, 0);
+        CHECK(step(2, Model::Missing).held == 1);
+        // A different native model cancels the hold without a dissolve.
+        CHECK(step(3, Model::Ready).held == 0);
+        CHECK(tracker.Dissolving().empty());
+        CHECK(tracker.Exceptions().empty());
+        // On reload, a permanent mismatch cannot renew the one-second deadline.
+        cells = distant;
+        step(4, Model::Missing);
+        cells.Exclude(1, 0);
+        for (unsigned i = 5; i < 13; ++i) CHECK(step(i, Model::Missing).held == 1);
+        CHECK(step(13, Model::Missing).expired == 1);
+        CHECK(step(14, Model::Missing).probes == 0);
+        CHECK(tracker.Exceptions().empty());
+        // A later script change must not revive an already resolved hold
+        // or start a new one during the large-reference watch.
+        cells = distant;
+        step(15, Model::Missing);
+        cells.Exclude(1, 0);
+        CHECK(step(16, Model::Missing).held == 1);
+        CHECK(step(17, Model::Missing, Match::Matched).held == 1);
+        CHECK(step(18, Model::Missing).held == 0);
+        CHECK(tracker.Exceptions().empty());
+        cells = distant;
+        step(19, Model::Missing);
+        cells.Exclude(1, 0);
+        CHECK(step(20, Model::Ready, Match::Matched).held == 0);
+        const auto changed = step(21, Model::Missing);
+        CHECK(changed.mismatches.held == 1);
+        CHECK(changed.mismatches.waiting == 0);
+        CHECK_FALSE(changed.firstWait);
+        CHECK(changed.held == 0);
+        CHECK(tracker.Exceptions().empty());
+    }
+}
+
+TEST_CASE("Cooked non-static placements bridge delayed native 3D in partial cells",
+          "[object-handoff][pop-in][partial-cell]") {
+    using Form = RE::FormType;
+    using State = ObjectHandoff::State;
+    using Model = ObjectHandoff::Model;
+    using Match = snan::viewer::CookedMatchStatus;
+    for (bool stereo : {false, true}) {
+        Config cfg;
+        if (stereo) cfg.RestrictToStereoSurfaces();
+        REQUIRE(cfg.objectHandoff);
+        if (stereo) CHECK_FALSE(cfg.activeCellWhitelist);
+        for (auto base : {Form::Door, Form::MovableStatic, Form::Activator, Form::Furniture, Form::Container}) {
+            CAPTURE(stereo, static_cast<unsigned>(base));
+            ObjectHandoff tracker;
+            if (!stereo) tracker.dissolveSeconds = .6;
+            ActiveCellMask cells;
+            cells.Reset(0x220A764Bu);
+            cells.Exclude(0, 0);
+            constexpr unsigned cell = 128 * 256 + 129;
+            const std::array rows{ObjectHandoff::Piece{cell, 7, 55}, ObjectHandoff::Piece{cell, 7, 56}};
+            const std::array partial{cell};
+            const std::array large{7u};
+            snan::viewer::CookedPlacementQuery cooked{};
+            cooked.status = Match::Matched;
+            cooked.instanceCount = 2;
+            cooked.inObjectPlacements = true;
+            auto model = Model::Missing;
+            auto classify = [&](unsigned, unsigned) {
+                return ObjectHandoff::Classify(base, model, cooked, false);
+            };
+            auto step = [&](unsigned frame, std::span<const unsigned> loading = {}) {
+                auto update = [&] {
+                    return tracker.Update(frame, frame * .1, cells, loading,
+                        [&](unsigned) { return std::span(rows); }, classify, large);
+                };
+                auto stats = update();
+                if (cfg.stereo) CHECK(update().probes == 0);
+                return stats;
+            };
+            step(1);
+            CHECK(step(2, partial).early == 0);
+            CHECK(tracker.Exceptions().empty());
+            CHECK(tracker.WithoutHeld(large).empty());
+            CHECK(classify(7, cell) == State::Waiting);
+            CHECK(ObjectHandoff::Classify(base, model, cooked, true) == State::Waiting);
+            CHECK(ObjectHandoff::Classify(Form::Static, model, cooked, false) == State::Waiting);
+            CHECK(ObjectHandoff::Classify(Form::Static, model, cooked, true) == State::Streaming);
+            CHECK(ObjectHandoff::Classify(Form::NPC, model, cooked, false) == State::Hidden);
+            CHECK(ObjectHandoff::Classify(Form::Weapon, model, cooked, false) == State::Hidden);
+            model = Model::Fading;
+            CHECK(step(3, partial).early == 0);
+            CHECK(tracker.Exceptions().empty());
+            CHECK(tracker.WithoutHeld(large).empty());
+            model = Model::Ready;
+            CHECK(classify(7, cell) == State::Native);
+            CHECK(step(4, partial).early == 1);
+            CHECK(tracker.Exceptions().size() == 2);
+            CHECK(tracker.Dissolving().empty());
+            CHECK(tracker.WithoutHeld(large).size() == 1);
+            model = Model::Missing;
+            for (auto mismatch : {Match::BaseMismatch, Match::TransformMismatch}) {
+                cooked.status = mismatch;
+                CHECK(classify(7, cell) == State::Hidden);
+                CHECK(ObjectHandoff::Classify(base, Model::Fading, cooked, false) == State::Hidden);
+            }
+            cooked.status = Match::Matched;
+            cells.Exclude(1, 0);
+            CHECK(step(5).held == 1);
+            CHECK(tracker.Exceptions().size() == 2);
+            unsigned expired{};
+            for (unsigned i = 6; i <= 17; ++i) expired += step(i).expired;
+            CHECK(expired == 1);
+            CHECK(tracker.Exceptions().empty());
+            // Reload into an ongoing fade. A ready door may start moving on
+            // the very next frame, before the next staggered static probe.
+            cells.Reset(0x220A764Bu);
+            cells.Exclude(0, 0);
+            model = Model::Fading;
+            CHECK(step(18, partial).early == 0);
+            cells.Exclude(1, 0);
+            CHECK(step(19).held == 1);
+            CHECK(tracker.Exceptions().size() == 2);
+            model = Model::Ready;
+            CHECK(step(20).released == 1);
+            CHECK(tracker.Exceptions().empty());
+            CHECK(tracker.Dissolving().empty());
+        }
+    }
+}
+
+TEST_CASE("A verified delayed static keeps one owner across the partial and loaded cell boundary",
+          "[object-handoff][pop-in]") {
+    using State = ObjectHandoff::State;
+    using Match = snan::viewer::CookedMatchStatus;
+    snan::viewer::CookedPlacementQuery match{};
+    match.status = Match::Matched;
+    match.inObjectPlacements = true;
+    match.instanceCount = 2;
+    REQUIRE(ObjectHandoff::PendingStatic(match) == State::Streaming);
+    auto rejected = match;
+    rejected.instanceCount = 0;
+    CHECK(ObjectHandoff::PendingStatic(rejected) == State::Waiting);
+    rejected = match;
+    rejected.inObjectPlacements = false;
+    CHECK(ObjectHandoff::PendingStatic(rejected) == State::Waiting);
+    for (auto status : {Match::Missing, Match::AnimatedOrQuest, Match::DisabledCondition}) {
+        rejected.status = status;
+        CHECK(ObjectHandoff::PendingStatic(rejected) == State::Waiting);
+    }
+    for (auto status : {Match::BaseMismatch, Match::TransformMismatch}) {
+        rejected.status = status;
+        CHECK(ObjectHandoff::PendingStatic(rejected) == State::Hidden);
+    }
+    ObjectHandoff tracker;
+    ActiveCellMask cells;
+    cells.Reset(0x220A764Bu);
+    cells.Exclude(0, 0);
+    const auto distantCells = cells;
+    constexpr unsigned cell = 128 * 256 + 129;
+    const std::array rows{ObjectHandoff::Piece{cell, 7, 55}, ObjectHandoff::Piece{cell, 7, 56}};
+    const std::array partial{cell};
+    const std::array staleLarge{7u};
+    auto state = ObjectHandoff::PendingStatic(match);
+    auto step = [&](unsigned frame, std::span<const unsigned> loading = {}) {
+        return tracker.Update(frame, frame * .1, cells, loading, [&](unsigned) { return std::span(rows); },
+                              [&](unsigned, unsigned) { return state; }, staleLarge);
+    };
+    step(1);
+    step(2, partial);
+    CHECK(tracker.Exceptions().empty());
+    CHECK(tracker.WithoutHeld(staleLarge).empty());
+    SECTION("partial cell with disabled, deleted, moved or unsupported replacement") {
+        state = State::Hidden;
+        CHECK(step(3, partial).early == 1);
+        CHECK(tracker.Exceptions().size() == 2);
+        state = State::Ready;
+        CHECK(step(4, partial).early == 1);
+        CHECK(tracker.Exceptions().size() == 2);
+    }
+    SECTION("old unverified wait expires while 3D is still absent") {
+        state = State::Waiting;
+        cells.Exclude(1, 0);
+        unsigned expired{};
+        for (unsigned i = 3; i <= 15; ++i) expired += step(i).expired;
+        CHECK(expired == 1);
+        CHECK(tracker.Exceptions().empty());
+    }
+    SECTION("model arrives several seconds late and takes over both pieces at once") {
+        cells.Exclude(1, 0);
+        for (unsigned i = 3; i <= 35; ++i) {
+            CHECK(step(i).held == 1);
+            REQUIRE(tracker.Exceptions().size() == 2);
+            CHECK(tracker.WithoutHeld(staleLarge).empty());
+        }
+        state = State::Ready;
+        CHECK(step(36).released == 1);
+        CHECK(tracker.Exceptions().empty());
+        CHECK(tracker.WithoutHeld(staleLarge).size() == 1);
+        cells = distantCells;
+        CHECK(step(37).held == 0);
+        cells.Exclude(1, 0);
+        state = State::Streaming;
+        CHECK(step(38).held == 1);
+        state = State::Hidden;
+        CHECK(step(39).held == 0);
+        CHECK(tracker.Exceptions().empty());
+    }
+    SECTION("a script cancels the queued dissolve") {
+        cells.Exclude(1, 0);
+        tracker.dissolveSeconds = .6;
+        CHECK(step(3).held == 1);
+        state = State::Ready;
+        CHECK(step(4).held == 1);
+        state = State::Hidden;
+        CHECK(step(5).held == 0);
+        CHECK(tracker.Dissolving().empty());
+        CHECK(tracker.Exceptions().empty());
+    }
+}
+
 TEST_CASE("A large reference that fades in again is covered from the first frame of its fade", "[object-handoff]") {
     using State = ObjectHandoff::State;
     ObjectHandoff tracker;
@@ -4517,6 +5040,10 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
     CHECK(shipped->materialStreamBudgetMBPerFrame == 4u);
     CHECK_FALSE(shipped->gpuBvhCull);
     CHECK_FALSE(shipped->compactStreamingPool);
+    CHECK_FALSE(shipped->naniteBitstreamCompression);
+    CHECK_FALSE(shipped->snanV2Format);
+    CHECK_FALSE(shipped->compressedVramPool);
+    CHECK(shipped->decodedCacheMB == 32u);
     CHECK_FALSE(shipped->naniteShadowLod);
     CHECK(shipped->naniteShadowErrorTexels == 1.0f);
     CHECK_FALSE(shipped->naniteShadowSwRaster);
@@ -4534,6 +5061,15 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
     CHECK(read("GpuBvhCull=true").gpuBvhCull == true);
     CHECK(read("CompactStreamingPool=false").compactStreamingPool == false);
     CHECK(read("CompactStreamingPool=true").compactStreamingPool == true);
+    CHECK(read("NaniteBitstreamCompression=false").naniteBitstreamCompression == false);
+    CHECK(read("NaniteBitstreamCompression=true").naniteBitstreamCompression == true);
+    CHECK(read("SnanV2Format=false").snanV2Format == false);
+    CHECK(read("SnanV2Format=true").snanV2Format == true);
+    CHECK(read("CompressedVramPool=false").compressedVramPool == false);
+    CHECK(read("CompressedVramPool=true\nDecodedCacheMB=64").compressedVramPool == true);
+    CHECK(read("CompressedVramPool=true\nDecodedCacheMB=64").decodedCacheMB == 64u);
+    CHECK(read("DecodedCacheMB=2").decodedCacheMB == 8u);
+    CHECK(read("DecodedCacheMB=999").decodedCacheMB == 256u);
     CHECK(read("NaniteShadowLod=false").naniteShadowLod == false);
     CHECK(read("NaniteShadowLod=true\nNaniteShadowErrorTexels=2.5").naniteShadowLod == true);
     CHECK(read("NaniteShadowLod=true\nNaniteShadowErrorTexels=2.5").naniteShadowErrorTexels == 2.5f);
@@ -4552,6 +5088,13 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         const auto bvhOnHash = read("GpuBvhCull=true").BenchmarkPreset();
         const auto cspOffHash = read("CompactStreamingPool=false").BenchmarkPreset();
         const auto cspOnHash = read("CompactStreamingPool=true").BenchmarkPreset();
+        const auto bcOffHash = read("NaniteBitstreamCompression=false").BenchmarkPreset();
+        const auto bcOnHash = read("NaniteBitstreamCompression=true").BenchmarkPreset();
+        const auto v2OffHash = read("SnanV2Format=false").BenchmarkPreset();
+        const auto v2OnHash = read("SnanV2Format=true").BenchmarkPreset();
+        const auto cvpOffHash = read("CompressedVramPool=false\nDecodedCacheMB=16").BenchmarkPreset();
+        const auto cvpOnHash = read("CompressedVramPool=true\nDecodedCacheMB=32").BenchmarkPreset();
+        const auto cvp16Hash = read("CompressedVramPool=true\nDecodedCacheMB=16").BenchmarkPreset();
         const auto swBaseHash = read("SoftwareRaster=true").BenchmarkPreset();
         const auto swMaskedOffHash = read("SoftwareRaster=true\nSoftwareRasterMasked=false").BenchmarkPreset();
         const auto swMaskedOnHash = read("SoftwareRaster=true\nSoftwareRasterMasked=true").BenchmarkPreset();
@@ -4571,6 +5114,15 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
         CHECK(bvhOnHash != baseHash);
         CHECK(cspOffHash == baseHash);
         CHECK(cspOnHash != baseHash);
+        CHECK(bcOffHash == baseHash);
+        CHECK(bcOnHash != baseHash);
+        CHECK(bcOnHash != cspOnHash);
+        CHECK(v2OffHash == baseHash);
+        CHECK(v2OnHash != baseHash);
+        CHECK(cvpOffHash == baseHash);
+        CHECK(cvpOnHash != baseHash);
+        CHECK(cvpOnHash != bcOnHash);
+        CHECK(cvp16Hash != cvpOnHash);
         CHECK(bvhOnHash != cspOnHash);
         CHECK(swMaskedOffHash == swBaseHash);
         CHECK(swMaskedOnHash != swBaseHash);
@@ -4973,13 +5525,17 @@ TEST_CASE("SkyrimNanite_Custom.ini wins over the shipped INI, and the panel's ch
 
     // Only explicit panel choices override the shipped experimental defaults.
     const std::vector<Config::Change> experimental{
-        {"SkyrimNanite", "ActiveCellWhitelist", "true"}, {"SkyrimNanite", "NaniteShadowLod", "true"},
+        {"SkyrimNanite", "ActiveCellWhitelist", "true"}, {"SkyrimNanite", "NaniteBitstreamCompression", "true"},
+        {"SkyrimNanite", "CompressedVramPool", "true"},
+        {"SkyrimNanite", "NaniteShadowLod", "true"},
         {"SkyrimNanite", "EnableShadowCascadeBatching", "true"}, {"SkyrimNanite", "NaniteVsmPageCache", "true"},
         {"SkyrimNanite", "NaniteShadowSwRaster", "true"}};
     for (const auto& choice : experimental) CHECK(text(own).find(choice.key) == std::string::npos);
     REQUIRE(Config::Save(own, experimental));
     config = load();
     CHECK(config.activeCellWhitelist);
+    CHECK(config.naniteBitstreamCompression);
+    CHECK(config.compressedVramPool);
     CHECK_FALSE(config.activeCellWhitelistCensus);
     CHECK(config.naniteShadowLod);
     CHECK(config.enableShadowCascadeBatching);
@@ -4992,6 +5548,8 @@ TEST_CASE("SkyrimNanite_Custom.ini wins over the shipped INI, and the panel's ch
     REQUIRE(Config::Save(own, {}, true));
     config = load();
     CHECK_FALSE(config.activeCellWhitelist);
+    CHECK_FALSE(config.naniteBitstreamCompression);
+    CHECK_FALSE(config.compressedVramPool);
     CHECK_FALSE(config.naniteShadowLod);
     CHECK_FALSE(config.enableShadowCascadeBatching);
     CHECK_FALSE(config.naniteVsmPageCache);
@@ -7395,6 +7953,230 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(stormFallback->fogAmount == 1.f);
 }
 
+TEST_CASE("Each eye gets its half of the viewport that the game chose", "[vr]") {
+    const D3D11_VIEWPORT whole{0.f, 0.f, 1635.f, 857.f, 0.f, 1.f};
+    const auto left = vr::HalfOf(whole, 0), right = vr::HalfOf(whole, 1);
+    CHECK((left.TopLeftX == 0.f && left.Width == 817.f && left.Height == 857.f));
+    CHECK((right.TopLeftX == 817.f && right.Width == 818.f && right.MaxDepth == 1.f));
+}
+
+TEST_CASE("Stereo finish draws surfaces once and respects host lighting fallback", "[vr][stereo][fallback]") {
+    using vr::Stage;
+    struct Lighting {
+        bool host{};
+        bool UsesHost() const { return host; }
+    } lighting;
+    const auto unexpected = [] { FAIL("No host pass to finish"); return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, false, true, unexpected) == Stage::Skip);
+    lighting.host = true;
+    CHECK(vr::LateStage(lighting, false, true, true, unexpected) == Stage::Complete);
+    const auto drawn = [] { return true; };
+    CHECK(vr::LateStage(lighting, true, true, true, drawn) == Stage::Overlays);
+    CHECK(vr::LateStage(lighting, true, true, false, drawn) == Stage::Skip);
+    CHECK(vr::LateStage(lighting, true, true, true, [] { return false; }) == Stage::Skip);
+    const auto fallback = [&] { lighting.host = false; return false; };
+    CHECK(vr::LateStage(lighting, true, true, true, fallback) == Stage::Complete);
+    CHECK(vr::LateStage(lighting, true, true, true, unexpected) == Stage::Complete);
+}
+
+TEST_CASE("Skyrim VR turns off everything that knows only one camera", "[vr][config]") {
+    Config c;
+    CHECK_FALSE(c.stereo);
+    c.predictiveStreaming = c.groundShadows = c.distantSunShadows = c.landSurface = c.nativeLighting = true;
+    c.distantRenderScale = .67f;
+    c.softwareRaster = c.softwareRasterMasked = c.forceSm5Raster = c.unifiedVisBuffer = c.streamedMaterials = true;
+    c.gpuBvhCull = c.sceneDepthHiZ = c.debugSplitSweep = true;
+    c.doubleTriangleCapacity = c.compactWorkBuffers = c.compactStreamingPool = c.naniteBitstreamCompression = true;
+    c.nativeDetail = c.wideDetail = c.staticLights = c.surfaceMasks = true;
+    c.naniteShadowLod = c.naniteShadowSwRaster = c.naniteVsmPageCache = c.multiViewCull = true;
+    c.activeCellWhitelist = c.activeCellWhitelistCensus = c.activeCellWhitelistAllowEnvMap = true;
+    c.activeCellEarlySuppress = c.activeCellNearShadows = true;
+    c.tightCityExteriorFootprint = true;
+    c.treeSwayDisableDistance = 24000.f;
+    c.debugSplit = 0.5f;
+    c.debugSplitFeatherPx = 32.f;
+    c.ribbonProbe = RibbonProbe::HideNamed;
+    c.ribbonProbeGeometry = "TestShape";
+    c.shadowBatchIncludeAlphaTest = c.terrainShadows = true;
+    c.freezeHandoffOnLoad = c.activeCellWhitelistAllowTwoSided = true;
+    c.RestrictToStereoSurfaces();
+    CHECK_FALSE(c.freezeHandoffOnLoad);
+    CHECK_FALSE(c.activeCellWhitelistAllowTwoSided);
+    CHECK_FALSE((c.softwareRaster || c.softwareRasterMasked || c.forceSm5Raster || c.unifiedVisBuffer || c.streamedMaterials));
+    CHECK_FALSE((c.gpuBvhCull || c.sceneDepthHiZ || c.debugSplitSweep));
+    CHECK_FALSE((c.doubleTriangleCapacity || c.compactWorkBuffers || c.compactStreamingPool || c.naniteBitstreamCompression));
+    CHECK_FALSE((c.nativeDetail || c.wideDetail || c.staticLights || c.surfaceMasks));
+    CHECK_FALSE((c.naniteShadowLod || c.naniteShadowSwRaster || c.naniteVsmPageCache || c.multiViewCull));
+    CHECK_FALSE((c.activeCellWhitelist || c.activeCellWhitelistCensus || c.activeCellWhitelistAllowEnvMap));
+    CHECK_FALSE((c.activeCellEarlySuppress || c.activeCellNearShadows || c.tightCityExteriorFootprint));
+    CHECK(c.treeSwayDisableDistance == 0.f);
+    CHECK(c.debugSplit == 0.f);
+    CHECK(c.debugSplitFeatherPx == 0.f);
+    CHECK(c.ribbonProbe == RibbonProbe::Off);
+    CHECK(c.ribbonProbeGeometry.empty());
+    CHECK_FALSE((c.shadowBatchIncludeAlphaTest || c.terrainShadows));
+    CHECK(c.stereo);
+    CHECK(c.MenuKeys().empty());
+    CHECK(c.distantRenderScale == 1.f);
+    CHECK_FALSE((c.predictiveStreaming || c.UsesPrewarm() || c.worldMap || c.virtualTerrain || c.enableWaterReflections));
+    CHECK_FALSE((c.groundShadows || c.distantSunShadows || c.landSurface || c.matchImageFog || c.reuseDistantGrass));
+    CHECK((c.enabled && c.nativeLighting && c.objectHandoff && c.enableDistantGrass && c.enableDistantFx));
+
+    // Shared desktop-default INI + hostile Custom.ini + hot reload:
+    // Desktop preserves auto resolution (DoubleTriangleCapacity=auto -> true + CompactWorkBuffers=true) and overrides;
+    // VR enforces RestrictToStereoSurfaces() on both initial load and hot reload without touching desktop behavior.
+    const auto tmp = std::filesystem::temp_directory_path() / "snan_vr_shared_ini_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code e; std::filesystem::remove_all(p, e); }
+    } cleanup{tmp};
+    const auto ini = tmp / "SkyrimNanite.ini";
+    const auto custom = CustomIni(ini);
+    std::filesystem::copy_file(std::filesystem::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini", ini);
+
+    const Environment env{.enb = true, .balanced = false, .communityShaders = true, .flatWorldMap = false};
+    const auto desktopAuto = Config::Load(ini, {}, env);
+    REQUIRE(desktopAuto);
+    CHECK(desktopAuto->doubleTriangleCapacity);
+    CHECK(desktopAuto->compactWorkBuffers);
+    CHECK(desktopAuto->worldMap);
+    CHECK_FALSE(desktopAuto->stereo);
+
+    auto vrAuto = *desktopAuto;
+    vrAuto.RestrictToStereoSurfaces();
+    CHECK(vrAuto.stereo);
+    CHECK_FALSE((vrAuto.doubleTriangleCapacity || vrAuto.compactWorkBuffers || vrAuto.compactStreamingPool ||
+                 vrAuto.naniteBitstreamCompression || vrAuto.worldMap || vrAuto.enbLighting || vrAuto.enbShading ||
+                 vrAuto.groundShadows || vrAuto.terrainShadows || vrAuto.sceneDepthHiZ || vrAuto.matchImageFog ||
+                 vrAuto.preserveNativeDepthTies || vrAuto.repairWaterHorizon || vrAuto.enableWaterReflections));
+
+    auto writeCustom = [&](const char* content) {
+        std::ofstream out(custom, std::ios::binary | std::ios::trunc);
+        out << content;
+    };
+    writeCustom(
+        "[SkyrimNanite]\n"
+        "DoubleTriangleCapacity=true\n"
+        "CompactWorkBuffers=true\n"
+        "CompactStreamingPool=true\n"
+        "NaniteBitstreamCompression=true\n"
+        "SnanV2Format=true\n"
+        "CompressedVramPool=true\n"
+        "DecodedCacheMB=64\n"
+        "NativeDetail=true\n"
+        "WideDetail=true\n"
+        "StaticLights=true\n"
+        "SurfaceMasks=true\n"
+        "ActiveCellWhitelist=true\n"
+        "ActiveCellEarlySuppress=true\n"
+        "ActiveCellNearShadows=true\n"
+        "TightCityExteriorFootprint=true\n"
+        "TreeSwayDisableDistance=25000\n"
+        "DebugSplit=0.45\n"
+        "DebugSplitFeatherPx=48\n"
+        "RibbonProbe=5\n"
+        "RibbonProbeGeometry=TestShape\n"
+        "WorldMap=true\n");
+    const auto desktopCustom = Config::Load(ini, {}, env);
+    REQUIRE(desktopCustom);
+    CHECK(desktopCustom->doubleTriangleCapacity);
+    CHECK(desktopCustom->compactWorkBuffers);
+    CHECK(desktopCustom->compactStreamingPool);
+    CHECK(desktopCustom->naniteBitstreamCompression);
+    CHECK(desktopCustom->snanV2Format);
+    CHECK(desktopCustom->compressedVramPool);
+    CHECK(desktopCustom->decodedCacheMB == 64u);
+    CHECK(desktopCustom->nativeDetail);
+    CHECK(desktopCustom->wideDetail);
+    CHECK(desktopCustom->staticLights);
+    CHECK(desktopCustom->surfaceMasks);
+    CHECK(desktopCustom->activeCellEarlySuppress);
+    CHECK(desktopCustom->activeCellNearShadows);
+    CHECK(desktopCustom->tightCityExteriorFootprint);
+    CHECK(desktopCustom->treeSwayDisableDistance == 25000.f);
+    CHECK(desktopCustom->debugSplit == 0.45f);
+    CHECK(desktopCustom->ribbonProbe == RibbonProbe::HideNamed);
+
+    auto vrCustom = *desktopCustom;
+    vrCustom.RestrictToStereoSurfaces();
+    CHECK_FALSE((vrCustom.doubleTriangleCapacity || vrCustom.compactWorkBuffers || vrCustom.compactStreamingPool ||
+                 vrCustom.naniteBitstreamCompression || vrCustom.snanV2Format || vrCustom.compressedVramPool ||
+                 vrCustom.nativeDetail || vrCustom.wideDetail ||
+                 vrCustom.staticLights || vrCustom.surfaceMasks || vrCustom.activeCellWhitelist ||
+                 vrCustom.activeCellEarlySuppress || vrCustom.activeCellNearShadows ||
+                 vrCustom.tightCityExteriorFootprint || vrCustom.worldMap));
+    CHECK(vrCustom.decodedCacheMB == 32u);
+    CHECK(vrCustom.treeSwayDisableDistance == 0.f);
+    CHECK(vrCustom.debugSplit == 0.f);
+    CHECK(vrCustom.debugSplitFeatherPx == 0.f);
+    CHECK(vrCustom.ribbonProbe == RibbonProbe::Off);
+    CHECK(vrCustom.ribbonProbeGeometry.empty());
+
+    // Simulated hot reload after user changes Custom.ini to re-enable auto/overrides + keep stereo-safe tuning.
+    writeCustom(
+        "[SkyrimNanite]\n"
+        "DoubleTriangleCapacity=auto\n"
+        "CompactStreamingPool=true\n"
+        "NaniteBitstreamCompression=true\n"
+        "SnanV2Format=true\n"
+        "CompressedVramPool=true\n"
+        "DecodedCacheMB=96\n"
+        "TightCityExteriorFootprint=true\n"
+        "TreeSwayDisableDistance=18000\n"
+        "TreeBrightness=1.15\n"
+        "ObjectBrightness=0.9\n");
+    auto vrReloaded = Config::Load(ini, {}, env);
+    REQUIRE(vrReloaded);
+    vrReloaded->RestrictToStereoSurfaces();
+    CHECK(vrReloaded->stereo);
+    CHECK_FALSE((vrReloaded->doubleTriangleCapacity || vrReloaded->compactWorkBuffers || vrReloaded->compactStreamingPool ||
+                 vrReloaded->naniteBitstreamCompression || vrReloaded->snanV2Format || vrReloaded->compressedVramPool ||
+                 vrReloaded->tightCityExteriorFootprint || vrReloaded->worldMap));
+    CHECK(vrReloaded->decodedCacheMB == 32u);
+    CHECK(vrReloaded->treeSwayDisableDistance == 0.f);
+    CHECK(std::fabs(vrReloaded->treeBrightness - 1.15f) < 1e-4f);
+    CHECK(std::fabs(vrReloaded->objectBrightness - 0.9f) < 1e-4f);
+}
+
+TEST_CASE("The null object block branch of Skyrim VR is patched past both arms", "[vr][guards]") {
+    using namespace snan::skse::guards;
+    // SkyrimVR.exe 1.4.15 at 0x4C4658.
+    constexpr std::array<std::uint8_t, 38> code{
+        0x48, 0x8B, 0x40, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x12, 0x45, 0x84, 0xED, 0x74, 0x0D, 0x48, 0x8B, 0x40, 0x08, 0x83,
+        0xA0, 0x0C, 0x01, 0x00, 0x00, 0xFE, 0xEB, 0x0B, 0x48, 0x8B, 0x40, 0x08, 0x83, 0x88, 0x0C, 0x01, 0x00, 0x00, 0x01};
+    CHECK(kVrUpdateObjectsNullBranch == code);
+    CHECK_FALSE(PlanUniqueBytePatch(code, kAeUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp));
+    const auto plan = PlanUniqueBytePatch(code, kVrUpdateObjectsNullBranch, kAeUpdateObjectsPatchOffset, kAeUpdateObjectsPatchedDisp);
+    REQUIRE(plan);
+    CHECK(plan->expectedByte == 0x12u);
+    CHECK(plan->offset + 1u + plan->replacementByte == code.size());
+}
+
+TEST_CASE("VR stereo cameras are checked before anything uses them", "[vr]") {
+    const auto camera = [](float x) {
+        vr::EyeCamera eye;
+        // Looks along +Y: camera right is +X, up is +Z.
+        eye.view = {1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, -x, 0, 0, 1};
+        eye.proj = {1.1f, 0, 0, 0, 0, 1.f, 0, 0, .2f, 0, 1.0001f, 1, 0, 0, -15.f, 0};
+        eye.posAdjust = {1000.f, 2000.f, 300.f};
+        return eye;
+    };
+    const DirectX::XMFLOAT3 world{1000.f, 2000.f, 300.f};
+    const auto left = camera(-2.25f), right = camera(2.25f);
+    CHECK_FALSE(vr::Problem(left, right, world));
+    CHECK(vr::Problem(left, left, world));
+    CHECK(vr::Problem(left, camera(200.f), world));
+    CHECK(vr::Problem(left, right, {0.f, 0.f, 0.f}));
+    CHECK(vr::Problem(left, vr::EyeCamera{}, world));
+    auto broken = right;
+    broken.view._41 = std::numeric_limits<float>::quiet_NaN();
+    CHECK(vr::Problem(left, broken, world));
+}
+
 TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {
     using namespace snan::skse::profiles;
     // What SKSE reports, as decoded by CommonLib's QueryInterface::RuntimeVersion(): GOG sets the fourth field.
@@ -7436,6 +8218,25 @@ TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][run
         CHECK_FALSE(FindSkse(v));
         CHECK_FALSE(FindFile(v));
     }
+}
+
+TEST_CASE("Only a build for Skyrim VR admits Skyrim VR", "[guards][runtime][vr]") {
+    using namespace snan::skse::profiles;
+    constexpr Version vr{1, 4, 15, 1}, file{1, 4, 15, 0}, flat{1, 5, 97, 0};
+    CHECK_FALSE(Admit(vr, file));
+    CHECK(Admit(vr, file, true) == &kVrProfile);
+    CHECK_FALSE(Admit(file, file, true));
+    CHECK(kVrProfile.IsExperimental());
+    CHECK(kVrProfile.evidence == Evidence::VrPort);
+    CHECK(kVrProfile.CallSitesChecked());
+    CHECK(TrustCallSite(kVrProfile, 0x140123450u, 0x140999990u));
+    CHECK(EvidenceName(kVrProfile.evidence) == "experimental VR port, headset validation pending");
+    CHECK(EvidenceName(kVrProfile.evidence) != "tested in game");
+    CHECK(EvidenceName(kVrProfile.evidence) != "executable checked offline");
+    CHECK_FALSE(Admit(vr, flat, true));
+    CHECK_FALSE(Admit(flat, file, true));
+    CHECK_FALSE(FindSkse({1, 4, 14, 1}, true));
+    CHECK(Admit(flat, flat, true) == Admit(flat, flat));
 }
 
 TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected callee", "[guards][runtime]") {
@@ -8419,8 +9220,43 @@ TEST_CASE("Config loads TreeSway, TreeSwayStrength, and CSSnowCover with bounds 
     REQUIRE(def.has_value());
     CHECK(def->treeSway);
     CHECK(def->treeSwayStrength == 1.0f);
+    CHECK(def->treeSwayDisableDistance == 0.0f);
     CHECK(def->csSnowCover);
     const auto defaultHash = def->BenchmarkPreset();
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSwayDisableDistance=0\n";
+    }
+    const auto zeroDist = Config::Load(ini);
+    REQUIRE(zeroDist.has_value());
+    CHECK(zeroDist->treeSwayDisableDistance == 0.0f);
+    CHECK(zeroDist->BenchmarkPreset() == defaultHash);
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSwayDisableDistance=15000\n";
+    }
+    const auto cutoffCfg = Config::Load(ini);
+    REQUIRE(cutoffCfg.has_value());
+    CHECK(cutoffCfg->treeSwayDisableDistance == 15000.0f);
+    CHECK(cutoffCfg->BenchmarkPreset() != defaultHash);
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSwayDisableDistance=-100\n";
+    }
+    const auto negDist = Config::Load(ini);
+    REQUIRE(negDist.has_value());
+    CHECK(negDist->treeSwayDisableDistance == 0.0f);
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSwayDisableDistance=999999\n";
+    }
+    const auto hugeDist = Config::Load(ini);
+    REQUIRE(hugeDist.has_value());
+    CHECK(hugeDist->treeSwayDisableDistance == 0.0f);
 
     {
         std::ofstream out(ini);
@@ -8753,6 +9589,13 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     using namespace snan::skse::whitelist;
     using S = snan::viewer::CookedMatchStatus;
 
+    using Form = RE::FormType;
+    CHECK(IsStaticPlacement(Form::Reference, Form::Static, false));
+    CHECK_FALSE(IsStaticPlacement(Form::Reference, Form::Static, true));
+    CHECK_FALSE(IsStaticPlacement(Form::ActorCharacter, Form::Static, false));
+    for (auto base : {Form::Door, Form::Activator, Form::MovableStatic, Form::Tree, Form::Furniture})
+        CHECK_FALSE(IsStaticPlacement(Form::Reference, base, false));
+
     // Scope 1: primary static-opaque exterior meshes only; excludes foliage, water, decals, glass, LOD, animated
     CHECK(ModelEligibleForScope("meshes\\landscape\\rocks\\rockl02.nif", 1u));
     CHECK(ModelEligibleForScope("meshes\\landscape\\mountains\\mountainpeak01.nif", 1u));
@@ -8853,16 +9696,28 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     CHECK(def.activeCellWhitelistAllowEnvMap);
     CHECK(def.activeCellWhitelistMinRing == 1u);
     CHECK_FALSE(def.activeCellWhitelistAllowTwoSided);
+    CHECK_FALSE(def.activeCellEarlySuppress);
+    CHECK_FALSE(def.activeCellNearShadows);
     const auto baseHash = def.BenchmarkPreset();
 
-    // Toggling ActiveCellWhitelistAllowTwoSided while ActiveCellWhitelist is OFF must not change BenchmarkPreset.
+    // Toggling ActiveCellWhitelistAllowTwoSided, ActiveCellEarlySuppress, or ActiveCellNearShadows while
+    // ActiveCellWhitelist is OFF must not change BenchmarkPreset.
     Config off2s = def;
     off2s.activeCellWhitelistAllowTwoSided = true;
+    off2s.activeCellEarlySuppress = true;
+    off2s.activeCellNearShadows = true;
     CHECK(off2s.BenchmarkPreset() == baseHash);
 
     Config on = def;
     on.activeCellWhitelist = true;
     CHECK(on.BenchmarkPreset() != baseHash);
+    Config onEarly = on;
+    onEarly.activeCellEarlySuppress = true;
+    CHECK(onEarly.BenchmarkPreset() != on.BenchmarkPreset());
+    Config onNear = on;
+    onNear.activeCellNearShadows = true;
+    CHECK(onNear.BenchmarkPreset() != on.BenchmarkPreset());
+    CHECK(onNear.BenchmarkPreset() != onEarly.BenchmarkPreset());
     Config onScope2 = on;
     onScope2.activeCellWhitelistScope = 2u;
     CHECK(onScope2.BenchmarkPreset() != on.BenchmarkPreset());
@@ -8873,10 +9728,15 @@ TEST_CASE("ActiveCellWhitelist enforces fail-closed scope, shape, cooked parity,
     on2s.activeCellWhitelistAllowTwoSided = true;
     CHECK(on2s.BenchmarkPreset() != on.BenchmarkPreset());
 
-    // Passive reference benchmark forces ActiveCellWhitelist and ActiveCellWhitelistCensus off
+    // Passive reference benchmark forces ActiveCellWhitelist, ActiveCellEarlySuppress, ActiveCellNearShadows,
+    // and ActiveCellWhitelistCensus off.
+    on.activeCellEarlySuppress = true;
+    on.activeCellNearShadows = true;
     on.activeCellWhitelistCensus = true;
     on.LockBenchmarkMode(true);
     CHECK_FALSE(on.activeCellWhitelist);
+    CHECK_FALSE(on.activeCellEarlySuppress);
+    CHECK_FALSE(on.activeCellNearShadows);
     CHECK_FALSE(on.activeCellWhitelistCensus);
     CHECK(on.BenchmarkPreset() == baseHash);
 }
@@ -9391,11 +10251,17 @@ TEST_CASE("Config LockBenchmarkMode clears all 4 Track A shadow flags and MultiV
     all.naniteShadowSwRaster = true;
     all.naniteVsmPageCache = true;
     all.multiViewCull = true;
+    all.naniteBitstreamCompression = true;
+    all.snanV2Format = true;
+    all.compressedVramPool = true;
     all.LockBenchmarkMode(true);
     CHECK_FALSE(all.naniteShadowLod);
     CHECK_FALSE(all.naniteShadowSwRaster);
     CHECK_FALSE(all.naniteVsmPageCache);
     CHECK_FALSE(all.multiViewCull);
+    CHECK_FALSE(all.naniteBitstreamCompression);
+    CHECK_FALSE(all.snanV2Format);
+    CHECK_FALSE(all.compressedVramPool);
     CHECK(all.BenchmarkPreset() == baseHash);
 }
 
@@ -9476,4 +10342,2247 @@ TEST_CASE("ResolveShadowDepthTargetIndex and CanDeferMultiViewCascade handle kSH
     { auto c = base; c.isNestedCascade = true; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
     { auto c = base; c.resource = nullptr; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
     { auto c = base; c.rect = {0, 0, 0, 2048}; CHECK_FALSE(CanDeferMultiViewCascade(c, {})); }
+}
+
+TEST_CASE("Track 8 M0: GpuBvhMinClusters config, paired-benchmark LockBenchmarkMode parity, and FeatureStateSnapshot observability",
+          "[config][default-on-polish]") {
+    const auto shipped = Config::Load(std::filesystem::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini");
+    REQUIRE(shipped);
+    CHECK_FALSE(shipped->softwareRaster);
+    CHECK_FALSE(shipped->softwareRasterMasked);
+    CHECK_FALSE(shipped->unifiedVisBuffer);
+    CHECK_FALSE(shipped->streamedMaterials);
+    CHECK_FALSE(shipped->gpuBvhCull);
+    CHECK(shipped->gpuBvhMinClusters == 64u);
+    CHECK_FALSE(shipped->compactStreamingPool);
+    CHECK_FALSE(shipped->naniteShadowLod);
+
+    namespace fs = std::filesystem;
+    const auto ini = fs::temp_directory_path() / ("t8-m0-cfg-" + std::to_string(GetCurrentProcessId()) + ".ini");
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove(path, ec); }
+    } cleanup{ini};
+    auto load = [&](std::string_view text) {
+        std::ofstream(ini) << "[SkyrimNanite]\n" << text << "\n";
+        auto cfg = Config::Load(ini);
+        REQUIRE(cfg);
+        return *cfg;
+    };
+    CHECK(load("").gpuBvhMinClusters == 64u);
+    CHECK(load("GpuBvhMinClusters=0").gpuBvhMinClusters == 0u);
+    CHECK(load("GpuBvhMinClusters=128").gpuBvhMinClusters == 128u);
+    CHECK(load("GpuBvhMinClusters=-10").gpuBvhMinClusters == 0u);
+    CHECK(load("GpuBvhMinClusters=99999").gpuBvhMinClusters == 4096u);
+
+    // GpuBvhMinClusters only affects BenchmarkPreset when GpuBvhCull=true (100% default-OFF parity).
+    const auto baseHash = load("").BenchmarkPreset();
+    CHECK(load("GpuBvhMinClusters=128").BenchmarkPreset() == baseHash);
+    const auto bvh64 = load("GpuBvhCull=true\nGpuBvhMinClusters=64").BenchmarkPreset();
+    const auto bvh0 = load("GpuBvhCull=true\nGpuBvhMinClusters=0").BenchmarkPreset();
+    const auto bvh128 = load("GpuBvhCull=true\nGpuBvhMinClusters=128").BenchmarkPreset();
+    CHECK(bvh64 != baseHash);
+    CHECK(bvh0 != bvh64);
+    CHECK(bvh128 != bvh64);
+    CHECK(bvh0 != bvh128);
+
+    // Paired passive-vs-candidate benchmark contract: LockBenchmarkMode(true) preserves BenchmarkPreset()
+    // across all graduating parity flags so compare_independent.py paired_launches() matches.
+    for (const char* setting : {
+             "SoftwareRaster=true",
+             "SoftwareRaster=true\nSoftwareRasterMasked=true",
+             "SoftwareRaster=true\nForceSM5Raster=true",
+             "UnifiedVisBuffer=true",
+             "StreamedMaterials=true",
+             "GpuBvhCull=true\nGpuBvhMinClusters=64",
+             "GpuBvhCull=true\nGpuBvhMinClusters=128",
+             "CompactStreamingPool=true",
+         }) {
+        Config cand = load(setting);
+        Config passive = cand;
+        cand.LockBenchmarkMode(false);
+        passive.LockBenchmarkMode(true);
+        INFO("setting=" << setting);
+        CHECK_FALSE(passive.enabled);
+        CHECK(passive.BenchmarkPreset() == cand.BenchmarkPreset());
+    }
+
+    // FeatureStateSnapshot equality catches raster backend changes (Coverage vs SM5), error texels, and point/spot shadows.
+    {
+        FeatureStateSnapshot a{};
+        FeatureStateSnapshot b = a;
+        CHECK(a == b);
+        b.activeSw = true;
+        b.activeRasterBackend = static_cast<std::uint8_t>(snan::viewer::RasterBackend::Coverage);
+        FeatureStateSnapshot c = b;
+        c.activeRasterBackend = static_cast<std::uint8_t>(snan::viewer::RasterBackend::Sm5);
+        CHECK(b != c);
+        CHECK(std::string_view(b.ActiveRasterModeName()) == "Coverage");
+        CHECK(std::string_view(c.ActiveRasterModeName()) == "SM5");
+        FeatureStateSnapshot d = a;
+        d.reqShadowErrorTexels = 2.0f;
+        CHECK(d != a);
+        FeatureStateSnapshot e = a;
+        e.reqPointSpotShadowBatch = true;
+        CHECK(e != a);
+
+        // N7: verify true active states for SunDAG, ShadowSW/VSM/MV, and GpuBvh format & compare distinctly.
+        FeatureStateSnapshot activeAll = a;
+        activeAll.activeSunDag = true;
+        activeAll.activeShadowBatcher = true;
+        activeAll.activeShadowDag = true;
+        activeAll.activeShadowSw = true;
+        activeAll.activeShadowVsm = true;
+        activeAll.activeMultiView = true;
+        activeAll.readyGpuBvh = true;
+        activeAll.activeGpuBvh = true;
+        CHECK(activeAll != a);
+        const auto activeTxt = activeAll.Format();
+        CHECK(activeTxt.find("sunDag=1") != std::string::npos);
+        CHECK(activeTxt.find("shSw=1") != std::string::npos);
+        CHECK(activeTxt.find("shVsm=1") != std::string::npos);
+        CHECK(activeTxt.find("shMv=1") != std::string::npos);
+        CHECK(activeTxt.find("bvh=1(rdy=1,min=0)") != std::string::npos);
+    }
+
+    // Live WARP backend reports both requested and true executed active states (never conflating compiled with active).
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+    NaniteRuntimeBackend backend(std::filesystem::path(PROJECT_ROOT) / "src/viewer");
+    Config initCfg{};
+    backend.OnDeviceReady(dev.Get(), ctx.Get(), initCfg);
+    const auto offSnap = backend.DescribeFeatureState(initCfg);
+    CHECK_FALSE(offSnap.reqSwMasked);
+    CHECK_FALSE(offSnap.activeSwMasked);
+    CHECK_FALSE(offSnap.reqGpuBvh);
+    CHECK_FALSE(offSnap.activeGpuBvh);
+    CHECK(offSnap.reqGpuBvhMinClusters == 64u);
+    CHECK(offSnap.activeGpuBvhMinClusters == 0u);
+    const auto offText = offSnap.Format();
+    CHECK(offText.find("req(") != std::string::npos);
+    CHECK(offText.find("active(") != std::string::npos);
+    CHECK(offText.find("bvhMin=64") != std::string::npos);
+    CHECK(offText.find("min=0") != std::string::npos);
+
+    // Requesting features without active execution keeps active* false (including shVsm/shSw/sunDag).
+    Config reqCfg = initCfg;
+    reqCfg.softwareRaster = true;
+    reqCfg.softwareRasterMasked = true;
+    reqCfg.gpuBvhCull = true;
+    reqCfg.gpuBvhMinClusters = 128u;
+    reqCfg.compactStreamingPool = true;
+    reqCfg.naniteShadowLod = true;
+    reqCfg.naniteShadowSwRaster = true;
+    reqCfg.naniteVsmPageCache = true;
+    reqCfg.multiViewCull = true;
+    const auto mismatchSnap = backend.DescribeFeatureState(reqCfg);
+    CHECK(mismatchSnap.reqSwMasked);
+    CHECK_FALSE(mismatchSnap.activeSwMasked);
+    CHECK(mismatchSnap.reqGpuBvh);
+    CHECK_FALSE(mismatchSnap.activeGpuBvh);
+    CHECK(mismatchSnap.reqGpuBvhMinClusters == 128u);
+    CHECK(mismatchSnap.activeGpuBvhMinClusters == 0u);
+    CHECK(mismatchSnap.reqCompactPool);
+    CHECK_FALSE(mismatchSnap.activeCompactPool);
+    CHECK(mismatchSnap.reqShadowLod);
+    CHECK_FALSE(mismatchSnap.activeShadowDag);
+    CHECK_FALSE(mismatchSnap.activeSunDag);
+    CHECK_FALSE(mismatchSnap.activeShadowSw);
+    CHECK_FALSE(mismatchSnap.activeShadowVsm);
+    CHECK_FALSE(mismatchSnap.activeMultiView);
+    CHECK(mismatchSnap != offSnap);
+    const auto tCold0 = std::chrono::steady_clock::now();
+    backend.OnConfigReloaded(reqCfg);
+    const double coldQueueMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tCold0).count();
+    // Coarse regression guard catching synchronous FXC stalls (~6-7 s); G3's <= 2 ms budget is audited via the logged timing value below.
+    CHECK(coldQueueMs < 100.0);
+    std::printf("[Track8M2] cold_async_sw_masked_queue_ms=%.3f\n", coldQueueMs);
+
+    // Verify true active shadow batcher & Cluster-DAG state once a shadow scene is uploaded.
+    snan::ShadowMeshData quad{};
+    quad.vertices = {
+        {-10.f, -10.f, 0.f, 0.f, 0.f},
+        { 10.f, -10.f, 0.f, 1.f, 0.f},
+        { 10.f,  10.f, 0.f, 1.f, 1.f},
+        {-10.f,  10.f, 0.f, 0.f, 1.f},
+    };
+    quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    snan::ShadowInstanceData inst{};
+    inst.meshIndex = 0u;
+    inst.worldRow0 = {1.f, 0.f, 0.f, 0.f};
+    inst.worldRow1 = {0.f, 1.f, 0.f, 0.f};
+    inst.worldRow2 = {0.f, 0.f, 1.f, 0.f};
+    inst.worldSphere = {0.f, 0.f, 0.f, 20.f};
+    backend.OnActiveShadowSceneChanged({quad}, {inst}, true);
+    REQUIRE(backend.WaitForPendingShadowDagForTests());
+    Config shadowOn = initCfg;
+    shadowOn.enableShadowCascadeBatching = true;
+    shadowOn.naniteShadowLod = true;
+    const auto shadowSnap = backend.DescribeFeatureState(shadowOn);
+    CHECK(shadowSnap.activeShadowBatcher);
+    CHECK(shadowSnap.activeShadowDag);
+    CHECK_FALSE(shadowSnap.activeShadowSw);
+    CHECK_FALSE(shadowSnap.activeShadowVsm);
+    CHECK_FALSE(shadowSnap.activeMultiView);
+    CHECK(shadowSnap != offSnap);
+    backend.OnActiveShadowSceneCleared();
+
+    // Track 8 M1: async SW_MASKED off-thread precompile (zero render-thread compile hitch) + ShouldLogParityStateChange hysteresis (L3).
+    {
+        Config swCfg = initCfg;
+        swCfg.softwareRaster = true;
+        swCfg.softwareRasterMasked = true;
+        const auto t0 = std::chrono::steady_clock::now();
+        backend.OnConfigReloaded(swCfg, 42u);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double reloadMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        // Coarse regression guard catching synchronous FXC stalls (~6-7 s); G3's <= 2 ms budget is audited via the logged timing value below.
+        CHECK(reloadMs < 100.0);
+        const auto pendSnap = backend.DescribeFeatureState(swCfg, 42u);
+        // Either still pending off-thread or already finished if cached, never crashing.
+        REQUIRE(backend.WaitForPendingSwRasterForTests());
+        const double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        std::printf("[Track8M2] async_sw_masked_reload_ms=%.3f offthread_wait_ms=%.3f\n", reloadMs, waitMs);
+        const auto doneSnap = backend.DescribeFeatureState(swCfg, 42u);
+        CHECK_FALSE(doneSnap.pendingSwMasked);
+        (void)pendSnap;
+
+        // L3: pure ShouldLogParityStateChange hysteresis tests.
+        FeatureStateSnapshot base{};
+        base.reqSw = true;
+        base.activeSw = true;
+        base.activeRasterBackend = static_cast<std::uint8_t>(snan::viewer::RasterBackend::Coverage);
+        base.reqShadowBatch = true;
+        base.reqShadowLod = true;
+        base.reqShadowSw = true;
+        base.reqShadowVsm = true;
+        base.activeShadowBatcher = true;
+        base.activeShadowDag = true;
+        base.activeShadowSw = true;
+        base.activeShadowVsm = true;
+
+        std::uint32_t shStreak = 0u, rasStreak = 0u;
+        // Transient VSM clean-cache drop (shSw 1->0) does not spam for <120 frames, then logs at frame 120.
+        FeatureStateSnapshot vsmHit = base;
+        vsmHit.activeShadowSw = false;
+        for (int i = 0; i < 119; ++i) {
+            CHECK_FALSE(ShouldLogParityStateChange(base, vsmHit, shStreak, rasStreak, 120u, 30u));
+        }
+        CHECK(ShouldLogParityStateChange(base, vsmHit, shStreak, rasStreak, 120u, 30u));
+        // 0->1 activation logs immediately!
+        CHECK(ShouldLogParityStateChange(vsmHit, base, shStreak, rasStreak, 120u, 30u));
+        // Coverage <-> SM5 boundary jitter suppressed for <30 frames, logs at frame 30; NVAPI change logs immediately.
+        FeatureStateSnapshot sm5 = base;
+        sm5.activeRasterBackend = static_cast<std::uint8_t>(snan::viewer::RasterBackend::Sm5);
+        for (int i = 0; i < 29; ++i) {
+            CHECK_FALSE(ShouldLogParityStateChange(base, sm5, shStreak, rasStreak, 120u, 30u));
+        }
+        CHECK(ShouldLogParityStateChange(base, sm5, shStreak, rasStreak, 120u, 30u));
+        FeatureStateSnapshot nvapi = base;
+        nvapi.activeRasterBackend = static_cast<std::uint8_t>(snan::viewer::RasterBackend::Nvapi);
+        nvapi.activeNvapi = true;
+        CHECK(ShouldLogParityStateChange(base, nvapi, shStreak, rasStreak, 120u, 30u));
+    }
+
+    backend.OnShutdown();
+}
+
+TEST_CASE("EarlySuppressTable enforces camera, frustum, alpha-group, and wait-free snapshot invariants",
+          "[active-cell][early-suppress]") {
+    using namespace snan::skse::early_suppress;
+    EarlySuppressTable tbl;
+    const int worldCamTag = 1, shadowCamTag = 2, reflCamTag = 3;
+    const void* worldCam = &worldCamTag;
+    const void* shadowCam = &shadowCamTag;
+    const void* reflCam = &reflCamTag;
+
+    const std::array<std::uintptr_t, 4> ptrs{0x1000u, 0x2000u, 0x3500u, 0x9000u};
+    const void* hitA = reinterpret_cast<const void*>(ptrs[0]);
+    const void* hitB = reinterpret_cast<const void*>(ptrs[2]);
+    const void* missLow = reinterpret_cast<const void*>(0x0800u);
+    const void* missMid = reinterpret_cast<const void*>(0x2500u);
+    const void* missHigh = reinterpret_cast<const void*>(0x9008u);
+
+    // Unarmed / unpublished rejects everything.
+    CHECK_FALSE(tbl.IsArmed());
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+
+    tbl.PublishSnapshot(ptrs);
+    CHECK_FALSE(tbl.IsArmed()); // Still disarmed until camera is published.
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+
+    // Arm for 16:9 main camera.
+    tbl.ArmCamera(worldCam, true);
+    CHECK(tbl.IsArmed());
+    CHECK(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK(tbl.ShouldSuppress(hitB, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(missLow, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(missMid, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(missHigh, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(nullptr, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+
+    // Shadow cameras, water reflections, alpha groups, virtual-append, ortho, and 1:1 cubemap frustums stay native.
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, shadowCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, reflCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, 0, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, true, -1.77f, 1.77f, 1.0f, -1.0f, false));
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, true));
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.0f, 1.0f, 1.0f, -1.0f, false));
+
+    // On a genuine 1:1 square viewport, nonSquareViewport=false allows square perspective frustum.
+    tbl.ArmCamera(worldCam, false);
+    CHECK(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.0f, 1.0f, 1.0f, -1.0f, false));
+
+    // Disarm / Clear / ring turnover.
+    tbl.Disarm();
+    CHECK_FALSE(tbl.IsArmed());
+    CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+
+    for (std::uintptr_t epoch = 0; epoch < 8u; ++epoch) {
+        const std::array<std::uintptr_t, 2> next{0x10000u + epoch * 0x100u, 0x20000u + epoch * 0x100u};
+        tbl.PublishSnapshot(next);
+        tbl.ArmCamera(worldCam, true);
+        CHECK(tbl.ShouldSuppress(reinterpret_cast<const void*>(next[0]), worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+        CHECK_FALSE(tbl.ShouldSuppress(hitA, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+        tbl.Disarm();
+    }
+    tbl.Clear();
+    CHECK_FALSE(tbl.IsArmed());
+
+    // Multi-threaded concurrent worker-reader test modeling the exact frame-boundary contract:
+    // publish while workers are quiesced between frames, then hammer ShouldSuppress concurrently across
+    // 4 threads with both published hits and never-published sentinels across 8 ring-buffer epochs.
+    std::vector<std::uintptr_t> stressPtrsA, stressPtrsB;
+    for (std::uintptr_t i = 0; i < 512u; ++i) {
+        stressPtrsA.push_back(0x40000u + i * 0x40u);
+        stressPtrsB.push_back(0x80000u + i * 0x40u);
+    }
+    const void* neverPublishedLo = reinterpret_cast<const void*>(0x10000u);
+    const void* neverPublishedMid = reinterpret_cast<const void*>(0x40020u);
+    const void* neverPublishedHi = reinterpret_cast<const void*>(0xF0000u);
+    std::uint64_t totalHits = 0, totalFalsePositives = 0;
+    for (int frame = 0; frame < 8; ++frame) {
+        const auto& active = (frame & 1) ? stressPtrsB : stressPtrsA;
+        const auto& inactive = (frame & 1) ? stressPtrsA : stressPtrsB;
+        tbl.Disarm();
+        tbl.PublishSnapshot(active);
+        tbl.ArmCamera(worldCam, true);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<std::uint64_t> frameHits{0}, frameFalsePos{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::uint64_t localHit = 0, localFp = 0;
+                for (std::size_t iter = 0; iter < 512u; ++iter) {
+                    const std::size_t idx = (iter + static_cast<std::size_t>(t) * 37u) % active.size();
+                    const void* hitPtr = reinterpret_cast<const void*>(active[idx]);
+                    const void* missPtr = reinterpret_cast<const void*>(inactive[idx]);
+                    if (tbl.ShouldSuppress(hitPtr, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false))
+                        ++localHit;
+                    if (tbl.ShouldSuppress(missPtr, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false) ||
+                        tbl.ShouldSuppress(neverPublishedLo, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false) ||
+                        tbl.ShouldSuppress(neverPublishedMid, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false) ||
+                        tbl.ShouldSuppress(neverPublishedHi, worldCam, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false)) {
+                        ++localFp;
+                    }
+                }
+                frameHits.fetch_add(localHit, std::memory_order_relaxed);
+                frameFalsePos.fetch_add(localFp, std::memory_order_relaxed);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        totalHits += frameHits.load();
+        totalFalsePositives += frameFalsePos.load();
+    }
+    tbl.Disarm();
+    CHECK(totalHits == 8u * 4u * 512u);
+    CHECK(totalFalsePositives == 0u);
+}
+
+TEST_CASE("NativeNearShadows normalizes row/col, abs/rel, NDC Y-flip, atlas-port, and Texture2DArray shadow cascades",
+          "[active-cell][near-shadows]") {
+    using namespace snan::viewer;
+    const auto nearEq = [](double a, double b, double tol = 1e-3) { return std::abs(a - b) <= tol; };
+    // Far-from-origin camera to prove double-precision posAdjust folding.
+    const DirectX::XMFLOAT3 posAdjust{120000.0f, -90000.0f, 4000.0f};
+    const DirectX::XMFLOAT3 eyeWorld{120000.0f, -90000.0f, 4000.0f};
+    const DirectX::XMFLOAT3 camForward{0.0f, 1.0f, 0.0f};
+
+    // Orthographic cascade covering 4000x4000 units around (120000, -89000, 4000) -> UV [u0,u1]x[v0,v1], depth [0,1].
+    auto makeRowAbsUvMat = [&](float u0, float u1, float v0, float v1) {
+        const float invW = (u1 - u0) / 4000.0f;
+        const float invH = (v1 - v0) / 4000.0f;
+        const float invD = 1.0f / 8000.0f;
+        DirectX::XMFLOAT4X4 m{};
+        m.m[0][0] = invW;
+        m.m[1][1] = invH;
+        m.m[2][2] = invD;
+        m.m[3][0] = (u0 + u1) * 0.5f - 120000.0f * invW;
+        m.m[3][1] = (v0 + v1) * 0.5f - (-89000.0f) * invH;
+        m.m[3][2] = 0.5f - 4000.0f * invD;
+        m.m[3][3] = 1.0f;
+        return m;
+    };
+
+    // 1. Texture2DArray cascade (CS Bottled 2.0.17 style), row-vector absolute world matrix.
+    {
+        const auto m = makeRowAbsUvMat(0.0f, 1.0f, 0.0f, 1.0f);
+        const auto c = BuildNativeNearShadowCascade(m, 0, 2048, 0, 2048, 2048u, 2048u, true, 1u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        CHECK_FALSE(c.wasTransposed);
+        CHECK(c.wasAbsolute);
+        CHECK(c.arraySlice == 1u);
+        CHECK(nearEq(c.texelWorldSize, 4000.0 / 2048.0, 0.05));
+        const auto v = near_shadow_detail::TransformRowVecD(0.0, 1000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.5));
+        CHECK(nearEq(v.y, 0.5));
+        CHECK(nearEq(v.z, 0.5));
+    }
+
+    // 2. Camera-relative matrix (wasAbsolute == false) keeps relToLight without folding posAdjust.
+    {
+        const float invW = 1.0f / 4000.0f;
+        const float invD = 1.0f / 8000.0f;
+        DirectX::XMFLOAT4X4 mRel{};
+        mRel.m[0][0] = invW;
+        mRel.m[1][1] = invW;
+        mRel.m[2][2] = invD;
+        mRel.m[3][0] = 0.5f;
+        mRel.m[3][1] = 0.5f - 1000.0f * invW;
+        mRel.m[3][2] = 0.5f;
+        mRel.m[3][3] = 1.0f;
+        const auto c = BuildNativeNearShadowCascade(mRel, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        CHECK_FALSE(c.wasAbsolute);
+        const auto v = near_shadow_detail::TransformRowVecD(0.0, 1000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.5));
+        CHECK(nearEq(v.y, 0.5));
+        CHECK(nearEq(v.z, 0.5));
+    }
+
+    // 3. Column-vector transposed matrix auto-detection.
+    {
+        const auto m = near_shadow_detail::Transpose4x4(makeRowAbsUvMat(0.0f, 1.0f, 0.0f, 1.0f));
+        const auto c = BuildNativeNearShadowCascade(m, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        CHECK(c.wasTransposed);
+        const auto v = near_shadow_detail::TransformRowVecD(0.0, 1000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.5));
+        CHECK(nearEq(v.y, 0.5));
+    }
+
+    // 4. NDC [-1, 1] matrix auto-detection + D3D11 Y-flip (v = -0.5*y + 0.5).
+    {
+        const float invW = 2.0f / 4000.0f; // maps 4000 world units across [-1, 1] (span = 2)
+        const float invD = 1.0f / 8000.0f;
+        DirectX::XMFLOAT4X4 mNdc{};
+        mNdc.m[0][0] = invW;
+        mNdc.m[1][1] = invW;
+        mNdc.m[2][2] = invD;
+        mNdc.m[3][0] = -120000.0f * invW;
+        mNdc.m[3][1] = -(-89000.0f) * invW;
+        mNdc.m[3][2] = 0.5f - 4000.0f * invD;
+        mNdc.m[3][3] = 1.0f;
+        const auto c = BuildNativeNearShadowCascade(mNdc, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        // rel = (1000, 2000, 0) -> NDC x=+0.5, y=+0.5 -> UV u=0.75, v=0.25 (Y flipped!).
+        const auto v = near_shadow_detail::TransformRowVecD(1000.0, 2000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.75));
+        CHECK(nearEq(v.y, 0.25));
+        CHECK(nearEq(v.z, 0.5));
+    }
+
+    // 5. Texture2D 2x2 atlas with port ALREADY baked into lightTransform (quadrant [0.5..1.0, 0.0..0.5]).
+    {
+        const auto m = makeRowAbsUvMat(0.5f, 1.0f, 0.0f, 0.5f);
+        const auto c = BuildNativeNearShadowCascade(m, 2048, 4096, 0, 2048, 4096u, 4096u, false, 0u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        CHECK(c.portWasBaked);
+        CHECK(c.uvBounds.x > 0.5f);
+        CHECK(c.uvBounds.z < 1.0f);
+        CHECK(c.uvBounds.y > 0.0f);
+        CHECK(c.uvBounds.w < 0.5f);
+        const auto v = near_shadow_detail::TransformRowVecD(0.0, 1000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.75));
+        CHECK(nearEq(v.y, 0.25));
+    }
+
+    // 6. Texture2D 2x2 atlas with unbaked [0,1] lightTransform -> auto-remapped into quadrant [0.5..1.0, 0.5..1.0].
+    {
+        const auto m = makeRowAbsUvMat(0.0f, 1.0f, 0.0f, 1.0f);
+        const auto c = BuildNativeNearShadowCascade(m, 2048, 4096, 2048, 4096, 4096u, 4096u, false, 0u,
+                                                    0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        REQUIRE(c.valid);
+        CHECK_FALSE(c.portWasBaked);
+        const auto v = near_shadow_detail::TransformRowVecD(0.0, 1000.0, 0.0, c.relToLight);
+        CHECK(nearEq(v.x, 0.75));
+        CHECK(nearEq(v.y, 0.75));
+    }
+
+    // 7. Short endSplit (< 133.3) must not hit inverted clamp UB, and missing/mismatched orthoWidth must fail closed.
+    {
+        const auto okMat = makeRowAbsUvMat(0.0f, 1.0f, 0.0f, 1.0f);
+        const auto shortSplit = BuildNativeNearShadowCascade(okMat, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                             0.0f, 80.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        CHECK(shortSplit.valid);
+        // Missing orthoWidth (0.0f) fails closed — never guesses UV vs NDC from one probe point.
+        CHECK_FALSE(BuildNativeNearShadowCascade(okMat, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                 0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 0.0f).valid);
+        // Mismatched orthoWidth (span = 0.25 != 1.0, != 2.0) fails closed.
+        CHECK_FALSE(BuildNativeNearShadowCascade(okMat, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                 0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 1000.0f).valid);
+        DirectX::XMFLOAT4X4 bad{};
+        bad.m[0][0] = std::numeric_limits<float>::quiet_NaN();
+        CHECK_FALSE(BuildNativeNearShadowCascade(bad, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                 0.0f, 2000.0f, posAdjust, eyeWorld, camForward, 4000.0f).valid);
+        CHECK_FALSE(BuildNativeNearShadowCascade(okMat, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                 0.0f, 0.0f, posAdjust, eyeWorld, camForward, 4000.0f).valid);
+
+        NativeNearShadows ns{};
+        NativeNearShadowCB cb{};
+        FillNativeNearShadowCB(ns, 0.6f, cb);
+        CHECK(cb.cascadeCount == 0u);
+
+        int dummySrv1 = 1;
+        ns.primarySrv = reinterpret_cast<ID3D11ShaderResourceView*>(&dummySrv1);
+        ns.isTextureArray = true;
+        ns.width = ns.height = 2048u;
+        ns.cascadeCount = 1u;
+        ns.maxSplitDistance = 3000.0f;
+        ns.cascades[0] = BuildNativeNearShadowCascade(okMat, 0, 2048, 0, 2048, 2048u, 2048u, true, 0u,
+                                                      0.0f, 3000.0f, posAdjust, eyeWorld, camForward, 4000.0f);
+        ns.active = true;
+        FillNativeNearShadowCB(ns, 0.65f, cb);
+        CHECK(cb.cascadeCount == 1u);
+        CHECK(cb.flags == 1u);
+        CHECK(nearEq(cb.shadowMeta.x, 3000.0, 1e-2));
+        CHECK(nearEq(cb.shadowMeta.y, 1.0 / 2048.0, 1e-6));
+        CHECK(nearEq(cb.shadowMeta.w, 0.65, 1e-4));
+
+        // 8. N1 regression: ENB dusk/night strength must stay 0 across the sun luma 0.25 cutoff (zero pop!),
+        //    while non-ENB daytime computes a smooth physical sun share.
+        const DirectX::XMFLOAT3 sunDir{0.0f, 0.866f, 0.5f};
+        const DirectX::XMFLOAT3 skyAmb{0.15f, 0.15f, 0.15f};
+        const DirectX::XMFLOAT3 gndAmb{0.10f, 0.10f, 0.10f};
+        const DirectX::XMFLOAT3 duskSun{0.25f, 0.25f, 0.25f};
+        const DirectX::XMFLOAT3 nightSun{0.19f, 0.19f, 0.19f};
+        const DirectX::XMFLOAT3 daySun{1.2f, 1.15f, 1.0f};
+        // Under ENB shading, screenShadow==0 at sun luma <= 0.25 must return 0 (no jump to ~0.44!).
+        CHECK(ComputeNearShadowStrength(0.0f, true, sunDir, duskSun, skyAmb, gndAmb) == 0.0f);
+        CHECK(ComputeNearShadowStrength(0.0f, true, sunDir, nightSun, skyAmb, gndAmb) == 0.0f);
+        // Slightly above threshold: tiny positive screenShadow stays tiny (continuous across 0.25).
+        CHECK(ComputeNearShadowStrength(0.0003f, true, sunDir, {0.26f, 0.26f, 0.26f}, skyAmb, gndAmb) < 0.001f);
+        // Full daytime ENB shading scales screenShadow cleanly up to 0.72.
+        CHECK(nearEq(ComputeNearShadowStrength(0.50f, true, sunDir, daySun, skyAmb, gndAmb), 0.575, 1e-4));
+        // Non-ENB daytime falls back to physical sun share; horizon/night stays 0.
+        CHECK(ComputeNearShadowStrength(0.0f, false, sunDir, daySun, skyAmb, gndAmb) > 0.4f);
+        CHECK(ComputeNearShadowStrength(0.0f, false, {0.0f, 1.0f, 0.02f}, daySun, skyAmb, gndAmb) == 0.0f);
+    }
+
+    SECTION("Periodic admitted-only validity cadence stays <= 180 frames across fade-in, empty, and steady states") {
+        CHECK(snan::skse::whitelist::ValidityPassIntervalFrames(0u, false) <= 180u);
+        CHECK(snan::skse::whitelist::ValidityPassIntervalFrames(1u, false) <= 180u);
+        CHECK(snan::skse::whitelist::ValidityPassIntervalFrames(24u, false) <= 180u);
+        CHECK(snan::skse::whitelist::ValidityPassIntervalFrames(0u, true) <= 180u);
+        CHECK(snan::skse::whitelist::ValidityPassIntervalFrames(1u, false) <
+              snan::skse::whitelist::ValidityPassIntervalFrames(0u, false));
+    }
+}
+
+TEST_CASE("SCREEN_SHADE_NEAR_SHADOWS applies near cascade shadows without double-darkening DistantSun on WARP",
+          "[active-cell][near-shadows][warp]") {
+    using namespace snan::viewer;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                        D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+
+    const auto shaderPath = std::filesystem::path(PROJECT_ROOT) / "src/viewer/Shaders/NaniteComposite.hlsl";
+    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    REQUIRE(SUCCEEDED(D3DCompileFromFile(shaderPath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                         "VSFullscreen", "vs_5_0", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0,
+                                         &vsBlob, &errBlob)));
+    const D3D_SHADER_MACRO macros[]{
+        {"SCREEN_SHADE", "1"},
+        {"COMPOSITE_NORMAL", "0"},
+        {"SCREEN_SHADE_NEAR_SHADOWS", "1"},
+        {nullptr, nullptr},
+    };
+    REQUIRE(SUCCEEDED(D3DCompileFromFile(shaderPath.c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                         "PSScreenShade", "ps_5_0", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0,
+                                         &psBlob, &errBlob)));
+
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)));
+    REQUIRE(SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps)));
+
+    constexpr UINT kW = 4u, kH = 4u;
+    auto makeTex2D = [&](DXGI_FORMAT fmt, const void* init, UINT rowPitch, UINT bindFlags,
+                         ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>* srv = nullptr,
+                         ComPtr<ID3D11RenderTargetView>* rtv = nullptr) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = kW;
+        d.Height = kH;
+        d.MipLevels = 1u;
+        d.ArraySize = 1u;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1u;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = bindFlags;
+        D3D11_SUBRESOURCE_DATA sd{init, rowPitch, 0u};
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, init ? &sd : nullptr, &tex)));
+        if (srv) REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, srv->ReleaseAndGetAddressOf())));
+        if (rtv) REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(tex.Get(), nullptr, rtv->ReleaseAndGetAddressOf())));
+    };
+
+    // Private reverse-Z depth: revZ = 15.0 / 400.0 = 0.0375 (foreground boulder at w = 400 units).
+    std::array<float, kW * kH> distDepth;
+    distDepth.fill(0.0375f);
+    std::array<float, kW * kH> sceneDepth;
+    sceneDepth.fill(0.9999f); // Native background far behind the boulder.
+    std::array<std::array<float, 4>, kW * kH> distNormals;
+    for (auto& n : distNormals) n = {0.5f, 0.5f, 1.0f, 1.0f}; // World +Z normal facing sun.
+    // Near shadow atlas depth = 0.2 (< receiver light-space z = 0.5) => OCCLUDED by overhead tree!
+    std::array<float, kW * kH> nearShadowDepth;
+    nearShadowDepth.fill(0.20f);
+
+    ComPtr<ID3D11Texture2D> outTex, stageTex, distDepthTex, sceneDepthTex, normalTex, nearAtlasTex;
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    ComPtr<ID3D11ShaderResourceView> distDepthSrv, sceneDepthSrv, normalSrv, nearAtlasSrv;
+    makeTex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0u, D3D11_BIND_RENDER_TARGET, outTex, nullptr, &outRtv);
+    makeTex2D(DXGI_FORMAT_R32_FLOAT, distDepth.data(), kW * sizeof(float), D3D11_BIND_SHADER_RESOURCE, distDepthTex, &distDepthSrv);
+    makeTex2D(DXGI_FORMAT_R32_FLOAT, sceneDepth.data(), kW * sizeof(float), D3D11_BIND_SHADER_RESOURCE, sceneDepthTex, &sceneDepthSrv);
+    makeTex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, distNormals.data(), kW * 16u, D3D11_BIND_SHADER_RESOURCE, normalTex, &normalSrv);
+    makeTex2D(DXGI_FORMAT_R32_FLOAT, nearShadowDepth.data(), kW * sizeof(float), D3D11_BIND_SHADER_RESOURCE, nearAtlasTex, &nearAtlasSrv);
+
+    D3D11_TEXTURE2D_DESC stDesc{};
+    outTex->GetDesc(&stDesc);
+    stDesc.Usage = D3D11_USAGE_STAGING;
+    stDesc.BindFlags = 0u;
+    stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&stDesc, nullptr, &stageTex)));
+
+    // Build simple perspective camera looking along +Y (w = rel.y = 400, revZ = 15 / w).
+    struct alignas(16) CompositeCB {
+        DirectX::XMFLOAT4X4 invViewProjRel{}, skyViewProjRel{}, skyCur{}, skyPrev{}, worldToView{};
+        float viewportOrigin[2]{}, viewportSize[2]{}, maxDepth{1.f}, sourceScaleX{1.f}, sourceScaleY{1.f}, minDepth{0.f};
+        DirectX::XMFLOAT4 lodWaterDepth{};
+        std::uint32_t grassOnly{}, pad[3]{};
+        DirectX::XMFLOAT4 screenShade{}, screenSun{}, privateDepth{};
+        DirectX::XMFLOAT4 shadeSun[4]{};
+        DirectX::XMFLOAT4 cellWaterEye{}, cellWaterDepth{};
+    };
+    static_assert(sizeof(CompositeCB) == 528u);
+
+    const DirectX::XMMATRIX view = DirectX::XMMatrixLookToLH(
+        DirectX::XMVectorZero(), DirectX::XMVectorSet(0.f, 1.f, 0.f, 0.f), DirectX::XMVectorSet(0.f, 0.f, 1.f, 0.f));
+    const float zNear = 15.0f, zFar = 100000.0f;
+    // Standard Z projection (Skyrim) and Reverse-Z projection (private).
+    const DirectX::XMMATRIX projStd = DirectX::XMMatrixPerspectiveFovLH(DirectX::XM_PIDIV2, 1.0f, zNear, zFar);
+    DirectX::XMFLOAT4X4 projRevF{};
+    DirectX::XMStoreFloat4x4(&projRevF, projStd);
+    projRevF.m[2][2] = -zNear / (zFar - zNear);
+    projRevF.m[3][2] = (zNear * zFar) / (zFar - zNear);
+    const DirectX::XMMATRIX vpStd = view * projStd;
+    const DirectX::XMMATRIX vpRev = view * DirectX::XMLoadFloat4x4(&projRevF);
+    DirectX::XMVECTOR det{};
+    CompositeCB cb0{};
+    DirectX::XMStoreFloat4x4(&cb0.invViewProjRel, DirectX::XMMatrixInverse(&det, vpRev));
+    DirectX::XMStoreFloat4x4(&cb0.skyViewProjRel, vpStd);
+    cb0.viewportSize[0] = static_cast<float>(kW);
+    cb0.viewportSize[1] = static_cast<float>(kH);
+    // Disable screen-space raymarch & AO so output isolates exact near-cascade darkening + DistantSun guard.
+    cb0.screenShade = {0.0f, 0.0f, projStd.r[2].m128_f32[2], projStd.r[3].m128_f32[2]};
+    cb0.screenSun = {0.0f, 0.0f, 1.0f, 2.0f};
+    cb0.privateDepth = {projRevF.m[2][2], projRevF.m[3][2], 1.0f, 0.0f};
+    // DistantSun maps any rel near (0, 400, 0) to clip (0, 0, 0.5).
+    cb0.shadeSun[0] = {0.0f, 0.0f, 0.0f, 0.0f};
+    cb0.shadeSun[1] = {0.0f, 0.0f, 0.0f, 0.0f};
+    cb0.shadeSun[2] = {0.0f, 0.0f, 0.0f, 0.5f};
+    cb0.shadeSun[3] = {1.0f, 0.0f, 0.01f, static_cast<float>(kW)};
+
+    // NearShadowCB maps any rel near (0, 400, 0) to UV (0.5, 0.5), depth 0.5, strength = 0.60.
+    NativeNearShadowCB cb1{};
+    cb1.cascadeCount = 1u;
+    cb1.flags = 0u;
+    cb1.shadowMeta = {3000.0f, 1.0f / static_cast<float>(kW), 1.0f / static_cast<float>(kH), 0.60f};
+    cb1.relToLight[0].m[3][0] = 0.5f;
+    cb1.relToLight[0].m[3][1] = 0.5f;
+    cb1.relToLight[0].m[3][2] = 0.5f;
+    cb1.relToLight[0].m[3][3] = 1.0f;
+    cb1.uvBounds[0] = {0.0f, 0.0f, 1.0f, 1.0f};
+    cb1.cascadeParams[0] = {0.0f, 3000.0f, 1.0f, 0.0f};
+
+    auto makeCb = [&](const void* data, UINT size, ComPtr<ID3D11Buffer>& buf) {
+        D3D11_BUFFER_DESC bd{size, D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0u, 0u, 0u};
+        D3D11_SUBRESOURCE_DATA sd{data, 0u, 0u};
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&bd, &sd, &buf)));
+    };
+    ComPtr<ID3D11Buffer> buf0, buf1;
+    makeCb(&cb0, sizeof(cb0), buf0);
+    makeCb(&cb1, sizeof(cb1), buf1);
+
+    D3D11_SAMPLER_DESC cmpDesc{};
+    cmpDesc.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+    cmpDesc.AddressU = cmpDesc.AddressV = cmpDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    cmpDesc.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+    cmpDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> cmpSamp;
+    REQUIRE(SUCCEEDED(dev->CreateSamplerState(&cmpDesc, &cmpSamp)));
+
+    auto runWithDistantSunDepth = [&](float distantSunVal) -> float {
+        std::array<float, kW * kH> dsData;
+        dsData.fill(distantSunVal);
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = kW;
+        d.Height = kH;
+        d.MipLevels = 1u;
+        d.ArraySize = 1u;
+        d.Format = DXGI_FORMAT_R32_FLOAT;
+        d.SampleDesc.Count = 1u;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{dsData.data(), kW * sizeof(float), 0u};
+        ComPtr<ID3D11Texture2D> dsTex;
+        ComPtr<ID3D11ShaderResourceView> dsSrv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, &sd, &dsTex)));
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+        srvd.Format = DXGI_FORMAT_R32_FLOAT;
+        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        srvd.Texture2DArray.MipLevels = 1u;
+        srvd.Texture2DArray.ArraySize = 1u;
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(dsTex.Get(), &srvd, &dsSrv)));
+
+        const float clearVal[4]{1.0f, 1.0f, 1.0f, 1.0f};
+        ctx->ClearRenderTargetView(outRtv.Get(), clearVal);
+        ID3D11RenderTargetView* rtv = outRtv.Get();
+        ctx->OMSetRenderTargets(1u, &rtv, nullptr);
+        D3D11_VIEWPORT vp{0.f, 0.f, static_cast<float>(kW), static_cast<float>(kH), 0.f, 1.f};
+        ctx->RSSetViewports(1u, &vp);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.Get(), nullptr, 0u);
+        ctx->PSSetShader(ps.Get(), nullptr, 0u);
+        ID3D11Buffer* cbs[2]{buf0.Get(), buf1.Get()};
+        ctx->PSSetConstantBuffers(0u, 2u, cbs);
+        ID3D11ShaderResourceView* srvs[9]{
+            nullptr, normalSrv.Get(), distDepthSrv.Get(), nullptr, sceneDepthSrv.Get(),
+            nullptr, nullptr, dsSrv.Get(), nearAtlasSrv.Get()};
+        ctx->PSSetShaderResources(0u, 9u, srvs);
+        ID3D11SamplerState* smp = cmpSamp.Get();
+        ctx->PSSetSamplers(1u, 1u, &smp);
+        ctx->Draw(3u, 0u);
+
+        ctx->CopyResource(stageTex.Get(), outTex.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        REQUIRE(SUCCEEDED(ctx->Map(stageTex.Get(), 0u, D3D11_MAP_READ, 0u, &map)));
+        const float* row1 = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(map.pData) + map.RowPitch);
+        const float val = row1[4]; // pixel (1, 1).r
+        ctx->Unmap(stageTex.Get(), 0u);
+        return val;
+    };
+
+    // Case A: Sunlit in DistantSunDepth (0.9 >= 0.5) & occluded in NearShadowAtlas (0.2 < 0.5)
+    // => receives crisp near-range cast tree shadow: light == 1.0 - 0.60 == 0.40!
+    const float sunlitOccluded = runWithDistantSunDepth(0.90f);
+    CHECK(std::abs(sunlitOccluded - 0.40f) < 0.02f);
+
+    // Case B (B2 regression): Already shadowed in DistantSunDepth (0.1 < 0.5) & occluded in NearShadowAtlas
+    // => must NOT remove sunlight twice: light == 1.00!
+    const float alreadyShadowed = runWithDistantSunDepth(0.10f);
+    CHECK(alreadyShadowed > 0.98f);
+}
+
+TEST_CASE("NativeResolveCB preserves ObjectBrightness/ObjectSaturation at 264/268 with aligned NearShadowFlags at 272 and classifies albedo tags 255/252/248/242",
+          "[active-cell][near-shadows][object-color][warp]") {
+    using namespace snan::viewer;
+    static_assert(offsetof(NativeResolveConstants, objectBrightnessScale) == 264u);
+    static_assert(offsetof(NativeResolveConstants, objectSaturationScale) == 268u);
+    static_assert(offsetof(NativeResolveConstants, nearShadowFlags) == 272u);
+    static_assert(offsetof(NativeResolveConstants, eyeIndex) == 276u);
+    static_assert(sizeof(NativeResolveConstants) == 288u);
+
+    // 1. Compile a shader that includes the real NativeSurface.hlsli and verify D3D11 shader reflection
+    //    matches C++ NativeResolveConstants byte-for-byte, plus evaluates the exact CommunityLighting
+    //    albedo class-tag predicates for 255 (distant object), 252 (other/active solid), 248 (treeLeaf), 242 (landscape).
+    const std::string stubHlsl = R"(
+#include "NativeSurface.hlsli"
+float4 VSMain(uint id : SV_VertexID) : SV_Position {
+    const float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+float4 PSMain(float4 pos : SV_Position) : SV_Target0 {
+    NaniteSurface p = NaniteLoadSurface(pos);
+    const bool treeLeaf = abs(p.albedo.a - 248.0f / 255.0f) < 0.5f / 255.0f;
+    const bool distantObject = abs(p.albedo.a - 1.0f) < 0.5f / 255.0f;
+    const bool nearShadowEligible = (NearShadowFlags != 0u) && (p.albedo.a > 0.98f);
+    float3 c = p.albedo.rgb;
+    if (treeLeaf)
+        c = NaniteAdjustFoliageColor(c, TreeBrightnessScale, TreeSaturationScale);
+    else if (distantObject)
+        c = NaniteAdjustFoliageColor(c, ObjectBrightnessScale, ObjectSaturationScale);
+    const float sun = nearShadowEligible ? 0.4f : 1.0f;
+    return float4(c * sun, nearShadowEligible ? 1.0f : 0.0f);
+}
+)";
+    const auto shaderDir = std::filesystem::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    struct LocalInclude final : ID3DInclude {
+        explicit LocalInclude(std::filesystem::path d) : dir(std::move(d)) {}
+        std::filesystem::path dir;
+        HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR fileName, LPCVOID, LPCVOID* ppData, UINT* pBytes) override {
+            std::ifstream in(dir / fileName, std::ios::binary);
+            if (!in) return E_FAIL;
+            std::string buf((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            auto* mem = new char[buf.size()];
+            std::memcpy(mem, buf.data(), buf.size());
+            *ppData = mem;
+            *pBytes = static_cast<UINT>(buf.size());
+            return S_OK;
+        }
+        HRESULT __stdcall Close(LPCVOID pData) override {
+            delete[] static_cast<const char*>(pData);
+            return S_OK;
+        }
+    } inc{shaderDir};
+
+    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
+    REQUIRE(SUCCEEDED(D3DCompile(stubHlsl.data(), stubHlsl.size(), "NativeResolveStub.hlsl", nullptr, &inc,
+                                 "VSMain", "vs_5_0", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &vsBlob, &errBlob)));
+    REQUIRE(SUCCEEDED(D3DCompile(stubHlsl.data(), stubHlsl.size(), "NativeResolveStub.hlsl", nullptr, &inc,
+                                 "PSMain", "ps_5_0", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &psBlob, &errBlob)));
+
+    ComPtr<ID3D11ShaderReflection> refl;
+    REQUIRE(SUCCEEDED(D3DReflect(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), IID_PPV_ARGS(&refl))));
+    ID3D11ShaderReflectionConstantBuffer* cb = refl->GetConstantBufferByName("NaniteResolveCB");
+    REQUIRE(cb != nullptr);
+    D3D11_SHADER_BUFFER_DESC cbDesc{};
+    REQUIRE(SUCCEEDED(cb->GetDesc(&cbDesc)));
+    CHECK(cbDesc.Size == sizeof(NativeResolveConstants));
+    auto checkVar = [&](const char* name, UINT expectedOffset, UINT expectedSize) {
+        ID3D11ShaderReflectionVariable* var = cb->GetVariableByName(name);
+        REQUIRE(var != nullptr);
+        D3D11_SHADER_VARIABLE_DESC vd{};
+        REQUIRE(SUCCEEDED(var->GetDesc(&vd)));
+        CHECK(vd.StartOffset == expectedOffset);
+        CHECK(vd.Size == expectedSize);
+    };
+    checkVar("ObjectBrightnessScale", static_cast<UINT>(offsetof(NativeResolveConstants, objectBrightnessScale)), 4u);
+    checkVar("ObjectSaturationScale", static_cast<UINT>(offsetof(NativeResolveConstants, objectSaturationScale)), 4u);
+    checkVar("NearShadowFlags", static_cast<UINT>(offsetof(NativeResolveConstants, nearShadowFlags)), 4u);
+    checkVar("NaniteEyeIndex", static_cast<UINT>(offsetof(NativeResolveConstants, eyeIndex)), 4u);
+    checkVar("NearShadowPad", 280u, 8u);
+
+    // 2. WARP execution over 4 pixels with albedo class tags: [0]=255, [1]=252, [2]=248, [3]=242.
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                        D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs)));
+    REQUIRE(SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps)));
+
+    constexpr UINT kW = 4u, kH = 1u;
+    auto makeTex = [&](DXGI_FORMAT fmt, const void* init, UINT pitch, UINT bind,
+                       ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>* srv,
+                       ComPtr<ID3D11RenderTargetView>* rtv = nullptr) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = kW; d.Height = kH; d.MipLevels = 1u; d.ArraySize = 1u;
+        d.Format = fmt; d.SampleDesc.Count = 1u; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = bind;
+        D3D11_SUBRESOURCE_DATA sd{init, pitch, 0u};
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, init ? &sd : nullptr, &tex)));
+        if (srv) REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, srv->ReleaseAndGetAddressOf())));
+        if (rtv) REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(tex.Get(), nullptr, rtv->ReleaseAndGetAddressOf())));
+    };
+
+    const std::uint8_t albedoBytes[4 * 4]{
+        128, 128, 128, 255, // pixel 0: distant non-foliage object (255)
+        128, 128, 128, 252, // pixel 1: active-cell/near solid or tree trunk (252)
+        128, 128, 128, 248, // pixel 2: treeLeaf (248)
+        128, 128, 128, 242, // pixel 3: landscape (242)
+    };
+    const float normals[4 * 4]{
+        0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0
+    };
+    const std::uint8_t zeroRgba[4 * 4]{};
+    const float spec[4 * 2]{0, 0, 0, 0, 0, 0, 0, 0};
+    const float depth[4]{0.5f, 0.5f, 0.5f, 0.5f};
+
+    ComPtr<ID3D11Texture2D> tAlb, tNorm, tEmit, tVert, tSpec, tDep, tOut, tStage;
+    ComPtr<ID3D11ShaderResourceView> sAlb, sNorm, sEmit, sVert, sSpec, sDep;
+    ComPtr<ID3D11RenderTargetView> outRtv;
+    makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, albedoBytes, 16u, D3D11_BIND_SHADER_RESOURCE, tAlb, &sAlb);
+    makeTex(DXGI_FORMAT_R32G32B32A32_FLOAT, normals, 64u, D3D11_BIND_SHADER_RESOURCE, tNorm, &sNorm);
+    makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, zeroRgba, 16u, D3D11_BIND_SHADER_RESOURCE, tEmit, &sEmit);
+    makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, zeroRgba, 16u, D3D11_BIND_SHADER_RESOURCE, tVert, &sVert);
+    makeTex(DXGI_FORMAT_R32G32_FLOAT, spec, 32u, D3D11_BIND_SHADER_RESOURCE, tSpec, &sSpec);
+    makeTex(DXGI_FORMAT_R32_FLOAT, depth, 16u, D3D11_BIND_SHADER_RESOURCE, tDep, &sDep);
+    makeTex(DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr, 0u, D3D11_BIND_RENDER_TARGET, tOut, nullptr, &outRtv);
+    D3D11_TEXTURE2D_DESC sd{};
+    tOut->GetDesc(&sd);
+    sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0u; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &tStage)));
+
+    auto runCase = [&](std::uint32_t nearFlags, float objBright, float treeBright) {
+        NativeResolveConstants c{};
+        c.invViewProjRel._11 = c.invViewProjRel._22 = c.invViewProjRel._33 = c.invViewProjRel._44 = 1.0f;
+        c.skyViewProjRel._11 = c.skyViewProjRel._22 = c.skyViewProjRel._33 = c.skyViewProjRel._44 = 1.0f;
+        c.viewportSize[0] = static_cast<float>(kW);
+        c.viewportSize[1] = static_cast<float>(kH);
+        c.sourceScale[0] = c.sourceScale[1] = 1.0f;
+        c.minDepth = 0.0f; c.maxDepth = 1.0f;
+        c.objectBrightnessScale = objBright;
+        c.objectSaturationScale = 1.0f;
+        c.treeBrightnessScale = treeBright;
+        c.treeSaturationScale = 1.0f;
+        c.nearShadowFlags = nearFlags;
+        D3D11_BUFFER_DESC bd{sizeof(c), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0u, 0u, 0u};
+        D3D11_SUBRESOURCE_DATA init{&c, 0u, 0u};
+        ComPtr<ID3D11Buffer> cbBuf;
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&bd, &init, &cbBuf)));
+
+        ID3D11RenderTargetView* rtv = outRtv.Get();
+        ctx->OMSetRenderTargets(1u, &rtv, nullptr);
+        D3D11_VIEWPORT vp{0.f, 0.f, static_cast<float>(kW), static_cast<float>(kH), 0.f, 1.f};
+        ctx->RSSetViewports(1u, &vp);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.Get(), nullptr, 0u);
+        ctx->PSSetShader(ps.Get(), nullptr, 0u);
+        ID3D11Buffer* cbs[1]{cbBuf.Get()};
+        ctx->PSSetConstantBuffers(0u, 1u, cbs);
+        ID3D11ShaderResourceView* srvs[6]{sAlb.Get(), sNorm.Get(), sEmit.Get(), sVert.Get(), sSpec.Get(), sDep.Get()};
+        ctx->PSSetShaderResources(0u, 6u, srvs);
+        ctx->Draw(3u, 0u);
+
+        ctx->CopyResource(tStage.Get(), tOut.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        REQUIRE(SUCCEEDED(ctx->Map(tStage.Get(), 0u, D3D11_MAP_READ, 0u, &m)));
+        std::array<std::array<float, 4>, 4> px{};
+        std::memcpy(px.data(), m.pData, sizeof(px));
+        ctx->Unmap(tStage.Get(), 0u);
+        return px;
+    };
+
+    const float base = 128.0f / 255.0f;
+    // Near shadows ON (flags=4), ObjectBrightness=1.5, TreeBrightness=0.5:
+    const auto on = runCase(4u, 1.5f, 0.5f);
+    // Tag 255 (distant object): BOTH nearShadowEligible (a==1) AND ObjectBrightness 1.5x applied!
+    CHECK(on[0][3] == 1.0f);
+    CHECK(std::abs(on[0][0] - base * 1.5f * 0.4f) < 0.01f);
+    // Tag 252 (active-cell/near solid): nearShadowEligible (a==1) AND ObjectBrightness NOT applied!
+    CHECK(on[1][3] == 1.0f);
+    CHECK(std::abs(on[1][0] - base * 0.4f) < 0.01f);
+    // Tag 248 (treeLeaf): NOT nearShadowEligible (a==0) AND TreeBrightness 0.5x applied!
+    CHECK(on[2][3] == 0.0f);
+    CHECK(std::abs(on[2][0] - base * 0.5f) < 0.01f);
+    // Tag 242 (landscape): NOT nearShadowEligible (a==0) AND untouched!
+    CHECK(on[3][3] == 0.0f);
+    CHECK(std::abs(on[3][0] - base) < 0.01f);
+
+    // Near shadows OFF (flags=0), neutral ObjectBrightness=1.0, TreeBrightness=1.0:
+    const auto off = runCase(0u, 1.0f, 1.0f);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(off[i][3] == 0.0f);
+        CHECK(std::abs(off[i][0] - base) < 0.01f);
+    }
+}
+
+TEST_CASE("A stationary whitelist recovers settled distance fades after two off/on cycles",
+          "[active-cell][whitelist][incremental][pop-in]") {
+    using namespace snan::skse::whitelist;
+    IncrementalWhitelistIndex index;
+    const std::array cells{ActiveCellDesc{CellKey::Exterior(27, 40), 1u, 0x1234u, 1u}};
+    std::array<FadeStability, 86> history{};
+    std::uint64_t frame = 785;
+    // Reproduce the recorded counts, with synthetic values (the log has no per-node samples).
+    auto value = [&](unsigned id) { return frame == 785 || id <= 49 ? 1.f : id % 2 ? .4f : 0.f; };
+    auto evaluate = [&](CellKey, unsigned id) {
+        RefEvalOutcome result;
+        result.admitted.shapePtrs = {0x2000u + id};
+        if (id <= 5) result.admitted.shapePtrs.push_back(0x3000u + id);
+        if (!history[id].Ready(0x1000u + id, value(id), frame, result.admitted.shapePtrs)) {
+            result.status = RefEvalStatus::PendingFading;
+            return result;
+        }
+        result.status = RefEvalStatus::Admitted;
+        result.admitted.formId = id;
+        return result;
+    };
+    unsigned scans{};
+    auto scan = [&](const ActiveCellDesc& cell) {
+        ++scans;
+        CellScanResult out;
+        for (unsigned id = 1; id <= 85; ++id) {
+            auto result = evaluate(cell.key, id);
+            if (result.status == RefEvalStatus::Admitted) out.admitted.push_back(std::move(result.admitted));
+            else out.pendingFading.push_back(id);
+        }
+        return out;
+    };
+    auto enable = [&] {
+        index.SyncActiveCells(0x220A764Bu, 1, {}, {26, 40}, 5, {}, cells, {}, false,
+                              scan, evaluate, [](unsigned) { return std::optional<CellKey>{}; });
+    };
+    auto validate = [&] {
+        return index.RunValidityPass([&](CellKey, const CachedAdmittedRef& entry, CachedAdmittedRef&) {
+            return history[entry.formId].Ready(0x1000u + entry.formId, value(entry.formId), frame, entry.shapePtrs)
+                ? AdmittedValidity::ValidUnchanged : AdmittedValidity::EvictToPendingFading;
+        }, evaluate);
+    };
+    enable();
+    const auto original = index.Assemble();
+    REQUIRE(original.formIds.size() == 85);
+    REQUIRE(original.sortedShapePtrs.size() == 90);
+    for (auto reenable : {4087u, 4162u}) {
+        index.Clear();
+        history = {};
+        CHECK(index.Assemble().formIds.empty());
+        frame = reenable;
+        enable();
+        const auto after = index.Assemble();
+        CHECK(after.formIds.size() == 49);
+        CHECK(after.sortedShapePtrs.size() == 54);
+        CHECK(after.stats.refsFadingIn == 36);
+        frame += 60;
+        CHECK_FALSE(validate().snapshotChanged);
+    }
+    // The old absolute threshold remains stuck on the same input, even after 6,600 frames.
+    for (unsigned i = 0; i < 110; ++i) {
+        frame += 60;
+        unsigned oldCount{};
+        for (unsigned id = 1; id <= 85; ++id) oldCount += !(value(id) < .99f);
+        REQUIRE(oldCount == 49);
+        const auto pass = validate();
+        CHECK(pass.validityPromoted == (i == 0 ? 36u : 0u));
+        CHECK(pass.snapshotChanged == (i == 0));
+        CHECK(pass.validityEvicted == 0);
+    }
+    CHECK(index.Assemble().formIds == original.formIds);
+    CHECK(index.Assemble().sortedShapePtrs == original.sortedShapePtrs);
+    CHECK(scans == 3);
+}
+
+TEST_CASE("Turning back to a paused fade keeps the admitted copy until native is opaque",
+          "[active-cell][whitelist][pop-in][turn-back]") {
+    using namespace snan::skse::whitelist;
+    FadeStability fade;
+    const std::array<std::uintptr_t, 2> shapes{11, 12}, changed{11, 13};
+    CHECK_FALSE(fade.Ready(1, .2f, 0, shapes));
+    CHECK_FALSE(fade.Ready(1, .4f, 60, shapes));
+    CHECK_FALSE(fade.Ready(1, .4f, 120, shapes));
+    REQUIRE(fade.Ready(1, .4f, 180, shapes));
+    SECTION("the same eligible geometry resumes fading") {
+        CHECK(fade.Ready(1, .55f, 300, shapes));
+        CHECK(fade.Ready(1, .85f, 420, shapes));
+        CHECK(fade.Ready(1, .99f, 540, shapes));
+        CHECK_FALSE(fade.Ready(1, .5f, 660, shapes));
+    }
+    SECTION("replaced shape") {
+        CHECK_FALSE(fade.Ready(1, .4f, 300, changed));
+        CHECK_FALSE(fade.Ready(1, .55f, 420, changed));
+    }
+    SECTION("replaced root") { CHECK_FALSE(fade.Ready(2, .4f, 300, shapes)); }
+    SECTION("rewound frame") { CHECK_FALSE(fade.Ready(1, .4f, 1, shapes)); }
+    SECTION("lost eligibility") {
+        CHECK_FALSE(fade.Ready(1, -1.f, 300, shapes));
+        CHECK_FALSE(fade.Ready(1, .55f, 420, shapes));
+    }
+}
+
+TEST_CASE("Fade evidence belongs to one root and never advances on moving or invalid samples",
+          "[active-cell][whitelist][pop-in]") {
+    using namespace snan::skse::whitelist;
+    FadeStability fade;
+    const std::array<std::uintptr_t, 1> shapes{11};
+    auto ready = [&](std::uintptr_t root, float value, unsigned frame) {
+        return fade.Ready(root, value, frame, shapes);
+    };
+    for (unsigned i = 0; i < 40; ++i) CHECK_FALSE(ready(1, .01f * i, i * 60));
+    CHECK_FALSE(ready(1, .39f, 2400));
+    CHECK_FALSE(ready(2, .39f, 2460));
+    // Rendered frames behind a pause menu cannot count down a frozen fade.
+    for (int i = 0; i < 240; ++i) REQUIRE_FALSE(ready(2, .39f, 2460));
+    CHECK_FALSE(ready(2, .39f, 2520));
+    CHECK_FALSE(ready(2, .38999f, 2580));
+    CHECK_FALSE(ready(2, .38999f, 2640));
+    CHECK_FALSE(ready(2, .38f, 2700));
+    CHECK(ready(2, 1.f, 2701));
+    for (auto v : {-1.f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+        for (unsigned i = 0; i < 5; ++i) CHECK_FALSE(ready(2, v, 2800 + i * 60));
+    }
+    CHECK_FALSE(ready(0, 1.f, 3300));
+    CHECK_FALSE(fade.Ready(2, 1.f, 3300, {}));
+}
+
+TEST_CASE("IncrementalWhitelistIndex matches full rebuild across attach, detach, grid shifts, and ring changes",
+          "[active-cell][incremental]") {
+    using namespace snan::skse::whitelist;
+    using namespace snan::skse::early_suppress;
+
+    struct FakeRef {
+        std::uint32_t formId{};
+        std::uint32_t baseFormId{0x100u};
+        CellKey cell{};
+        bool eligible{true};
+        bool fading{false};
+        bool has3d{true};
+        bool skyRef{false};
+        std::array<float, 3> pos{};
+        std::array<float, 3> rot{};
+        float scale{1.0f};
+        std::uint8_t category{1u};
+        std::uintptr_t rootPtr{};
+        std::vector<std::uintptr_t> shapes;
+    };
+
+    // Synthetic 7x7 world (-3..+3) + skyCell with admitted, rejected, and duplicate exterior+sky refs.
+    std::map<CellKey, std::vector<FakeRef>> worldCells;
+    std::unordered_map<std::uint32_t, FakeRef*> refById;
+    auto makeCellFormId = [](int cx, int cy) -> std::uint32_t {
+        return 0x500000u + static_cast<std::uint32_t>((cx + 10) * 100 + (cy + 10));
+    };
+    std::uint32_t nextFormId = 0x10000u;
+    std::uintptr_t nextShapePtr = 0x100000u;
+    for (int cx = -3; cx <= 3; ++cx) {
+        for (int cy = -3; cy <= 3; ++cy) {
+            const CellKey key = CellKey::Exterior(cx, cy);
+            auto& list = worldCells[key];
+            for (int i = 0; i < 4; ++i) {
+                FakeRef r{};
+                r.formId = nextFormId++;
+                r.cell = key;
+                r.eligible = (i < 2); // 2 admitted + 2 rejected per cell
+                r.pos = {static_cast<float>(cx) * 4096.0f + 512.0f + static_cast<float>(i) * 10.0f,
+                         static_cast<float>(cy) * 4096.0f + 512.0f, 100.0f};
+                r.category = static_cast<std::uint8_t>((i % 3) + 1);
+                r.rootPtr = nextShapePtr;
+                r.shapes = {nextShapePtr + 0x10u, nextShapePtr + 0x20u};
+                nextShapePtr += 0x100u;
+                list.push_back(std::move(r));
+            }
+        }
+    }
+    // Add 4 skyCell large refs: 1 duplicate of exterior cell (1,1), 3 pure skyCell refs at various cells.
+    {
+        auto& skyList = worldCells[CellKey::Sky()];
+        FakeRef dup = worldCells[CellKey::Exterior(1, 1)][0];
+        dup.skyRef = true;
+        skyList.push_back(dup);
+        const std::array<std::pair<int, int>, 3> skyCoords{{{0, 0}, {1, 0}, {3, 0}}};
+        for (const auto& [cx, cy] : skyCoords) {
+            FakeRef r{};
+            r.formId = nextFormId++;
+            r.cell = CellKey::Sky();
+            r.skyRef = true;
+            r.eligible = true;
+            r.pos = {static_cast<float>(cx) * 4096.0f + 100.0f,
+                     static_cast<float>(cy) * 4096.0f + 100.0f, 200.0f};
+            r.category = 1u;
+            r.rootPtr = nextShapePtr;
+            r.shapes = {nextShapePtr + 0x10u};
+            nextShapePtr += 0x100u;
+            skyList.push_back(std::move(r));
+        }
+    }
+
+    auto rebuildLookup = [&]() {
+        refById.clear();
+        for (auto& [key, list] : worldCells) {
+            if (key.isSky) continue;
+            for (auto& r : list) refById[r.formId] = &r;
+        }
+        for (auto& r : worldCells[CellKey::Sky()]) {
+            refById.try_emplace(r.formId, &r);
+        }
+    };
+    rebuildLookup();
+
+    auto buildActiveDescs = [&](std::pair<int, int> center, const Options& opts) {
+        std::vector<ActiveCellDesc> descs;
+        for (int dx = -2; dx <= 2; ++dx) {
+            for (int dy = -2; dy <= 2; ++dy) {
+                const int radius = std::max(std::abs(dx), std::abs(dy));
+                if (radius < static_cast<int>(opts.minRing)) continue;
+                const int cx = center.first + dx;
+                const int cy = center.second + dy;
+                const CellKey key = CellKey::Exterior(cx, cy);
+                const std::uint32_t cfid = makeCellFormId(cx, cy);
+                const std::uint8_t zone = radius == 0 ? 0u : (radius == 1 ? 1u : 2u);
+                descs.push_back({key, cfid, static_cast<std::uintptr_t>(cfid) * 0x10u, zone});
+            }
+        }
+        descs.push_back({CellKey::Sky(), 0x0D74u, 0x0D740u, 3u});
+        return descs;
+    };
+
+    auto makeScanFn = [&](std::pair<int, int> center, const Options& opts,
+                          std::span<const std::uint32_t> spins) {
+        return [&, center, opts, spins](const ActiveCellDesc& desc) -> CellScanResult {
+            CellScanResult res{};
+            const auto it = worldCells.find(desc.key);
+            if (it == worldCells.end()) return res;
+            for (const auto& r : it->second) {
+                if (desc.key.isSky) {
+                    const int cx = static_cast<int>(std::floor(r.pos[0] / 4096.0f));
+                    const int cy = static_cast<int>(std::floor(r.pos[1] / 4096.0f));
+                    const int radius = std::max(std::abs(cx - center.first), std::abs(cy - center.second));
+                    if (radius < static_cast<int>(opts.minRing) || radius > 3) continue;
+                }
+                ++res.refsScanned;
+                if (!desc.key.isSky) res.allSeenForms.push_back(r.formId);
+                if (!r.eligible) continue;
+                if (std::binary_search(spins.begin(), spins.end(), r.formId)) continue;
+                if (r.fading) {
+                    res.pendingFading.push_back(r.formId);
+                    continue;
+                }
+                if (!r.has3d) {
+                    res.pendingNo3d.push_back(r.formId);
+                    continue;
+                }
+                CachedAdmittedRef c{};
+                c.formId = r.formId;
+                c.baseFormId = r.baseFormId;
+                c.pos = r.pos;
+                c.rot = r.rot;
+                c.scale = r.scale;
+                c.category = r.category;
+                c.rootPtr = r.rootPtr;
+                c.shapePtrs = r.shapes;
+                res.admitted.push_back(std::move(c));
+            }
+            return res;
+        };
+    };
+
+    auto makeEvalSingleFn = [&](std::pair<int, int> center, const Options& opts,
+                                std::span<const std::uint32_t> spins) {
+        return [&, center, opts, spins](CellKey key, std::uint32_t formId) -> RefEvalOutcome {
+            RefEvalOutcome out{};
+            const auto it = refById.find(formId);
+            if (it == refById.end() || !it->second) {
+                out.permanentlyDeleted = true;
+                return out;
+            }
+            const auto& r = *it->second;
+            if (key.isSky) {
+                const int cx = static_cast<int>(std::floor(r.pos[0] / 4096.0f));
+                const int cy = static_cast<int>(std::floor(r.pos[1] / 4096.0f));
+                const int radius = std::max(std::abs(cx - center.first), std::abs(cy - center.second));
+                if (radius < static_cast<int>(opts.minRing) || radius > 3) return out;
+            }
+            if (!r.eligible || std::binary_search(spins.begin(), spins.end(), r.formId)) return out;
+            if (r.fading) {
+                out.status = RefEvalStatus::PendingFading;
+                return out;
+            }
+            if (!r.has3d) {
+                out.status = RefEvalStatus::PendingNo3d;
+                return out;
+            }
+            out.status = RefEvalStatus::Admitted;
+            out.admitted.formId = r.formId;
+            out.admitted.baseFormId = r.baseFormId;
+            out.admitted.pos = r.pos;
+            out.admitted.rot = r.rot;
+            out.admitted.scale = r.scale;
+            out.admitted.category = r.category;
+            out.admitted.rootPtr = r.rootPtr;
+            out.admitted.shapePtrs = r.shapes;
+            return out;
+        };
+    };
+
+    auto resolveBucket = [&](std::uint32_t formId) -> std::optional<CellKey> {
+        const auto it = refById.find(formId);
+        if (it == refById.end() || !it->second) return std::nullopt;
+        return it->second->cell;
+    };
+
+    // Independent flat single-pass oracle mirroring whitelist::Build() verbatim (global seenForms BEFORE eval,
+    // exterior cells scanned first, skyCell scanned last) — does NOT use IncrementalWhitelistIndex!
+    auto runFlatBuildOracle = [&](const Options& opts, std::pair<int, int> center, int largeRefMaxR,
+                                  std::span<const std::uint32_t> spins) -> AssembledSnapshot {
+        AssembledSnapshot ref{};
+        std::unordered_set<std::uint32_t> seenForms;
+        std::unordered_set<std::uintptr_t> seenShapes;
+        const auto descs = buildActiveDescs(center, opts);
+        for (const auto& desc : descs) {
+            const auto it = worldCells.find(desc.key);
+            if (it == worldCells.end()) continue;
+            for (const auto& r : it->second) {
+                if (desc.key.isSky) {
+                    const int cx = static_cast<int>(std::floor(r.pos[0] / 4096.0f));
+                    const int cy = static_cast<int>(std::floor(r.pos[1] / 4096.0f));
+                    const int radius = std::max(std::abs(cx - center.first), std::abs(cy - center.second));
+                    if (radius < static_cast<int>(opts.minRing) || radius > largeRefMaxR) continue;
+                }
+                if (!r.formId || !seenForms.insert(r.formId).second) continue;
+                if (!r.eligible || std::binary_search(spins.begin(), spins.end(), r.formId)) continue;
+                if (r.fading) {
+                    ++ref.stats.refsFadingIn;
+                    continue;
+                }
+                if (!r.has3d) {
+                    ++ref.stats.refsPendingNo3d;
+                    continue;
+                }
+                std::uint32_t added = 0u;
+                for (const std::uintptr_t p : r.shapes) {
+                    if (p != 0u && seenShapes.insert(p).second) {
+                        ref.sortedShapePtrs.push_back(p);
+                        ++added;
+                    }
+                }
+                if (added == 0u) continue;
+                ref.formIds.push_back(r.formId);
+                ++ref.stats.refsAdmitted;
+                if (desc.zone == 3u) ++ref.stats.skyRefsAdmitted;
+                ref.stats.shapesAdmitted += added;
+                ++ref.stats.refsByCat[r.category];
+                ++ref.stats.refsByZone[desc.zone];
+            }
+        }
+        std::sort(ref.formIds.begin(), ref.formIds.end());
+        std::sort(ref.sortedShapePtrs.begin(), ref.sortedShapePtrs.end());
+        return ref;
+    };
+
+    auto assertEquivalentToFull = [&](const IncrementalWhitelistIndex& inc, std::uint32_t,
+                                      std::uint64_t, const Options& opts, std::pair<int, int> center,
+                                      std::span<const std::uint32_t> spins, int largeRefMaxR = 3) {
+        const auto a = inc.Assemble();
+        const auto b = runFlatBuildOracle(opts, center, largeRefMaxR, spins);
+        CHECK(a.formIds == b.formIds);
+        CHECK(a.sortedShapePtrs == b.sortedShapePtrs);
+        CHECK(a.stats.refsAdmitted == b.stats.refsAdmitted);
+        CHECK(a.stats.skyRefsAdmitted == b.stats.skyRefsAdmitted);
+        CHECK(a.stats.shapesAdmitted == b.stats.shapesAdmitted);
+        CHECK(a.stats.refsFadingIn == b.stats.refsFadingIn);
+        CHECK(a.stats.refsPendingNo3d == b.stats.refsPendingNo3d);
+        CHECK(a.stats.refsByCat == b.stats.refsByCat);
+        CHECK(a.stats.refsByZone == b.stats.refsByZone);
+
+        // Published EarlySuppressTable snapshots are also identical.
+        EarlySuppressTable tblInc, tblFull;
+        const int camTag = 1;
+        tblInc.PublishSnapshot(a.sortedShapePtrs);
+        tblInc.ArmCamera(&camTag, true);
+        tblFull.PublishSnapshot(b.sortedShapePtrs);
+        tblFull.ArmCamera(&camTag, true);
+        for (const std::uintptr_t ptr : b.sortedShapePtrs) {
+            const void* p = reinterpret_cast<const void*>(ptr);
+            CHECK(tblInc.ShouldSuppress(p, &camTag, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false) ==
+                  tblFull.ShouldSuppress(p, &camTag, -1, false, -1.77f, 1.77f, 1.0f, -1.0f, false));
+        }
+    };
+
+    IncrementalWhitelistIndex inc;
+    Options opts{};
+    opts.minRing = 1u;
+    const std::vector<std::uint32_t> noSpins;
+
+    // 1. Cold full build at (0,0), minRing=1 -> 24 exterior + 1 sky = 25 buckets.
+    {
+        const auto descs = buildActiveDescs({0, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {0, 0}, 3, noSpins, descs, {}, false,
+                                             makeScanFn({0, 0}, opts, noSpins),
+                                             makeEvalSingleFn({0, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Full);
+        CHECK(rep.cellsScanned == 25u);
+        CHECK(rep.cellsReused == 0u);
+        CHECK(rep.snapshotChanged);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {0, 0}, noSpins);
+    }
+
+    // 2. Steady-state incremental sync with no events reuses all 25 cells (0 scanned).
+    {
+        const auto descs = buildActiveDescs({0, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {0, 0}, 3, noSpins, descs, {}, false,
+                                             makeScanFn({0, 0}, opts, noSpins),
+                                             makeEvalSingleFn({0, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Incremental);
+        CHECK(rep.cellsScanned == 0u);
+        CHECK(rep.cellsReused == 25u);
+        CHECK(rep.cellsEvicted == 0u);
+        CHECK_FALSE(rep.snapshotChanged);
+    }
+
+    // 3. Walk 1 cell East: (0,0) -> (1,0) with realistic H1 cell-crossing event storm (~200 refs/cell * 10 cells * 2 events = 4,000 events).
+    //    Queue must NOT overflow, must deduplicate by formId, and Sync MUST stay UpdateMode::Incremental!
+    {
+        DirtyEventQueue q;
+        for (std::uint32_t i = 0u; i < 2000u; ++i) {
+            const std::uint32_t fid = 0x800000u + i;
+            // Simulate both TESObjectLoadedEvent and TESCellAttachDetachEvent for every ref across 10 cells.
+            q.MarkRefEvent(fid, (i & 1u) != 0u);
+            q.MarkRefEvent(fid, (i & 1u) != 0u);
+        }
+        CHECK_FALSE(q.HasImmediateFullRebuild());
+        CHECK_FALSE(q.HasOverflowRescan());
+        const auto stormBatch = q.Drain();
+        CHECK_FALSE(stormBatch.immediateFullRebuild);
+        CHECK_FALSE(stormBatch.overflowRescanCells);
+        CHECK(stormBatch.refEvents.size() == 2000u);
+
+        const auto descs = buildActiveDescs({1, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, stormBatch, false,
+                                             makeScanFn({1, 0}, opts, noSpins),
+                                             makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Incremental);
+        CHECK(rep.cellsEvicted == 6u);
+        CHECK(rep.cellsScanned == 7u);
+        CHECK(rep.cellsReused == 18u);
+        CHECK(rep.snapshotChanged);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+    }
+
+    // 3b. M1 regression: Sky-to-exterior re-parenting where exterior copy is PendingFading (new 3D) or Rejected.
+    //     Sky's stale admitted copy MUST be purged and never shadow the exterior bucket!
+    {
+        // Pick the pure Sky large ref at (3, 0) (which is currently admitted in Sky at center=(1,0), radius=2).
+        auto& skyList = worldCells[CellKey::Sky()];
+        FakeRef skyOnly = skyList.back(); // at (3, 0)
+        REQUIRE(skyOnly.skyRef);
+        const auto beforeSnap = inc.Assemble();
+        REQUIRE(std::binary_search(beforeSnap.formIds.begin(), beforeSnap.formIds.end(), skyOnly.formId));
+        const std::uintptr_t oldSkyShape = skyOnly.shapes[0];
+        REQUIRE(std::binary_search(beforeSnap.sortedShapePtrs.begin(), beforeSnap.sortedShapePtrs.end(), oldSkyShape));
+
+        // Now cell (3, 0) attaches (or re-parents) that ref as PendingFading with new 3D!
+        FakeRef reparented = skyOnly;
+        reparented.cell = CellKey::Exterior(3, 0);
+        reparented.skyRef = false;
+        reparented.fading = true;
+        reparented.rootPtr = nextShapePtr;
+        reparented.shapes = {nextShapePtr + 0x10u};
+        nextShapePtr += 0x100u;
+        worldCells[CellKey::Exterior(3, 0)].push_back(reparented);
+        rebuildLookup();
+
+        // Fire BOTH cell-dirty on (3,0) AND attach event for reparented.formId in the same batch.
+        DirtyEventQueue q;
+        q.MarkCellDirty(makeCellFormId(3, 0));
+        q.MarkRefEvent(reparented.formId, true);
+        const auto descs = buildActiveDescs({1, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                                             makeScanFn({1, 0}, opts, noSpins),
+                                             makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Incremental);
+        CHECK(rep.cellsScanned == 1u); // ONLY cell (3,0) scanned (Sky NOT rescanned, yet purged!)
+        const auto afterSnap = inc.Assemble();
+        CHECK_FALSE(std::binary_search(afterSnap.formIds.begin(), afterSnap.formIds.end(), reparented.formId));
+        CHECK_FALSE(std::binary_search(afterSnap.sortedShapePtrs.begin(), afterSnap.sortedShapePtrs.end(), oldSkyShape));
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // Also test Sky-to-exterior re-parent where exterior copy is Rejected (eligible=false) via single-ref attach only!
+        worldCells[CellKey::Exterior(3, 0)].back().fading = false;
+        worldCells[CellKey::Exterior(3, 0)].back().eligible = false;
+        q.MarkRefEvent(reparented.formId, true);
+        inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                            makeScanFn({1, 0}, opts, noSpins),
+                            makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+    }
+
+    // 4. DirtyEventQueue: single cell dirty scans ONLY that 1 cell; detach of rejected ref is O(1) no-op;
+    //    detach/attach of admitted ref updates in O(1) with 0 cell scans!
+    {
+        DirtyEventQueue q;
+        const CellKey cell21 = CellKey::Exterior(2, 1);
+        FakeRef added{};
+        added.formId = nextFormId++;
+        added.cell = cell21;
+        added.eligible = true;
+        added.pos = {2.0f * 4096.0f + 700.0f, 1.0f * 4096.0f + 700.0f, 120.0f};
+        added.category = 2u;
+        added.rootPtr = nextShapePtr;
+        added.shapes = {nextShapePtr + 0x10u};
+        nextShapePtr += 0x100u;
+        worldCells[cell21].push_back(added);
+        rebuildLookup();
+
+        q.MarkCellDirty(makeCellFormId(2, 1));
+        const auto batch = q.Drain();
+        const auto descs = buildActiveDescs({1, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, batch, false,
+                                             makeScanFn({1, 0}, opts, noSpins),
+                                             makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Incremental);
+        CHECK(rep.cellsScanned == 1u);
+        CHECK(rep.cellsReused == 24u);
+        CHECK(rep.snapshotChanged);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // Detach a rejected ref -> 0 cells scanned, 0 ref events processed, snapshot unchanged.
+        const std::uint32_t rejectedId = worldCells[CellKey::Exterior(2, 0)][3].formId;
+        q.MarkRefEvent(rejectedId, false);
+        const auto repRej = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                                                makeScanFn({1, 0}, opts, noSpins),
+                                                makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repRej.cellsScanned == 0u);
+        CHECK(repRej.singleRefEvents == 0u);
+        CHECK_FALSE(repRej.snapshotChanged);
+
+        // Detach an admitted ref's 3D -> 0 cells scanned, 1 single-ref eviction to PendingNo3d, matches flat Build().
+        auto& victim = worldCells[CellKey::Exterior(2, 0)][0];
+        victim.has3d = false;
+        q.MarkRefEvent(victim.formId, false);
+        CHECK(q.TouchesPublished(inc.Assemble().formIds));
+        const auto repDet = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                                                makeScanFn({1, 0}, opts, noSpins),
+                                                makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repDet.cellsScanned == 0u);
+        CHECK(repDet.singleRefEvents == 1u);
+        CHECK(repDet.snapshotChanged);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // Cell-detach and object-unload can arrive in separate batches. Do not
+        // discard the pending retry if the second notification has no new 3D.
+        q.MarkRefEvent(victim.formId, false);
+        CHECK_FALSE(q.TouchesPublished(inc.Assemble().formIds));
+        inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                            makeScanFn({1, 0}, opts, noSpins),
+                            makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(inc.TracksForm(victim.formId));
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // Re-attach that ref's 3D -> 0 cells scanned, 1 single-ref admit, matches flat Build().
+        victim.has3d = true;
+        q.MarkRefEvent(victim.formId, true);
+        const auto repAtt = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, q.Drain(), false,
+                                                makeScanFn({1, 0}, opts, noSpins),
+                                                makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repAtt.cellsScanned == 0u);
+        CHECK(repAtt.singleRefEvents == 1u);
+        CHECK(repAtt.snapshotChanged);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+    }
+
+    // 5. H1 overflow degrades to debounced overflowRescanCells (NOT immediateFullRebuild!),
+    //    and M2 topology mismatch + deferred dirty cell IDs catch late-ready cells even when Sky exists.
+    {
+        DirtyEventQueue q;
+        for (std::uint32_t i = 1u; i <= DirtyEventQueue::kMaxQueuedRefEvents + 10u; ++i) {
+            q.MarkRefEvent(0x900000u + i, true);
+        }
+        CHECK(q.HasOverflowRescan());
+        CHECK_FALSE(q.HasImmediateFullRebuild());
+        const auto batch = q.Drain();
+        CHECK(batch.overflowRescanCells);
+        CHECK_FALSE(batch.immediateFullRebuild);
+        CHECK_FALSE(q.HasPending());
+
+        const auto descs = buildActiveDescs({1, 0}, opts);
+        const auto rep = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, batch, false,
+                                             makeScanFn({1, 0}, opts, noSpins),
+                                             makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(rep.mode == UpdateMode::Incremental);
+        CHECK(rep.cellsScanned == 25u);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // M2 + LOW 2 + LOW 5: Topology readiness, genuine deferred dirty-cell retention, notReady handling,
+        // and pendingOverflowed single-bucket rescan (even when Sky bucket already exists).
+        IncrementalWhitelistIndex lateIdx;
+        const std::array<ActiveCellDesc, 1> skyOnlyDesc{{{CellKey::Sky(), 0x0D74u, 0x0D740u, 3u}}};
+        // Step A: Initialize lateIdx FIRST so the next sync takes the incremental path (not full-rebuild clear!).
+        const auto repInitLate = lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, skyOnlyDesc, {}, false,
+                                                         makeScanFn({1, 0}, opts, noSpins),
+                                                         makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repInitLate.mode == UpdateMode::Full);
+        CHECK(lateIdx.BucketCount() == 1u); // Sky exists, so BucketCount() != 0!
+
+        // Step B: Incremental sync receives MarkCellDirty for unready cell (2,0) -> retained in deferredDirtyCellIds_!
+        DirtyEventQueue lateQ;
+        lateQ.MarkCellDirty(makeCellFormId(2, 0));
+        const auto repDefer = lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, skyOnlyDesc, lateQ.Drain(), false,
+                                                      makeScanFn({1, 0}, opts, noSpins),
+                                                      makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repDefer.mode == UpdateMode::Incremental);
+        CHECK(repDefer.cellsScanned == 0u);
+        CHECK_FALSE(lateIdx.HasActiveCellMismatch(skyOnlyDesc));
+
+        // Step C (LOW 5): If cell (2,0) loses readiness mid-scan (notReady=true), it is NOT cached as empty!
+        const ActiveCellDesc desc20{CellKey::Exterior(2, 0), makeCellFormId(2, 0),
+                                    static_cast<std::uintptr_t>(makeCellFormId(2, 0)) * 0x10u, 1u};
+        const std::array<ActiveCellDesc, 2> skyPlus20{desc20, skyOnlyDesc[0]};
+        CHECK(lateIdx.HasActiveCellMismatch(skyPlus20));
+        auto notReadyScan = [&](const ActiveCellDesc& d) -> CellScanResult {
+            if (d.key == CellKey::Exterior(2, 0)) {
+                CellScanResult nr{};
+                nr.notReady = true;
+                return nr;
+            }
+            return makeScanFn({1, 0}, opts, noSpins)(d);
+        };
+        lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, skyPlus20, {}, false,
+                                notReadyScan, makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK_FALSE(lateIdx.HasBucket(CellKey::Exterior(2, 0)));
+        CHECK(lateIdx.HasActiveCellMismatch(skyPlus20));
+
+        // Step D: Now all exterior cells finish refsFullyLoaded with ZERO further events -> scanned incrementally!
+        CHECK(lateIdx.HasActiveCellMismatch(descs));
+        const auto repLate = lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, {}, false,
+                                                     makeScanFn({1, 0}, opts, noSpins),
+                                                     makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repLate.mode == UpdateMode::Incremental);
+        CHECK(repLate.cellsReused == 1u); // Sky reused, only newly-ready exterior cells scanned!
+        CHECK(repLate.cellsScanned == 24u);
+        CHECK_FALSE(lateIdx.HasActiveCellMismatch(descs));
+        assertEquivalentToFull(lateIdx, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // Step E (M2 pendingOverflowed): A bucket that hits pendingNo3d overflow flags HasActiveCellMismatch and
+        // rescans ONLY that 1 overflowed bucket on the next incremental Sync!
+        auto overflowScanOnce = [&](const ActiveCellDesc& d) -> CellScanResult {
+            auto r = makeScanFn({1, 0}, opts, noSpins)(d);
+            if (d.key == CellKey::Exterior(2, 0)) r.pendingOverflowed = true;
+            return r;
+        };
+        DirtyEventQueue ovQ;
+        ovQ.MarkCellDirty(makeCellFormId(2, 0));
+        lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, ovQ.Drain(), false,
+                                overflowScanOnce, makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(lateIdx.HasOverflowedPendingBucket());
+        CHECK(lateIdx.HasActiveCellMismatch(descs));
+        const auto repOvRecover = lateIdx.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descs, {}, false,
+                                                          makeScanFn({1, 0}, opts, noSpins),
+                                                          makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repOvRecover.mode == UpdateMode::Incremental);
+        CHECK(repOvRecover.cellsScanned == 1u);
+        CHECK(repOvRecover.cellsReused == 24u);
+        CHECK_FALSE(lateIdx.HasOverflowedPendingBucket());
+        CHECK_FALSE(lateIdx.HasActiveCellMismatch(descs));
+
+        // Step F (M-1 ErrorBackoff): survives ClearActiveCellWhitelist() zeroing cached world/sceneGen,
+        // skips retries for kErrorBackoffFrames on the same (worldId, sceneGen, opts), and resets on any change.
+        ErrorBackoff backoff{};
+        CHECK_FALSE(backoff.ShouldSkip(100u, 0x3Cu, 7u, opts));
+        backoff.Arm(100u, 0x3Cu, 7u, opts);
+        CHECK(backoff.ShouldSkip(100u, 0x3Cu, 7u, opts));
+        CHECK(backoff.ShouldSkip(100u + kErrorBackoffFrames - 1u, 0x3Cu, 7u, opts));
+        CHECK_FALSE(backoff.ShouldSkip(100u + kErrorBackoffFrames, 0x3Cu, 7u, opts));
+        CHECK_FALSE(backoff.ShouldSkip(110u, 0x40u, 7u, opts));  // world change breaks backoff
+        CHECK_FALSE(backoff.ShouldSkip(110u, 0x3Cu, 8u, opts));  // sceneGen change breaks backoff
+        Options optsDiff = opts;
+        optsDiff.minRing = 0u;
+        CHECK_FALSE(backoff.ShouldSkip(110u, 0x3Cu, 7u, optsDiff)); // opts change breaks backoff
+        backoff.Clear();
+        CHECK_FALSE(backoff.ShouldSkip(110u, 0x3Cu, 7u, opts));
+
+        // MinRing 1 -> 0 triggers clean Full rebuild including center cell (1,0).
+        opts.minRing = 0u;
+        const auto descsR0 = buildActiveDescs({1, 0}, opts);
+        const auto repR0 = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 3, noSpins, descsR0, {}, false,
+                                               makeScanFn({1, 0}, opts, noSpins),
+                                               makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repR0.mode == UpdateMode::Full);
+        CHECK(repR0.cellsScanned == 26u); // all 25 exterior + 1 sky
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, noSpins);
+
+        // LargeRefMaxRadius change (L3) triggers clean Full rebuild.
+        const auto repRad = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 5, noSpins, descsR0, {}, false,
+                                                makeScanFn({1, 0}, opts, noSpins),
+                                                makeEvalSingleFn({1, 0}, opts, noSpins), resolveBucket);
+        CHECK(repRad.mode == UpdateMode::Full);
+
+        // Spin exclusion change triggers clean Full rebuild.
+        const std::vector<std::uint32_t> spins{worldCells[CellKey::Exterior(1, 0)][0].formId};
+        const auto repSpin = inc.SyncActiveCells(0x3Cu, 1u, opts, {1, 0}, 5, spins, descsR0, {}, false,
+                                                 makeScanFn({1, 0}, opts, spins),
+                                                 makeEvalSingleFn({1, 0}, opts, spins), resolveBucket);
+        CHECK(repSpin.mode == UpdateMode::Full);
+        assertEquivalentToFull(inc, 0x3Cu, 1u, opts, {1, 0}, spins);
+    }
+}
+
+TEST_CASE("IncrementalWhitelistIndex validity pass catches script disable, move, enable-parent, and fade-in within <= 180 frames without touching rejected refs",
+          "[active-cell][incremental]") {
+    using namespace snan::skse::whitelist;
+
+    struct SimRef {
+        std::uint32_t formId{};
+        std::uint32_t baseFormId{0x200u};
+        bool rejectedStatic{false}; // represents the ~5,000 rejected refs in active cells
+        bool disabled{false};
+        bool hasEnableParent{false};
+        bool fading{false};
+        bool has3d{true};
+        std::array<float, 3> pos{100.0f, 200.0f, 50.0f};
+        std::array<float, 3> rot{0.0f, 0.0f, 0.0f};
+        float scale{1.0f};
+        std::uintptr_t rootPtr{};
+        std::vector<std::uintptr_t> shapes;
+    };
+
+    std::unordered_map<std::uint32_t, SimRef> simRefs;
+    std::map<CellKey, std::vector<std::uint32_t>> cellRefIds;
+    std::vector<ActiveCellDesc> descs;
+
+    std::uint32_t nextId = 0x20000u;
+    std::uintptr_t nextPtr = 0x500000u;
+    std::vector<std::uint32_t> admittedIds;
+    std::uint32_t fadingId = 0u, no3dId = 0u;
+
+    for (int cx = -2; cx <= 2; ++cx) {
+        for (int cy = -2; cy <= 2; ++cy) {
+            const int radius = std::max(std::abs(cx), std::abs(cy));
+            if (radius == 0) continue;
+            const CellKey key = CellKey::Exterior(cx, cy);
+            const std::uint32_t cfid = 0x700000u + static_cast<std::uint32_t>((cx + 5) * 10 + (cy + 5));
+            descs.push_back({key, cfid, static_cast<std::uintptr_t>(cfid) * 0x10u,
+                             static_cast<std::uint8_t>(radius == 1 ? 1u : 2u)});
+            auto& ids = cellRefIds[key];
+
+            // 2 admitted refs per cell (48 total) + 200 rejected refs per cell (4,800 total!).
+            for (int i = 0; i < 2; ++i) {
+                SimRef r{};
+                r.formId = nextId++;
+                r.rootPtr = nextPtr;
+                r.shapes = {nextPtr + 0x10u};
+                nextPtr += 0x100u;
+                admittedIds.push_back(r.formId);
+                ids.push_back(r.formId);
+                simRefs.emplace(r.formId, std::move(r));
+            }
+            for (int i = 0; i < 200; ++i) {
+                SimRef r{};
+                r.formId = nextId++;
+                r.rejectedStatic = true;
+                ids.push_back(r.formId);
+                simRefs.emplace(r.formId, std::move(r));
+            }
+        }
+    }
+    // Add 1 pending fading ref and 1 pending no-3D ref in cell (1, 1).
+    {
+        SimRef rf{};
+        rf.formId = nextId++;
+        rf.fading = true;
+        rf.rootPtr = nextPtr;
+        rf.shapes = {nextPtr + 0x10u};
+        nextPtr += 0x100u;
+        fadingId = rf.formId;
+        cellRefIds[CellKey::Exterior(1, 1)].push_back(fadingId);
+        simRefs.emplace(fadingId, std::move(rf));
+
+        SimRef rn{};
+        rn.formId = nextId++;
+        rn.has3d = false;
+        rn.rootPtr = nextPtr;
+        rn.shapes = {nextPtr + 0x10u};
+        nextPtr += 0x100u;
+        no3dId = rn.formId;
+        cellRefIds[CellKey::Exterior(1, 1)].push_back(no3dId);
+        simRefs.emplace(no3dId, std::move(rn));
+    }
+
+    IncrementalWhitelistIndex inc;
+    Options opts{};
+    opts.minRing = 1u;
+    const std::vector<std::uint32_t> noSpins;
+
+    auto scanCell = [&](const ActiveCellDesc& desc) -> CellScanResult {
+        CellScanResult res{};
+        for (const std::uint32_t id : cellRefIds[desc.key]) {
+            const auto& r = simRefs.at(id);
+            ++res.refsScanned;
+            if (r.rejectedStatic || r.disabled || r.hasEnableParent) continue;
+            if (!r.has3d) {
+                res.pendingNo3d.push_back(id);
+                continue;
+            }
+            if (r.fading) {
+                res.pendingFading.push_back(id);
+                continue;
+            }
+            CachedAdmittedRef c{};
+            c.formId = r.formId;
+            c.baseFormId = r.baseFormId;
+            c.pos = r.pos;
+            c.rot = r.rot;
+            c.scale = r.scale;
+            c.category = 1u;
+            c.rootPtr = r.rootPtr;
+            c.shapePtrs = r.shapes;
+            res.admitted.push_back(std::move(c));
+        }
+        return res;
+    };
+    auto unusedEval = [](CellKey, std::uint32_t) -> RefEvalOutcome { return {}; };
+    auto unusedResolve = [](std::uint32_t) -> std::optional<CellKey> { return std::nullopt; };
+
+    // Initial build: 48 admitted, 1 fading, 1 no-3D, 4,800 rejected.
+    inc.SyncActiveCells(0x3Cu, 1u, opts, {0, 0}, 3, noSpins, descs, {}, false,
+                        scanCell, unusedEval, unusedResolve);
+    const auto initSnap = inc.Assemble();
+    REQUIRE(initSnap.stats.refsAdmitted == 48u);
+    REQUIRE(initSnap.stats.refsFadingIn == 1u);
+    REQUIRE(initSnap.stats.refsPendingNo3d == 1u);
+
+    // Simulate script mutations with ZERO SKSE cell/object events:
+    const std::uint32_t disabledVictim = admittedIds[0];
+    const std::uint32_t movedVictim = admittedIds[1];
+    const std::uint32_t enableParentVictim = admittedIds[2];
+    const std::uint32_t swappedShapesRef = admittedIds[3];
+    simRefs.at(disabledVictim).disabled = true;
+    simRefs.at(movedVictim).pos[0] += 32.0f; // script MoveTo/SetPosition
+    simRefs.at(enableParentVictim).hasEnableParent = true;
+    simRefs.at(swappedShapesRef).rootPtr = nextPtr;
+    simRefs.at(swappedShapesRef).shapes = {nextPtr + 0x40u};
+    nextPtr += 0x100u;
+    simRefs.at(fadingId).fading = false;
+    simRefs.at(no3dId).has3d = true;
+
+    std::uint32_t rejectedRefsTouched = 0u;
+    auto validateAdmitted = [&](CellKey, const CachedAdmittedRef& entry,
+                                CachedAdmittedRef& outUpdated) -> AdmittedValidity {
+        const auto& r = simRefs.at(entry.formId);
+        if (r.rejectedStatic) ++rejectedRefsTouched;
+        if (r.hasEnableParent) return AdmittedValidity::EvictPermanent;
+        if (r.disabled || !r.has3d) return AdmittedValidity::EvictToPendingNo3d;
+        if (!TransformMatches(entry, r.pos, r.rot, r.scale)) return AdmittedValidity::EvictToPendingNo3d;
+        if (r.fading) return AdmittedValidity::EvictToPendingFading;
+        if (r.rootPtr != entry.rootPtr || r.shapes != entry.shapePtrs) {
+            outUpdated = entry;
+            outUpdated.rootPtr = r.rootPtr;
+            outUpdated.shapePtrs = r.shapes;
+            return AdmittedValidity::ValidShapesUpdated;
+        }
+        return AdmittedValidity::ValidUnchanged;
+    };
+    auto evalPending = [&](CellKey, std::uint32_t formId) -> RefEvalOutcome {
+        const auto& r = simRefs.at(formId);
+        if (r.rejectedStatic) ++rejectedRefsTouched;
+        RefEvalOutcome out{};
+        if (r.hasEnableParent) return out;
+        if (r.disabled || !r.has3d) {
+            out.status = RefEvalStatus::PendingNo3d;
+            return out;
+        }
+        if (r.fading) {
+            out.status = RefEvalStatus::PendingFading;
+            return out;
+        }
+        // The original placement must stay hidden until a script restores the transform.
+        if (std::abs(r.pos[0] - 100.0f) > 0.05f) {
+            out.status = CookedRejection(snan::viewer::CookedMatchStatus::TransformMismatch);
+            return out;
+        }
+        out.status = RefEvalStatus::Admitted;
+        out.admitted.formId = r.formId;
+        out.admitted.baseFormId = r.baseFormId;
+        out.admitted.pos = r.pos;
+        out.admitted.rot = r.rot;
+        out.admitted.scale = r.scale;
+        out.admitted.category = 1u;
+        out.admitted.rootPtr = r.rootPtr;
+        out.admitted.shapePtrs = r.shapes;
+        return out;
+    };
+
+    // Frame cadence check: must trigger within <= 180 frames!
+    const std::uint64_t interval1 = ValidityPassIntervalFrames(initSnap.stats.refsFadingIn, false);
+    REQUIRE(interval1 <= 180u);
+    const auto rep1 = inc.RunValidityPass(validateAdmitted, evalPending);
+    CHECK(rep1.mode == UpdateMode::ValidityOnly);
+    CHECK(rep1.snapshotChanged);
+    CHECK(rejectedRefsTouched == 0u); // NEVER touched any of the 4,800 rejected refs!
+    CHECK(rep1.validityCheckedAdmitted == 48u);
+    CHECK(rep1.validityCheckedPending == 2u); // freshly evicted refs were NOT redundantly re-probed in same pass!
+    CHECK(rep1.validityEvicted == 3u);
+    CHECK(rep1.validityUpdatedShapes == 1u);
+    CHECK(rep1.validityPromoted == 2u);
+
+    const auto snap1 = inc.Assemble();
+    CHECK(snap1.stats.refsAdmitted == 47u); // 48 - 3 + 2
+    CHECK(snap1.stats.refsFadingIn == 0u);
+    CHECK_FALSE(std::binary_search(snap1.formIds.begin(), snap1.formIds.end(), disabledVictim));
+    CHECK_FALSE(std::binary_search(snap1.formIds.begin(), snap1.formIds.end(), movedVictim));
+    CHECK_FALSE(std::binary_search(snap1.formIds.begin(), snap1.formIds.end(), enableParentVictim));
+    CHECK(std::binary_search(snap1.formIds.begin(), snap1.formIds.end(), fadingId));
+    CHECK(std::binary_search(snap1.formIds.begin(), snap1.formIds.end(), no3dId));
+    CHECK(std::binary_search(snap1.sortedShapePtrs.begin(), snap1.sortedShapePtrs.end(),
+                             simRefs.at(swappedShapesRef).shapes[0]));
+
+    // Next validity pass (still <= 180 frames at steady state): script re-enables disabledVictim -> promotes back,
+    // while movedVictim still fails cooked match, with 0 rejected refs touched.
+    const std::uint64_t interval2 = ValidityPassIntervalFrames(snap1.stats.refsFadingIn, false);
+    REQUIRE(interval2 <= 180u);
+    simRefs.at(disabledVictim).disabled = false;
+    const auto rep2 = inc.RunValidityPass(validateAdmitted, evalPending);
+    CHECK(rejectedRefsTouched == 0u);
+    CHECK(rep2.validityEvicted == 0u);
+    CHECK(rep2.validityPromoted == 1u);
+    const auto snap2 = inc.Assemble();
+    CHECK(snap2.stats.refsAdmitted == 48u);
+    CHECK(std::binary_search(snap2.formIds.begin(), snap2.formIds.end(), disabledVictim));
+    CHECK_FALSE(std::binary_search(snap2.formIds.begin(), snap2.formIds.end(), movedVictim));
+    CHECK(inc.TracksForm(movedVictim));
+    simRefs.at(movedVictim).pos[0] -= 32.f;
+    CHECK(inc.RunValidityPass(validateAdmitted, evalPending).validityPromoted == 1u);
+    const auto restored = inc.Assemble();
+    CHECK(std::binary_search(restored.formIds.begin(), restored.formIds.end(), movedVictim));
+    for (auto status : {snan::viewer::CookedMatchStatus::Missing, snan::viewer::CookedMatchStatus::BaseMismatch,
+                        snan::viewer::CookedMatchStatus::AnimatedOrQuest, snan::viewer::CookedMatchStatus::DisabledCondition})
+        CHECK(CookedRejection(status) == RefEvalStatus::RejectedCooked);
+
+    // L8: TransformMatches handles 2*pi angle wrap cleanly, and ValidMetadataUpdated avoids snapshot churn.
+    CachedAdmittedRef wrapRef{};
+    wrapRef.pos = {100.0f, 200.0f, 50.0f};
+    wrapRef.rot = {0.0f, -3.14159265f, 6.28318530f};
+    wrapRef.scale = 1.0f;
+    CHECK(TransformMatches(wrapRef, {100.01f, 200.0f, 50.0f}, {6.28318530f, 3.14159265f, 0.0f}, 1.0f));
+    CHECK_FALSE(TransformMatches(wrapRef, {105.0f, 200.0f, 50.0f}, {0.0f, -3.14159265f, 0.0f}, 1.0f));
+
+    simRefs.at(admittedIds[4]).pos[0] += 0.25f; // tiny nudge within cooked tolerance -> ValidMetadataUpdated!
+    auto validateMicroNudge = [&](CellKey, const CachedAdmittedRef& entry,
+                                  CachedAdmittedRef& outUpdated) -> AdmittedValidity {
+        const auto& r = simRefs.at(entry.formId);
+        if (!TransformMatches(entry, r.pos, r.rot, r.scale)) {
+            outUpdated = entry;
+            outUpdated.pos = r.pos;
+            outUpdated.rot = r.rot;
+            outUpdated.scale = r.scale;
+            return AdmittedValidity::ValidMetadataUpdated;
+        }
+        return AdmittedValidity::ValidUnchanged;
+    };
+    const auto repNudge = inc.RunValidityPass(validateMicroNudge, evalPending);
+    CHECK_FALSE(repNudge.snapshotChanged);
+    CHECK(repNudge.validityEvicted == 0u);
+    CHECK(rejectedRefsTouched == 0u);
+}
+
+TEST_CASE("OnVisible installation requires a desktop consumer and rejects either VR signal",
+          "[vr][router][early-suppress]") {
+    using snan::skse::on_visible::CanInstall;
+    for (bool terrain : {false, true}) for (bool whitelist : {false, true}) for (bool early : {false, true}) {
+        CHECK(CanInstall(false, false, terrain, whitelist, early) == (terrain || (whitelist && early)));
+        CHECK_FALSE(CanInstall(true, false, terrain, whitelist, early));
+        CHECK_FALSE(CanInstall(false, true, terrain, whitelist, early));
+        CHECK_FALSE(CanInstall(true, true, terrain, whitelist, early));
+    }
+}
+
+TEST_CASE("OnVisibleRouter unifies Terrain, StaticWhitelist, and Track-5 Skinned channels with aux-pass guard and worker stress",
+          "[active-cell][early-suppress][router]") {
+    using namespace snan::skse::early_suppress;
+
+    OnVisibleRouter router;
+    const int worldCamTag = 1, shadowCamTag = 2, reflCamTag = 3;
+    const void* worldCam = &worldCamTag;
+    const void* shadowCam = &shadowCamTag;
+    const void* reflCam = &reflCamTag;
+
+    const void* terrainShape = reinterpret_cast<const void*>(0x10000u);
+    const void* staticShape = reinterpret_cast<const void*>(0x20000u);
+    const void* skinnedShape = reinterpret_cast<const void*>(0x30000u);
+    const void* normalShape = reinterpret_cast<const void*>(0x90000u);
+
+    auto makeQuery = [&](const void* shape, const void* cam, bool tlsAux = false) {
+        VisibilityQuery q{};
+        q.shape = shape;
+        q.camera = cam;
+        q.alphaGroupIndex = -1;
+        q.useVirtualAppend = false;
+        q.frustumLeft = -1.77f;
+        q.frustumRight = 1.77f;
+        q.frustumTop = 1.0f;
+        q.frustumBottom = -1.0f;
+        q.frustumOrtho = false;
+        q.tlsAuxWorldPass = tlsAux;
+        return q;
+    };
+
+    // 1. Default-OFF fast path: zero active channels, passes everything through.
+    CHECK_FALSE(router.AnyChannelActive());
+    CHECK(router.ActiveChannelMask() == 0u);
+    CHECK_FALSE(router.Evaluate(makeQuery(terrainShape, worldCam)));
+    CHECK_FALSE(router.Evaluate(makeQuery(staticShape, worldCam)));
+    CHECK_FALSE(router.Evaluate(makeQuery(skinnedShape, worldCam)));
+    CHECK(router.AuxPassSkips() == 0u);
+
+    // 2. Register & arm all 3 channels: Terrain predicate + StaticWhitelist table + SkinnedDynamic table.
+    struct TerrainCtx { const void* target{}; } terrainCtx{terrainShape};
+    auto terrainPred = [](const void* shape, void* user) noexcept -> bool {
+        return shape == static_cast<const TerrainCtx*>(user)->target;
+    };
+    router.RegisterTerrainPredicate(terrainPred, &terrainCtx);
+    router.ArmTerrain(worldCam, true);
+
+    const std::array<std::uintptr_t, 1> staticPtrs{reinterpret_cast<std::uintptr_t>(staticShape)};
+    router.PublishStaticWhitelist(staticPtrs);
+    router.ArmStaticWhitelist(worldCam, true);
+
+    const std::array<std::uintptr_t, 1> skinnedPtrs{reinterpret_cast<std::uintptr_t>(skinnedShape)};
+    router.PublishSkinnedSnapshot(skinnedPtrs);
+    router.ArmSkinned(worldCam, true);
+
+    CHECK(router.IsTerrainArmed());
+    CHECK(router.IsStaticWhitelistArmed());
+    CHECK(router.IsSkinnedArmed());
+    CHECK(router.ActiveChannelMask() ==
+          (OnVisibleRouter::kBitTerrain | OnVisibleRouter::kBitStaticWhitelist | OnVisibleRouter::kBitSkinnedDynamic));
+
+    // Each channel suppresses ONLY its own shape on WorldRootCamera.
+    CHECK(router.Evaluate(makeQuery(terrainShape, worldCam)));
+    CHECK(router.Evaluate(makeQuery(staticShape, worldCam)));
+    CHECK(router.Evaluate(makeQuery(skinnedShape, worldCam)));
+    CHECK_FALSE(router.Evaluate(makeQuery(normalShape, worldCam)));
+    CHECK(router.ChannelSuppressed(Channel::Terrain) == 1u);
+    CHECK(router.ChannelSuppressed(Channel::StaticWhitelist) == 1u);
+    CHECK(router.ChannelSuppressed(Channel::SkinnedDynamic) == 1u);
+
+    // Shadow cameras, water reflections, alpha groups, virtual-append, ortho, and transitioning stay untouched.
+    static std::atomic<int> transCalls{0};
+    transCalls.store(0);
+    auto countingTransFalse = []() noexcept -> bool {
+        transCalls.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    };
+    auto qShadow = makeQuery(staticShape, shadowCam);
+    qShadow.isTransitioning = countingTransFalse;
+    CHECK_FALSE(router.Evaluate(qShadow));
+    CHECK_FALSE(router.Evaluate(makeQuery(terrainShape, reflCam)));
+    CHECK_FALSE(router.Evaluate(makeQuery(skinnedShape, shadowCam)));
+    CHECK(transCalls.load() == 0); // Non-main cameras skip transitioning check completely!
+
+    {
+        auto qAlpha = makeQuery(staticShape, worldCam);
+        qAlpha.alphaGroupIndex = 0;
+        CHECK_FALSE(router.Evaluate(qAlpha));
+    }
+    {
+        auto qVirt = makeQuery(terrainShape, worldCam);
+        qVirt.useVirtualAppend = true;
+        CHECK_FALSE(router.Evaluate(qVirt));
+    }
+    {
+        auto qOrtho = makeQuery(staticShape, worldCam);
+        qOrtho.frustumOrtho = true;
+        CHECK_FALSE(router.Evaluate(qOrtho));
+    }
+    {
+        auto qTrans = makeQuery(staticShape, worldCam);
+        qTrans.transitioning = true;
+        CHECK_FALSE(router.Evaluate(qTrans));
+    }
+
+    // 3. Unified aux-pass guard: tlsAuxWorldPass, re-entrant AuxWorldPassScope, and 1:1 cubemap frustum
+    //    prevent false drops across ALL 3 channels and count exact AuxPassSkips (non-matches do not inflate it).
+    CHECK_FALSE(router.Evaluate(makeQuery(staticShape, worldCam, /*tlsAux=*/true)));
+    CHECK(router.AuxPassSkips() == 1u);
+    {
+        OnVisibleRouter::AuxWorldPassScope outer(router, true);
+        CHECK(router.InAuxWorldPass());
+        {
+            OnVisibleRouter::AuxWorldPassScope inner(router, true);
+            CHECK_FALSE(router.Evaluate(makeQuery(terrainShape, worldCam)));
+            CHECK_FALSE(router.Evaluate(makeQuery(staticShape, worldCam)));
+            CHECK_FALSE(router.Evaluate(makeQuery(skinnedShape, worldCam)));
+            CHECK_FALSE(router.Evaluate(makeQuery(normalShape, worldCam))); // non-match does not inflate auxSkips
+        }
+        CHECK(router.InAuxWorldPass()); // outer scope still active after inner exits
+        CHECK_FALSE(router.Evaluate(makeQuery(staticShape, worldCam)));
+    }
+    CHECK_FALSE(router.InAuxWorldPass());
+    CHECK(router.AuxPassSkips() == 5u);
+    CHECK(router.ChannelAuxPassSkips(Channel::Terrain) == 1u);
+    CHECK(router.ChannelAuxPassSkips(Channel::StaticWhitelist) == 3u);
+    CHECK(router.ChannelAuxPassSkips(Channel::SkinnedDynamic) == 1u);
+
+    // 1:1 cubemap frustum on non-square viewport rejects suppression and increments AuxPassSkips.
+    {
+        auto qCube = makeQuery(staticShape, worldCam);
+        qCube.frustumLeft = -1.0f;
+        qCube.frustumRight = 1.0f;
+        qCube.frustumTop = 1.0f;
+        qCube.frustumBottom = -1.0f;
+        CHECK_FALSE(router.Evaluate(qCube));
+        CHECK(router.AuxPassSkips() == 6u);
+        CHECK(router.ChannelAuxPassSkips(Channel::StaticWhitelist) == 4u);
+    }
+
+    // Suppression resumes immediately once aux-pass scope exits.
+    CHECK(router.Evaluate(makeQuery(staticShape, worldCam)));
+    CHECK(router.ChannelSuppressed(Channel::StaticWhitelist) == 2u);
+
+    // 4. Multi-threaded BSCullingJob worker stress:
+    //    4 worker threads across 8 frame epochs validating Terrain + StaticWhitelist + SkinnedDynamic coexistence,
+    //    zero false positives on sentinels, and zero false drops across workers during AuxWorldPassScope!
+    router.DisarmAll();
+    router.ResetDiagnostics();
+    std::vector<std::uintptr_t> staticA, staticB, skinnedA, skinnedB;
+    for (std::uintptr_t i = 0; i < 256u; ++i) {
+        staticA.push_back(0x100000u + i * 0x40u);
+        staticB.push_back(0x200000u + i * 0x40u);
+        skinnedA.push_back(0x300000u + i * 0x40u);
+        skinnedB.push_back(0x400000u + i * 0x40u);
+    }
+    const void* sentinelLo = reinterpret_cast<const void*>(0x008000u);
+    const void* sentinelMid = reinterpret_cast<const void*>(0x100020u);
+    const void* sentinelHi = reinterpret_cast<const void*>(0x900000u);
+
+    std::uint64_t normalStaticHits = 0, normalSkinnedHits = 0, normalTerrainHits = 0, falsePos = 0, auxFalseDrops = 0;
+    for (int epoch = 0; epoch < 8; ++epoch) {
+        const auto& sAct = (epoch & 1) ? staticB : staticA;
+        const auto& sInact = (epoch & 1) ? staticA : staticB;
+        const auto& kAct = (epoch & 1) ? skinnedB : skinnedA;
+        const auto& kInact = (epoch & 1) ? skinnedA : skinnedB;
+        const bool isAuxEpoch = (epoch == 3 || epoch == 6);
+
+        router.DisarmAll();
+        router.PublishStaticWhitelist(sAct);
+        router.PublishSkinnedSnapshot(kAct);
+        router.ArmTerrain(worldCam, true);
+        router.ArmStaticWhitelist(worldCam, true);
+        router.ArmSkinned(worldCam, true);
+
+        OnVisibleRouter::AuxWorldPassScope auxScope(router, isAuxEpoch);
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<std::uint64_t> eSHit{0}, eKHit{0}, eTHit{0}, eFp{0}, eAuxDrop{0};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::uint64_t lS = 0, lK = 0, lT = 0, lFp = 0, lAux = 0;
+                for (std::size_t i = 0; i < 256u; ++i) {
+                    const std::size_t idx = (i + static_cast<std::size_t>(t) * 29u) % sAct.size();
+                    const void* sp = reinterpret_cast<const void*>(sAct[idx]);
+                    const void* kp = reinterpret_cast<const void*>(kAct[idx]);
+                    const void* sMiss = reinterpret_cast<const void*>(sInact[idx]);
+                    const void* kMiss = reinterpret_cast<const void*>(kInact[idx]);
+                    const bool hitS = router.Evaluate(makeQuery(sp, worldCam));
+                    const bool hitK = router.Evaluate(makeQuery(kp, worldCam));
+                    const bool hitT = router.Evaluate(makeQuery(terrainShape, worldCam));
+                    if (isAuxEpoch) {
+                        if (hitS || hitK || hitT) ++lAux;
+                    } else {
+                        if (hitS) ++lS;
+                        if (hitK) ++lK;
+                        if (hitT) ++lT;
+                    }
+                    if (router.Evaluate(makeQuery(sMiss, worldCam)) ||
+                        router.Evaluate(makeQuery(kMiss, worldCam)) ||
+                        router.Evaluate(makeQuery(sentinelLo, worldCam)) ||
+                        router.Evaluate(makeQuery(sentinelMid, worldCam)) ||
+                        router.Evaluate(makeQuery(sentinelHi, worldCam)) ||
+                        router.Evaluate(makeQuery(sp, shadowCam))) {
+                        ++lFp;
+                    }
+                }
+                eSHit.fetch_add(lS, std::memory_order_relaxed);
+                eKHit.fetch_add(lK, std::memory_order_relaxed);
+                eTHit.fetch_add(lT, std::memory_order_relaxed);
+                eFp.fetch_add(lFp, std::memory_order_relaxed);
+                eAuxDrop.fetch_add(lAux, std::memory_order_relaxed);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        normalStaticHits += eSHit.load();
+        normalSkinnedHits += eKHit.load();
+        normalTerrainHits += eTHit.load();
+        falsePos += eFp.load();
+        auxFalseDrops += eAuxDrop.load();
+    }
+    router.DisarmAll();
+
+    // 6 normal epochs * 4 workers * 256 iterations = 6,144 exact hits per channel; 0 false positives; 0 aux drops!
+    CHECK(normalStaticHits == 6u * 4u * 256u);
+    CHECK(normalSkinnedHits == 6u * 4u * 256u);
+    CHECK(normalTerrainHits == 6u * 4u * 256u);
+    CHECK(falsePos == 0u);
+    CHECK(auxFalseDrops == 0u);
+    CHECK(router.ChannelSuppressed(Channel::Terrain) == 6u * 4u * 256u);
+    CHECK(router.ChannelSuppressed(Channel::StaticWhitelist) == 6u * 4u * 256u);
+    CHECK(router.ChannelSuppressed(Channel::SkinnedDynamic) == 6u * 4u * 256u);
+    // 2 aux epochs * 4 workers * 256 iterations * 3 channels = 6,144 exact aux-pass saves!
+    CHECK(router.AuxPassSkips() == 2u * 4u * 256u * 3u);
+    CHECK(router.ChannelAuxPassSkips(Channel::Terrain) == 2u * 4u * 256u);
+    CHECK(router.ChannelAuxPassSkips(Channel::StaticWhitelist) == 2u * 4u * 256u);
+    CHECK(router.ChannelAuxPassSkips(Channel::SkinnedDynamic) == 2u * 4u * 256u);
+
+    // 5. True concurrent writer + 4-reader race stress: writer continuously toggles arm/disarm and aux scope
+    //    while 4 worker threads hammer Evaluate() without joining between toggles -> 0 false positives!
+    {
+        router.DisarmAll();
+        router.ResetDiagnostics();
+        router.PublishStaticWhitelist(staticA);
+        router.PublishSkinnedSnapshot(skinnedA);
+        std::atomic<bool> startRace{false};
+        std::atomic<bool> stopRace{false};
+        std::atomic<int> raceReady{0};
+        std::atomic<std::uint64_t> raceFalsePos{0}, raceNormalHits{0};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&, t] {
+                raceReady.fetch_add(1, std::memory_order_acq_rel);
+                while (!startRace.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::uint64_t lFp = 0, lHits = 0;
+                std::size_t step = 0;
+                while (!stopRace.load(std::memory_order_acquire)) {
+                    const std::size_t idx = (step + static_cast<std::size_t>(t) * 19u) % staticA.size();
+                    const void* sp = reinterpret_cast<const void*>(staticA[idx]);
+                    const void* kp = reinterpret_cast<const void*>(skinnedA[idx]);
+                    if (router.Evaluate(makeQuery(sp, worldCam))) ++lHits;
+                    if (router.Evaluate(makeQuery(kp, worldCam))) ++lHits;
+                    if (router.Evaluate(makeQuery(terrainShape, worldCam))) ++lHits;
+                    if (router.Evaluate(makeQuery(sentinelLo, worldCam)) ||
+                        router.Evaluate(makeQuery(sentinelMid, worldCam)) ||
+                        router.Evaluate(makeQuery(sentinelHi, worldCam)) ||
+                        router.Evaluate(makeQuery(sp, shadowCam)) ||
+                        router.Evaluate(makeQuery(sp, worldCam, /*tlsAux=*/true))) {
+                        ++lFp;
+                    }
+                    ++step;
+                }
+                raceFalsePos.fetch_add(lFp, std::memory_order_relaxed);
+                raceNormalHits.fetch_add(lHits, std::memory_order_relaxed);
+            });
+        }
+        while (raceReady.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        startRace.store(true, std::memory_order_release);
+        for (int iter = 0; iter < 1200; ++iter) {
+            // Recycle the ring while readers are live, including Clear and differently sized snapshots.
+            if ((iter & 7) == 0) router.ClearStaticWhitelist();
+            const auto n = 1u + static_cast<unsigned>(iter) % staticA.size();
+            router.PublishStaticWhitelist(std::span(staticA).first(n));
+            router.PublishSkinnedSnapshot(std::span(skinnedA).first(n));
+            router.ArmTerrain(worldCam, true);
+            router.ArmStaticWhitelist(worldCam, true);
+            router.ArmSkinned(worldCam, true);
+            if ((iter & 3) == 0) {
+                OnVisibleRouter::AuxWorldPassScope aux(router, true);
+                std::this_thread::yield();
+            }
+            if ((iter & 1) == 0) {
+                router.DisarmTerrain();
+                router.DisarmStaticWhitelist();
+                router.DisarmSkinned();
+            }
+        }
+        stopRace.store(true, std::memory_order_release);
+        for (auto& w : readers) w.join();
+        router.DisarmAll();
+        CHECK(raceFalsePos.load() == 0u);
+        CHECK(raceNormalHits.load() > 0u);
+    }
 }

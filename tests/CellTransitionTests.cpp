@@ -511,7 +511,19 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
                   0u, 1, 0, kBaseMixed, {0.f, 0.f, 0.f}, 1.0f);
     r.AddInstance(all2sAssetId, worldB, cellB, {}, 0u, false, false, {}, 0u, {}, kFormAll2S,
                   0u, 1, 0, kBaseAll2S, {0.f, 0.f, 0.f}, 1.0f);
+    constexpr std::uint32_t split = 0x1005, movedSplit = 0x1006, mixedSplit = 0x1007;
+    for (auto form : {split, movedSplit, mixedSplit}) {
+        auto second = worldB;
+        if (form == movedSplit) second._41 += 12.f;
+        r.AddInstance(assetId, worldB, cellB, {}, 0u, false, false, {}, 0u, {}, form,
+                      0u, 1, 0, kBaseA, {}, 1.f);
+        r.AddInstance(all2sAssetId, second, cellB, {}, 0u, false, false, {}, 0u, {}, form,
+                      0u, 1, 0, form == mixedSplit ? kBaseMixed : kBaseA, {}, 1.f);
+    }
     const std::array condWords{0xFFFFFFFFu};
+    // A queued instance is not drawable until the upload (including pinned roots) commits.
+    REQUIRE(r.QueryCookedPlacement(kFormA, kBaseA, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status ==
+            CookedMatchStatus::Missing);
     REQUIRE(r.CommitScene(&err, condWords));
     REQUIRE(r.SetConditionVisibilityMask(condWords));
 
@@ -533,7 +545,30 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
     CHECK((all2sQ.materialFlagsOr & kMaterialFlagDoubleSided) != 0u);
     CHECK((all2sQ.materialFlagsAnd & kMaterialFlagDoubleSided) != 0u);
 
-    CHECK(r.QueryCookedPlacement(kFormA, 0x9999u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
+    const auto swapped = r.QueryCookedPlacement(kFormA, 0x9999u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f);
+    CHECK(swapped.status == CookedMatchStatus::BaseMismatch);
+    CHECK(swapped.cookedBaseFormId == kBaseA);
+    CHECK(swapped.instanceCount == 1u);
+    CHECK(swapped.inObjectPlacements);
+    const auto moved = r.QueryCookedPlacement(kFormA, 0x9999u, {2060.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f);
+    CHECK(moved.status == CookedMatchStatus::TransformMismatch);
+    CHECK_FALSE(moved.inObjectPlacements);
+    // A winter live base against an ordinary two-piece cook. Only a
+    // consistent base and transform across both pieces can support a wait.
+    auto winter = [&](std::uint32_t form) {
+        return r.QueryCookedPlacement(form, 0x9999u, {6144.f, 2048.f, 0.f}, {}, 1.f);
+    };
+    const auto intact = winter(split);
+    CHECK(intact.status == CookedMatchStatus::BaseMismatch);
+    CHECK(intact.cookedBaseFormId == kBaseA);
+    CHECK(intact.instanceCount == 2);
+    CHECK(intact.inObjectPlacements);
+    const auto displaced = winter(movedSplit);
+    CHECK(displaced.status == CookedMatchStatus::TransformMismatch);
+    CHECK_FALSE(displaced.inObjectPlacements);
+    const auto inconsistent = winter(mixedSplit);
+    CHECK(inconsistent.status == CookedMatchStatus::BaseMismatch);
+    CHECK_FALSE(inconsistent.inObjectPlacements);
     CHECK(r.QueryCookedPlacement(kFormA, 0u, {2048.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::BaseMismatch);
     CHECK(r.QueryCookedPlacement(kFormA, kBaseA, {2060.f, 2048.f, 0.f}, {0.1f, -0.2f, 1.5f}, 1.25f).status == CookedMatchStatus::TransformMismatch);
     const float qnan = std::numeric_limits<float>::quiet_NaN();
@@ -584,6 +619,17 @@ TEST_CASE("Active-cell whitelist QueryCookedPlacement and merged XOR plane invar
     p.activeCellWhitelistForms = wlArr;
     CHECK(renderOnce() == 2u);
     CHECK(r.ActiveXorInstanceCount() == 1u);
+
+    // The grid and dataset stay fixed. Each toggle must change the XOR and draw
+    // exactly once without relying on a camera cut or cell visibility update.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        p.activeCellWhitelistForms = {};
+        CHECK(renderOnce() == 0u);
+        CHECK(r.ActiveXorInstanceCount() == 0u);
+        p.activeCellWhitelistForms = wlArr;
+        CHECK(renderOnce() == 2u);
+        CHECK(r.ActiveXorInstanceCount() == 1u);
+    }
 
     // Reflection pass must NOT clear or thrash the active XOR plane (L4)
     p.isWaterReflection = true;

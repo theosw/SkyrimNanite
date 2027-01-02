@@ -15,6 +15,90 @@
 #endif
 SamplerState LinearSampler : register(s0);
 #define SampColorSampler LinearSampler
+
+// Native directional shadow cascades (bound only when active-cell whitelist receivers are enabled;
+// NearShadowFlags == 0 skips all loads with zero overhead on the default distant-world path).
+cbuffer NativeNearShadowCB : register(b7)
+{
+    row_major float4x4 NearRelToLight[3];
+    float4 NearUvBounds[3];
+    float4 NearCascadeParams[3]; // x=startSplit, y=endSplit, z=texelWorldSize, w=arraySlice
+    float4 NearShadowMeta;       // x=maxSplitDistance, y=rcpTexW, z=rcpTexH, w=unused
+    uint   NearCascadeCount;
+    uint   NearCascadeFlags;     // bit0=isArray
+    float2 NearCascadePad;
+};
+Texture2D<float>         NearShadowAtlas  : register(t6);
+Texture2DArray<float>    NearShadowArray  : register(t7);
+SamplerComparisonState   NearShadowCmp    : register(s15);
+
+float SampleNearCascadePcf(uint idx, float3 rel, float3 normal, out bool inside)
+{
+    const float4 params = NearCascadeParams[idx];
+    const float4 bounds = NearUvBounds[idx];
+    const float3 biasedRel = rel + normal * (params.z * 1.5f);
+    const float3 ls = mul(float4(biasedRel, 1.0f), NearRelToLight[idx]).xyz;
+    inside = all(ls.xy >= bounds.xy) && all(ls.xy <= bounds.zw) && ls.z > 0.0f && ls.z < 1.0f;
+    if (!inside)
+        return 1.0f;
+    const float cmpZ = saturate(ls.z - 0.00045f);
+    const float2 ts = NearShadowMeta.yz;
+    [branch] if ((NearCascadeFlags & 1u) != 0u)
+    {
+        const float slice = params.w;
+        const float c0 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy, slice), cmpZ);
+        const float c1 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy + float2(ts.x, 0.0f), slice), cmpZ);
+        const float c2 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy - float2(ts.x, 0.0f), slice), cmpZ);
+        const float c3 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy + float2(0.0f, ts.y), slice), cmpZ);
+        const float c4 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy - float2(0.0f, ts.y), slice), cmpZ);
+        return (c0 * 4.0f + c1 + c2 + c3 + c4) * 0.125f;
+    }
+    const float c0 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy, cmpZ);
+    const float c1 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy + float2(ts.x, 0.0f), cmpZ);
+    const float c2 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy - float2(ts.x, 0.0f), cmpZ);
+    const float c3 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy + float2(0.0f, ts.y), cmpZ);
+    const float c4 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy - float2(0.0f, ts.y), cmpZ);
+    return (c0 * 4.0f + c1 + c2 + c3 + c4) * 0.125f;
+}
+
+float SampleNativeNearShadow(float3 rel, float3 normal, float viewDepth)
+{
+    if (NearCascadeCount == 0u || NearShadowMeta.x <= 0.0f || viewDepth >= NearShadowMeta.x)
+        return 1.0f;
+    uint primary = 0u;
+    if (NearCascadeCount > 1u && viewDepth >= NearCascadeParams[0].y)
+        primary = 1u;
+    if (NearCascadeCount > 2u && viewDepth >= NearCascadeParams[1].y)
+        primary = 2u;
+
+    bool inside = false;
+    float vis = SampleNearCascadePcf(primary, rel, normal, inside);
+    if (!inside && primary + 1u < NearCascadeCount)
+    {
+        primary += 1u;
+        vis = SampleNearCascadePcf(primary, rel, normal, inside);
+    }
+    if (!inside)
+        return 1.0f;
+
+    [branch] if (primary + 1u < NearCascadeCount)
+    {
+        const float nextStart = NearCascadeParams[primary + 1u].x;
+        const float curEnd = NearCascadeParams[primary].y;
+        if (viewDepth > nextStart && curEnd > nextStart + 1.0f)
+        {
+            bool nextInside = false;
+            const float nextVis = SampleNearCascadePcf(primary + 1u, rel, normal, nextInside);
+            if (nextInside)
+            {
+                const float blend = smoothstep(nextStart, curEnd, viewDepth);
+                vis = lerp(vis, nextVis, blend);
+            }
+        }
+    }
+    const float fade = 1.0f - smoothstep(NearShadowMeta.x * 0.88f, NearShadowMeta.x, viewDepth);
+    return lerp(1.0f, vis, fade);
+}
 #ifdef EXP_HEIGHT_FOG
 #include "ExponentialHeightFog/ExponentialHeightFog.hlsli"
 #endif
@@ -190,8 +274,8 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
-    const float3 offset = FrameBuffer::CameraPosAdjust[0].xyz;
-    const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust[0].xyz;
+    const float3 offset = FrameBuffer::CameraPosAdjust[NaniteEyeIndex].xyz;
+    const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust[NaniteEyeIndex].xyz;
 #else
     const float3 offset = FrameBuffer::CameraPosAdjust.xyz;
     const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust.xyz;
@@ -422,7 +506,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
-    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView[0], n);
+    const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView[NaniteEyeIndex], n);
 #else
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
@@ -453,12 +537,16 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #ifdef SNAN_WORLD_SHADOW_4ARG
-    sun *= ShadowSampling::GetWorldShadow(p.rel, length(p.rel), float3(0.0f, 0.0f, 0.0f), 0u);
+    sun *= ShadowSampling::GetWorldShadow(p.rel, length(p.rel), float3(0.0f, 0.0f, 0.0f), NaniteEyeIndex);
 #elif defined(SNAN_EYE_ARRAY)
-    sun *= ShadowSampling::GetWorldShadow(p.rel, offset, 0);
+    sun *= ShadowSampling::GetWorldShadow(p.rel, offset, NaniteEyeIndex);
 #else
     sun *= ShadowSampling::GetWorldShadow(p.rel, offset);
 #endif
+    [branch] if (NearShadowFlags != 0u && p.albedo.a > 0.98f && p.clip.w < NearShadowMeta.x)
+    {
+        sun *= SampleNativeNearShadow(p.rel, p.surface, p.clip.w);
+    }
 #ifdef SNAN_LEGACY_CS_AMBIENT
     float3 rawAmbient = max(0, mul(SharedData::DirectionalAmbient, float4(ambientNormal, 1.0f)));
 #else
@@ -555,7 +643,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     precise float3 originDelta = offset - previousOffset;
     if (landscape) previous = p.rel + originDelta;
 #endif
+#if defined(SNAN_EYE_ARRAY) && defined(VR)
+    o.motion = float4(MotionBlur::GetSSMotionVector(float4(p.rel, 1), float4(previous, 1), NaniteEyeIndex), 0, 1);
+#else
     o.motion = float4(MotionBlur::GetSSMotionVector(float4(p.rel, 1), float4(previous, 1)), 0, 1);
+#endif
     o.normal = float4(GBuffer::EncodeNormal(gbufViewNormal), grass ? 0 : snowGloss, 1);
     // When SSGI replaces ambient (ambient == 0 in o.diffuse), DeferredCompositeCS multiplies
     // ssgiIl by o.albedo. Carry tree crown sky-occlusion on o.albedo once so distant trees keep

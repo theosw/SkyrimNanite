@@ -222,6 +222,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     photo::TextureStatus PhotoTextureStatus() const override { return photoSources_.Status(); }
     void DiscardPhotoTextures() override { photoSources_.Reset(); }
     void RequestShaderReload() override { shaderReloadPending_.store(true, std::memory_order_release); }
+    void OnConfigReloaded(const Config& settings, std::uint64_t currentFrame = 0u) override;
+    FeatureStateSnapshot DescribeFeatureState(const Config& settings, std::uint64_t currentFrame = 0u) const override;
+    bool WaitForPendingSwRasterForTests();
     std::shared_ptr<const world::ParentCatalog> GetParentCatalog() const override { return parents_; }
     std::shared_ptr<const NativeLodTileCoverage> GetNativeLodTileCoverage() const override {
         return uploadedWorld_ && uploadedWorld_ == requestedWorld_ ? tileCoverage_ : nullptr;
@@ -431,10 +434,15 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::string nativeLightingError_;
     bool initialized_{};
     bool streamedMaterialsAtStart_{};
+    bool bitstreamCompressionAtStart_{};
+    bool compressedVramPoolAtStart_{};
     bool streamedMaterialsMountFailed_{};
     bool smallCard_{};
     bool uploadedKeepWhitelistFull_{};
-    std::uint32_t lastParityMask_{0xFFFFFFFFu};
+    std::optional<FeatureStateSnapshot> lastParityState_;
+    std::uint32_t shadowSubInactiveStreak_{0u};
+    std::uint32_t rasterJitterStreak_{0u};
+    void RequestAsyncSwRasterShaders(bool wantOpaqueNvapi, bool wantMasked);
     bool shadowInitialized_{};
     bool resumedReady_{};
     std::atomic<bool> ready_{};
@@ -455,6 +463,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     float animTimeSeconds_{0.0f};
     std::chrono::steady_clock::time_point lastAnimClock_{};
     bool hasAnimClock_{false};
+    DirectX::XMFLOAT4 lastTreeWind_{0.0f, 0.0f, 0.0f, 0.0f};
+    DirectX::XMFLOAT3 lastCameraWorldPos_{0.0f, 0.0f, 0.0f};
+    bool hasLastCameraWorldPos_{false};
     mutable std::mutex pendingLock_;
     std::unique_ptr<Dataset> pending_;
     bool discardSuspended_{};
@@ -476,12 +487,21 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     bool shadowWantVsmShader_{false};
     bool shadowWantMvShader_{false};
     bool shadowWantSunDagShader_{false};
+    bool shadowWantSwOpaqueNvapi_{false};
+    bool shadowWantSwMasked_{false};
+    viewer::RendererConfig swRasterReqConfig_{};
+    std::filesystem::path swRasterReqShaderDir_;
+    std::uint64_t swRasterReqGeneration_{0u};
+    std::uint64_t swMaskedAttemptedGen_{UINT64_MAX};
+    std::uint64_t swOpaqueNvapiAttemptedGen_{UINT64_MAX};
     std::unique_ptr<ShadowDagJob> queuedShadowDagJob_;
     std::atomic<std::uint64_t> shadowDagGeneration_{0};
     std::atomic<bool> shadowDagInFlight_{false};
     std::atomic<bool> shadowDagReady_{false};
     std::atomic<bool> shadowShadersReady_{false};
     std::atomic<bool> sunDagShadersReady_{false};
+    std::atomic<bool> swRasterShadersReady_{false};
+    std::atomic<std::uint64_t> swMaskedFailedGen_{UINT64_MAX};
     std::atomic<bool> shadowDagBlobsPrewarmed_{false};
     std::atomic<bool> shadowDagPrewarmRequested_{false};
     bool sunDagErrLogged_{false};
@@ -489,6 +509,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     Microsoft::WRL::ComPtr<ID3D11Device> shadowDevice_;
     std::vector<viewer::PreparedShadowShadersPtr> pendingShadowShaders_;
     std::vector<viewer::PreparedSunDagShadersPtr> pendingSunDagShaders_;
+    std::vector<viewer::PreparedSwRasterShadersPtr> pendingSwRasterShaders_;
     std::unique_ptr<PendingShadowDag> pendingShadowDag_;
     std::vector<std::uint32_t> shadowPendingEvictions_;
     mutable std::mutex shadowDagCacheLock_;

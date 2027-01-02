@@ -3,6 +3,7 @@
 #include "BsaReader.h"
 #include "SeasonSwaps.h"
 #include <map>
+#include <optional>
 
 namespace snan::world {
 // Indexed files use UTF-8. Both plugins.txt and TES4 MAST can also contain legacy ANSI bytes.
@@ -26,7 +27,12 @@ struct Mo2Options {
     std::filesystem::path gameData, pluginLists;
     // Leave out a missing plugin or an unreadable archive, as the game does, instead of stopping.
     bool lenient{};
+    // Skyrim VR sorts the official masters by file date. The plugin writes the order it saw to this file, which may not exist yet.
+    std::optional<std::filesystem::path> vrOrder;
 };
+
+// The official masters in the order of that file, or in their usual one without it.
+std::vector<std::string> VrMasters(const std::filesystem::path& loadedList);
 
 struct Mo2Season {
     SeasonFiles files;

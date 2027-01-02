@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ActiveCellMask.h"
+#include "SeasonTracker.h"
 #include "viewer/ObjectPlacement.h"
 #include <algorithm>
 #include <bit>
@@ -85,9 +86,92 @@ class ObjectHandoff {
     using Piece = viewer::ObjectPlacement;
     // Waiting: no usable model yet, which may never change. Fading: the model is there, but the game still
     // blends it in, and only does so while the object is in view. Ours has to stay until that is done.
-    enum class State { Ignore, Waiting, Fading, Ready };
+    // Streaming has positive live base/transform and committed geometry evidence.
+    // Hidden explicitly cancels a stale cooked placement even in a partial cell.
+    // Interactive forms can move as soon as native 3D takes over. Check their
+    // fade each frame and never dissolve a stationary copy over a moving one.
+    enum class State { Ignore, Waiting, Fading, Ready, Streaming, Hidden, InteractiveFade, Native };
+    enum class Model { Missing, Detached, Fading, Ready };
+
+    template<class Form>
+    static constexpr bool Interactive(Form base) noexcept {
+        return base == Form::MovableStatic || base == Form::Activator || base == Form::Door ||
+               base == Form::Furniture || base == Form::Container;
+    }
+    template<class Form>
+    static constexpr bool SupportedBase(Form base) noexcept {
+        return base == Form::Static || base == Form::StaticCollection || base == Form::Tree || Interactive(base);
+    }
+    static constexpr bool Fading(State state) noexcept {
+        return state == State::Fading || state == State::InteractiveFade;
+    }
+
+    // The scanner cooks interactive objects too. They need coverage while
+    // attaching, but only a verified rigid STAT may outlive the join timeout.
+    template<class Form>
+    static State Classify(Form base, Model model, const viewer::CookedPlacementQuery& cooked, bool rigid,
+                          bool seasonal = false) noexcept {
+        if (!SupportedBase(base)) return State::Hidden;
+        // Seasons applies its base swap in QueueReference. Before the first
+        // model exists, only the scanner's swappable kinds may wait on a
+        // base-only mismatch. Never extend this wait beyond the join deadline.
+        if (seasonal && model == Model::Missing && cooked.status == viewer::CookedMatchStatus::BaseMismatch &&
+            cooked.cookedBaseFormId && cooked.instanceCount && cooked.inObjectPlacements &&
+            (base == Form::Tree || base == Form::Static || base == Form::Activator ||
+             base == Form::MovableStatic || base == Form::Furniture))
+            return State::Waiting;
+        const auto pending = PendingStatic(cooked);
+        if (pending == State::Hidden) return pending;
+        if (model == Model::Ready) return Interactive(base) ? State::Native : State::Ready;
+        if (model == Model::Fading) return Interactive(base) ? State::InteractiveFade : State::Fading;
+        return base == Form::Static && rigid ? pending : State::Waiting;
+    }
+    static State PendingStatic(const viewer::CookedPlacementQuery& cooked) noexcept {
+        using Match = viewer::CookedMatchStatus;
+        if (cooked.status == Match::BaseMismatch || cooked.status == Match::TransformMismatch)
+            return State::Hidden;
+        if (cooked.status == Match::Matched && cooked.instanceCount && cooked.inObjectPlacements)
+            return State::Streaming;
+        return State::Waiting;
+    }
+    struct ProbeResult {
+        State state;
+        std::uint32_t mismatchedLiveBase{}, cookedBase{};
+
+        ProbeResult(State s) noexcept : state(s) {}
+        ProbeResult(State s, std::uint32_t base, const viewer::CookedPlacementQuery& cooked) noexcept : state(s) {
+            if (cooked.status == viewer::CookedMatchStatus::BaseMismatch) {
+                mismatchedLiveBase = base;
+                cookedBase = cooked.cookedBaseFormId;
+            }
+        }
+    };
+    struct PlacementPolicy {
+        bool seasonal, checkReady;
+
+        // QueueReference can restore the original base when the new season
+        // uses the ordinary world. An empty folder alone cannot rule this out.
+        PlacementPolicy(const SeasonTracker& seasons, std::string_view folder, bool dissolve) noexcept
+            : seasonal(!folder.empty() || seasons.CanSwapBases()), checkReady(seasonal || dissolve) {}
+
+        template<class Form, class Lookup>
+        ProbeResult Check(Form base, std::uint32_t liveBase, Model model, bool rigid, Lookup lookup) const {
+            // A mismatched model must never dissolve over its replacement.
+            if (model == Model::Ready && !checkReady)
+                return Classify(base, model, {}, false);
+            const auto cooked = lookup();
+            return {Classify(base, model, cooked, rigid, seasonal), liveBase, cooked};
+        }
+    };
+    struct MismatchCounts {
+        unsigned partial{}, joined{}, held{}, waiting{};
+        bool operator==(const MismatchCounts&) const = default;
+    };
     struct Stats {
         unsigned joined{}, partial{}, probes{}, early{}, held{}, released{}, expired{}, skipped{}, leaving{};
+        MismatchCounts mismatches{};
+        std::uint32_t firstRef{}, liveBase{}, cookedBase{};
+        bool firstWait{};
     };
     static constexpr double maxHoldSeconds = 1.0;
     static constexpr double watchSeconds = .5;
@@ -141,7 +225,7 @@ class ObjectHandoff {
     // possibly a frame late, so it is watched for a moment and held from then on.
     template <class Candidates, class Probe>
     Stats Update(std::uint64_t frame, double now, const ActiveCellMask& cells,
-                 std::span<const std::uint32_t> partial, Candidates candidates, Probe probe,
+                 std::span<const std::uint32_t> partial, Candidates candidates, Probe inspect,
                  std::span<const std::uint32_t> native = {}) {
         Stats s;
         if (frame && frame == frame_ && cells.worldspaceFormId == previous_.worldspaceFormId) return s;
@@ -168,25 +252,49 @@ class ObjectHandoff {
             auto visible = [&](std::uint32_t cell) {
                 return (mask[cell >> 5] & (1u << (cell & 31))) != 0;
             };
+            // Count each reference once in its actual probe phase, including
+            // the join frame and subsequent checks of held or watched refs.
+            auto probe = [&](std::uint32_t form, std::uint32_t cell, unsigned& mismatches, bool allowBaseWait) {
+                ++s.probes;
+                ProbeResult result = inspect(form, cell);
+                if (result.mismatchedLiveBase) {
+                    // A mismatch that starts after the join, or returns after
+                    // resolution, cannot start a fresh wait on a watched ref.
+                    if (!allowBaseWait) result.state = State::Hidden;
+                    ++mismatches;
+                    if (result.state == State::Waiting) ++s.mismatches.waiting;
+                    if (!s.firstRef) {
+                        s.firstRef = form;
+                        s.liveBase = result.mismatchedLiveBase;
+                        s.cookedBase = result.cookedBase;
+                        s.firstWait = result.state == State::Waiting;
+                    }
+                }
+                return result;
+            };
             // Pay for pending objects before accepting new ones. Split pieces
             // share a single scene-graph probe and an absolute deadline.
             std::erase_if(waiting_, [&](Pending& item) {
                 if (visible(item.cell)) return true;
-                if (!item.leaving && (!item.fading || (frame + item.form) % fadeProbeFrames == 0)) {
-                    ++s.probes;
-                    const auto state = probe(item.form, item.cell);
+                if (!item.fading || (frame + item.form) % fadeProbeFrames == 0) {
+                    const auto result = probe(item.form, item.cell, s.mismatches.held, item.awaitingBase);
+                    const auto state = result.state;
+                    if (state == State::Ignore || state == State::Hidden) return true;
+                    item.awaitingBase = result.mismatchedLiveBase != 0;
                     if (item.watched) {
-                        if (state == State::Ignore || (state == State::Ready && now >= item.until)) return true;
-                        if (state == State::Ready) return false;
+                        if (state == State::Ready || state == State::Native) return now >= item.until;
                         item.watched = false;
                         item.until = now + maxHoldSeconds;
+                    }
+                    if (state == State::Native) {
+                        ++s.released;
+                        return true;
                     }
                     item.fading = state == State::Fading;
                     if (state == State::Waiting && now >= item.until) {
                         ++s.expired;
                         return true;
                     }
-                    if (state == State::Ignore) return true;
                     item.leaving = state == State::Ready;
                 }
                 const auto stage = item.leaving ? Leave(item.form, frame, now) : Stage::Queued;
@@ -215,20 +323,22 @@ class ObjectHandoff {
                     const auto form = rows[i].form;
                     auto end = i + 1;
                     while (end < rows.size() && rows[end].form == form) ++end;
-                    ++s.probes;
-                    const auto state = probe(form, cell);
+                    const auto result = probe(form, cell, complete ? s.mismatches.joined : s.mismatches.partial, true);
+                    const auto state = result.state;
                     // The game's own copy of a large reference was on screen before. Ours has nothing to blend out.
                     const bool known = state == State::Ready && std::ranges::binary_search(native, form) &&
                                        !Leaving(form) && !std::ranges::binary_search(shownBefore_, form);
                     const auto stage = state == State::Ready && !known ? Leave(form, frame, now) : Stage::Gone;
                     const bool leaving = stage != Stage::Gone;
-                    const bool hold = complete && (state == State::Waiting || state == State::Fading || leaving);
-                    const bool early = !complete && state == State::Ready && !leaving;
+                    const bool ready = state == State::Ready || state == State::Native;
+                    const bool pending = state == State::Waiting || state == State::Streaming || Fading(state);
+                    const bool hold = complete && (pending || leaving);
+                    const bool early = !complete && (state == State::Hidden || (ready && !leaving));
                     if (stage == Stage::Fading)
                         dissolving_.insert(dissolving_.end(), rows.begin() + i, rows.begin() + end);
                     if (leaving) {
                         if (!complete && std::ranges::binary_search(native, form)) shownEarly_.push_back(form);
-                    } else if (complete ? state == State::Ready : state == State::Fading)
+                    } else if (complete ? ready : pending)
                         if (std::ranges::binary_search(native, form)) {
                             if (complete) waiting_.push_back({cell, form, now + watchSeconds, false, true});
                             else shownEarly_.push_back(form);
@@ -236,7 +346,8 @@ class ObjectHandoff {
                     if (hold || early) {
                         exceptions_.insert(exceptions_.end(), rows.begin() + i, rows.begin() + end);
                         if (hold) {
-                            waiting_.push_back({cell, form, now + maxHoldSeconds, state == State::Fading, false, leaving});
+                            waiting_.push_back({cell, form, now + maxHoldSeconds, state == State::Fading, false, leaving,
+                                                result.mismatchedLiveBase != 0});
                             ++s.held;
                         } else ++s.early;
                     }
@@ -269,7 +380,7 @@ class ObjectHandoff {
     }
 
   private:
-    struct Pending { std::uint32_t cell, form; double until; bool fading, watched{}, leaving{}; };
+    struct Pending { std::uint32_t cell, form; double until; bool fading, watched{}, leaving{}, awaitingBase{}; };
     enum class Stage : std::uint8_t { Queued, Fading, Gone };
     struct Leaver { std::uint32_t form; Stage stage; std::uint64_t seen; };
 

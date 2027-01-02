@@ -27,6 +27,7 @@ struct CookedPlacementQuery {
     std::uint32_t worldFlags = 0;
     bool hasSnow = false;
     bool inObjectPlacements = false;
+    std::uint32_t cookedBaseFormId = 0; // In-memory query only. The live base can lag a seasonal cook.
 };
 
 // One row for each piece of an ordinary placed object. The index is local

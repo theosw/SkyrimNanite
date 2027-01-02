@@ -91,7 +91,7 @@ cbuffer GrassCB : register(b3)
     float  GrassFullDistance; // 0 keeps every plant at any distance
     float  GrassThinPixels;   // plants with a smaller radius on screen use the thinned draw
     uint   GrassLeavingCount;
-    uint   GrassMipBiasRow;
+    uint   GrassMipBiasIndex;
     uint4  GrassLeaving[8];   // cell << 16 | share of its plants still drawn
     float  GrassBrightnessScale;
     float  GrassSaturationScale;
@@ -548,8 +548,8 @@ struct GrassVSOut
 #if GRASS_MATERIAL
     float3 normal : TEXCOORD3;
     float3 clump : TEXCOORD4;
-    nointerpolation uint flags : TEXCOORD5;  // kSgrsMesh*
 #endif
+    nointerpolation uint flags : TEXCOORD5;  // kSgrsMesh*
 };
 
 GrassVSOut TransformGrassVertex(GrassInstance inst, GrassMesh mesh, uint index)
@@ -577,8 +577,8 @@ GrassVSOut TransformGrassVertex(GrassInstance inst, GrassMesh mesh, uint index)
     const float3 n = DecodeOctahedralSnorm16(v.normal), up = DecodeOctahedralSnorm16(v.clump);
     o.normal = float3(c * n.x - s * n.y, s * n.x + c * n.y, n.z);
     o.clump = float3(c * up.x - s * up.y, s * up.x + c * up.y, up.z);
-    o.flags = mesh.materialFlags;
 #endif
+    o.flags = mesh.materialFlags;
     return o;
 }
 
@@ -729,6 +729,36 @@ GrassPSOut ShadeGrass(float3 diffuse, float3 paint, uint packed, float4 position
     return o;
 }
 
+// Below 16 texels a blade is narrower than one, and none of its alpha passes the test any more. The atlas keeps
+// the area of the whole sheet, not of the strips a mesh uses, so distant fields went bare. Stop at that level.
+float4 SampleGrass(float2 uv, uint slice, float footprint, uint flags)
+{
+    const float2 dx = ddx(uv), dy = ddy(uv);
+    const float size = sqrt(max(dot(dx, dx), dot(dy, dy)));
+    footprint = min(footprint, 1.0f / max(16.0f * size, 1.0e-6f));
+    float4 texel = SampleDiffuseAtlasGrad(uv, slice, dx * footprint, dy * footprint);
+    // Below 64 texels a level also mixes the blades with the empty sheet around them, often brown, and green fields
+    // faded to its color. Keep the alpha, but take the color from what is solid within the pixel at that level.
+    const float fine = 1.0f / max(64.0f * size, 1.0e-6f);
+    [branch] if (fine < footprint)
+    {
+        const float2 gx = dx * fine, gy = dy * fine;
+        const float2 a = (dx + dy) * (0.25f * footprint), b = (dx - dy) * (0.25f * footprint);
+        float2 taps[4] = {uv + a, uv - a, uv + b, uv - b};
+        float4 sum = float4(texel.rgb, 1.0f) * 0.02f; // nothing solid there
+        [unroll] for (uint i = 0; i < 4; ++i)
+        {
+            // The lower half of a stacked sheet holds normals, not color. Stay inside the 64-texel mip half-texel
+            // centers (0.5/64 = 0.0078125) so LinearWrap bilinear filtering never crosses y=0 or y=0.5.
+            if ((flags & 4u) != 0u) taps[i].y = clamp(taps[i].y, 0.008f, 0.492f);
+            const float4 tap = SampleDiffuseAtlasGrad(taps[i], slice, gx, gy);
+            sum += float4(tap.rgb, 1.0f) * tap.a;
+        }
+        texel.rgb = sum.rgb / sum.a;
+    }
+    return texel;
+}
+
 #if GRASS_MATERIAL
 // Layout read by tools/native_lighting/NativeGrass.hlsl. The emission target stays clear.
 struct GrassMaterialOut
@@ -750,9 +780,9 @@ GrassMaterialOut PSGrassMaterial(GrassVSOut input, bool frontFace : SV_IsFrontFa
 {
     const uint slice = input.mat.x & 0xffffu;
     // Blades darken with every mip, so the level must be the one native grass reads.
-    // Older CS releases (e.g. 1.0.0) have no MipBias in b5 and pass GrassMipBiasRow >= 37.
-    const float mipScale = GrassMipBiasRow < 37u ? exp2(HostShared[GrassMipBiasRow].w) : 1.0f;
-    const float4 texel = SampleDiffuseAtlas(input.uv, slice, mipScale);
+    // Older CS releases (e.g. 1.0.0) have no MipBias in b5 and pass GrassMipBiasIndex >= 148.
+    const float mipScale = GrassMipBiasIndex < 148u ? exp2(HostShared[GrassMipBiasIndex >> 2][GrassMipBiasIndex & 3]) : 1.0f;
+    const float4 texel = SampleGrass(input.uv, slice, mipScale, input.flags);
     const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (tex.a < asfloat(input.mat.y)) discard;
     const uint weight = (input.mat.x >> 16) & 255u;
@@ -774,7 +804,7 @@ GrassMaterialOut PSGrassMaterial(GrassVSOut input, bool frontFace : SV_IsFrontFa
 GrassPSOut PSGrass(GrassVSOut input)
 {
     const uint slice = input.mat.x & 0xffffu;
-    const float4 texel = SampleDiffuseAtlas(input.uv, slice);
+    const float4 texel = SampleGrass(input.uv, slice, 1.0f, input.flags);
     const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
     const uint weight = (input.mat.x >> 16) & 255u;
     // Keep the atlas gradients before any discard. Outside the transition,

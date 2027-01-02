@@ -97,14 +97,25 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         hash = (hash ^ materialStreamPoolMB) * 1099511628211ull;
         hash = (hash ^ materialStreamBudgetMBPerFrame) * 1099511628211ull;
     }
-    if (gpuBvhCull) hash = (hash ^ 0x42564831u) * 1099511628211ull;
+    if (gpuBvhCull) {
+        hash = (hash ^ 0x42564831u) * 1099511628211ull;
+        hash = (hash ^ (0x42564D00u ^ gpuBvhMinClusters)) * 1099511628211ull;
+    }
     if (compactStreamingPool) hash = (hash ^ 0x43535031u) * 1099511628211ull;
+    if (naniteBitstreamCompression) hash = (hash ^ 0x4E424331u) * 1099511628211ull;
+    if (snanV2Format) hash = (hash ^ 0x534E5632u) * 1099511628211ull;
+    if (compressedVramPool) {
+        hash = (hash ^ 0x4356524Du) * 1099511628211ull;
+        hash = (hash ^ decodedCacheMB) * 1099511628211ull;
+    }
     if (activeCellWhitelist) {
         hash = (hash ^ 0x4143574Cu) * 1099511628211ull;
         hash = (hash ^ activeCellWhitelistScope) * 1099511628211ull;
         hash = (hash ^ static_cast<std::uint32_t>(activeCellWhitelistAllowEnvMap)) * 1099511628211ull;
         hash = (hash ^ activeCellWhitelistMinRing) * 1099511628211ull;
         if (activeCellWhitelistAllowTwoSided) hash = (hash ^ 0x32534944u) * 1099511628211ull;
+        if (activeCellEarlySuppress) hash = (hash ^ 0x4541524Cu) * 1099511628211ull;
+        if (activeCellNearShadows) hash = (hash ^ 0x4E454152u) * 1099511628211ull;
     }
     if (naniteShadowLod) hash = (hash ^ 0x4E534C31u) * 1099511628211ull;
     if (naniteShadowSwRaster) hash = (hash ^ 0x4E535732u) * 1099511628211ull;
@@ -138,6 +149,10 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         const std::uint32_t swayBits = (std::uint32_t(treeSway) | (std::uint32_t(csSnowCover) << 1));
         hash = (hash ^ (0x53574100u | swayBits)) * 1099511628211ull;
         hash = (hash ^ std::bit_cast<std::uint32_t>(treeSwayStrength)) * 1099511628211ull;
+    }
+    if (treeSwayDisableDistance != 0.f) {
+        hash = (hash ^ 0x57504F44u) * 1099511628211ull;
+        hash = (hash ^ std::bit_cast<std::uint32_t>(treeSwayDisableDistance)) * 1099511628211ull;
     }
     if (!worldMap) hash = (hash ^ 0x574D4150u) * 1099511628211ull;
     if (debugMode && (debugSplit > 0.f || debugSplitSweep)) {
@@ -494,7 +509,14 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     if (matBudgetMB >= 1 && matBudgetMB <= 512)
         c.materialStreamBudgetMBPerFrame = static_cast<std::uint32_t>(matBudgetMB);
     c.gpuBvhCull = ini.GetBoolValue(section, "GpuBvhCull", c.gpuBvhCull);
+    const auto bvhMinClusters = ini.GetLongValue(section, "GpuBvhMinClusters", static_cast<long>(c.gpuBvhMinClusters));
+    c.gpuBvhMinClusters = static_cast<std::uint32_t>(std::clamp<long>(bvhMinClusters, 0l, 4096l));
     c.compactStreamingPool = ini.GetBoolValue(section, "CompactStreamingPool", c.compactStreamingPool);
+    c.naniteBitstreamCompression = ini.GetBoolValue(section, "NaniteBitstreamCompression", c.naniteBitstreamCompression);
+    c.snanV2Format = ini.GetBoolValue(section, "SnanV2Format", c.snanV2Format);
+    c.compressedVramPool = ini.GetBoolValue(section, "CompressedVramPool", c.compressedVramPool);
+    const auto decodedCacheMB = ini.GetLongValue(section, "DecodedCacheMB", static_cast<long>(c.decodedCacheMB));
+    c.decodedCacheMB = static_cast<std::uint32_t>(std::clamp<long>(decodedCacheMB, 8, 256));
     c.enableHiZ = ini.GetBoolValue(section, "EnableHiZ", c.enableHiZ);
     c.sceneDepthHiZ = ini.GetBoolValue(section, "SceneDepthHiZ", c.sceneDepthHiZ);
     c.repairWaterHorizon = ini.GetBoolValue(section, "RepairWaterHorizon", c.repairWaterHorizon);
@@ -521,6 +543,8 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.activeCellStaticNanite = ini.GetBoolValue(section, "ActiveCellStaticNanite", false);
     c.activeCellWhitelistCensus = ini.GetBoolValue(section, "ActiveCellWhitelistCensus", false);
     c.activeCellWhitelist = ini.GetBoolValue(section, "ActiveCellWhitelist", false);
+    c.activeCellEarlySuppress = ini.GetBoolValue(section, "ActiveCellEarlySuppress", false);
+    c.activeCellNearShadows = ini.GetBoolValue(section, "ActiveCellNearShadows", false);
     const auto wlScope = ini.GetLongValue(section, "ActiveCellWhitelistScope", static_cast<long>(c.activeCellWhitelistScope));
     if (wlScope >= 1 && wlScope <= 2)
         c.activeCellWhitelistScope = static_cast<std::uint32_t>(wlScope);
@@ -567,6 +591,9 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto swayStrength = ini.GetDoubleValue(section, "TreeSwayStrength", c.treeSwayStrength);
     if (std::isfinite(swayStrength) && swayStrength >= 0.0 && swayStrength <= 3.0)
         c.treeSwayStrength = static_cast<float>(swayStrength);
+    const auto swayDisableDist = ini.GetDoubleValue(section, "TreeSwayDisableDistance", c.treeSwayDisableDistance);
+    if (std::isfinite(swayDisableDist) && swayDisableDist >= 0.0 && swayDisableDist <= 200000.0)
+        c.treeSwayDisableDistance = static_cast<float>(swayDisableDist);
     c.csSnowCover = ini.GetBoolValue(section, "CSSnowCover", c.csSnowCover);
     c.enableDistantGrass = ini.GetBoolValue(section, "EnableDistantGrass", c.enableDistantGrass);
     c.enableGrassLod = ini.GetBoolValue(section, "EnableGrassLOD", c.enableGrassLod);

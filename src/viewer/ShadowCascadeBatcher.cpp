@@ -188,6 +188,15 @@ namespace snan::viewer
         };
         static_assert(sizeof(ShadowDagCascadeCB) == 368);
 
+        struct ShadowDagCascadeWpoCB
+        {
+            ShadowDagCascadeCB base;
+            // Track 2 M0: UE 5.8 WPO Disable Distance + Tree Wind (bytes 368..399)
+            float treeWind[4];
+            float wpoCameraAndCutoff[4];
+        };
+        static_assert(sizeof(ShadowDagCascadeWpoCB) == 400);
+
         struct ShadowVsmCB
         {
             std::uint32_t pageDirtyMask[8];
@@ -230,6 +239,14 @@ namespace snan::viewer
         };
         static_assert(sizeof(ShadowViewParamsGpu) == 320);
 
+        struct ShadowViewParamsWpoGpu
+        {
+            ShadowViewParamsGpu base;
+            float treeWind[4];
+            float wpoCameraAndCutoff[4];
+        };
+        static_assert(sizeof(ShadowViewParamsWpoGpu) == 352);
+
         struct ShadowMultiViewCB
         {
             std::uint32_t viewCount;
@@ -243,6 +260,20 @@ namespace snan::viewer
             ShadowViewParamsGpu views[ShadowCascadeBatcher::kMaxMultiViews];
         };
         static_assert(sizeof(ShadowMultiViewCB) == 1312);
+
+        struct ShadowMultiViewWpoCB
+        {
+            std::uint32_t viewCount;
+            std::uint32_t activeViewsMask;
+            std::uint32_t sharedActiveCount;
+            std::uint32_t sharedActiveRowGroups;
+            std::uint32_t multiViewFlags;
+            std::uint32_t pad0;
+            std::uint32_t pad1;
+            std::uint32_t pad2;
+            ShadowViewParamsWpoGpu views[ShadowCascadeBatcher::kMaxMultiViews];
+        };
+        static_assert(sizeof(ShadowMultiViewWpoCB) == 1440);
 
         constexpr std::uint32_t kMvCounterBytes = 192u;
         constexpr std::uint32_t kMvCounterReadbackBytes = 128u; // First 32 uints (through MV_CNT_BUCKET_TRIS[11])
@@ -674,6 +705,16 @@ namespace snan::viewer
         m_vsDagParabolicAlpha.Reset();
         m_psDagAlpha.Reset();
         m_dagCascadeCB.Reset();
+        m_csDagInstCullWpo.Reset();
+        m_csDagGroupClusterCullWpo.Reset();
+        m_csDagCoarseFallbackWpo.Reset();
+        m_vsDagDepthWpo.Reset();
+        m_vsDagAlphaWpo.Reset();
+        m_vsDagParabolicDepthWpo.Reset();
+        m_vsDagParabolicAlphaWpo.Reset();
+        m_dagWpoCascadeCB.Reset();
+        m_dagWpoShadersCompiled = false;
+        m_dagWpoShadersFailed = false;
         m_dagCounters.Reset();
         m_dagCountersSrv.Reset();
         m_dagCountersUav.Reset();
@@ -719,7 +760,13 @@ namespace snan::viewer
         m_csMvCoarseFallback.Reset();
         m_csMvFinalizeRetry.Reset();
         m_csMvEmitIndices.Reset();
+        m_csMvInstCullWpo.Reset();
+        m_csMvGroupClusterCullWpo.Reset();
+        m_csMvCoarseFallbackWpo.Reset();
         m_mvCB.Reset();
+        m_mvWpoCB.Reset();
+        m_mvWpoShadersCompiled = false;
+        m_mvWpoShadersFailed = false;
         m_mvCounters.Reset();
         m_mvCountersUav.Reset();
         m_mvArgs.Reset();
@@ -957,6 +1004,11 @@ namespace snan::viewer
     // =========================================================================================
     void ShadowCascadeBatcher::ClearScene()
     {
+        m_hasActivityFrame = false;
+        m_activityFrame = 0u;
+        m_ranSwThisFrame = false;
+        m_ranVsmThisFrame = false;
+        m_ranMvThisFrame = false;
         // Let old queries finish without blocking or publishing counts from another cell.
         for (auto& ring : m_rings) {
             ring.latest = {};
@@ -1011,6 +1063,8 @@ namespace snan::viewer
         m_dagSwSurvivorsUav.Reset();
         m_dagSwSurvivorCapacity = 0;
         m_dagWorldSpheres.clear();
+        m_dagSwayInstances.clear();
+        m_dagIsSwayInstance.clear();
         InvalidateVsmCache();
         m_dagGroupChunkCapacity = 0;
         m_dagSurvivorCapacity = 0;
@@ -1211,6 +1265,8 @@ namespace snan::viewer
             st.accumShiftX = 0;
             st.accumShiftY = 0;
             st.pendingDirtyMask.fill(0u);
+            st.prevSwaying.clear();
+            st.prevSwayAmp = 0.0f;
         }
     }
 
@@ -1226,9 +1282,14 @@ namespace snan::viewer
             word = updated;
             m_hiddenDirty = true;
             if (m_dagMode && instanceIndex < m_dagWorldSpheres.size()) {
-                const auto& sphere = m_dagWorldSpheres[instanceIndex];
+                const auto& baseSphere = m_dagWorldSpheres[instanceIndex];
+                const bool isSway = (instanceIndex < m_dagIsSwayInstance.size()) && (m_dagIsSwayInstance[instanceIndex] != 0u);
                 for (VsmCascadeState& st : m_vsmStates) {
                     if (st.valid) {
+                        std::array<float, 4> sphere = baseSphere;
+                        if (isSway && st.prevSwayAmp > 0.0f) {
+                            sphere[3] += 1.6f * st.prevSwayAmp;
+                        }
                         VsmMarkSphereDirty(st.viewProjRel, st.posAdjust, st.quadW, st.quadH, sphere, st.pendingDirtyMask);
                     }
                 }
@@ -1333,6 +1394,7 @@ namespace snan::viewer
         if (m_dagMode) {
             return RenderCascadeDag(cascade, outStats);
         }
+        RecordFrameActivity(cascade.sourceFrame, false, false, false);
         ID3D11DeviceContext* ctx = m_context.Get();
 
         // ---- rasterizer states (cloned live bias, forced scissor) -----------------------------------------
@@ -2015,6 +2077,12 @@ namespace snan::viewer
         if (m_mvCB) {
             m3 += sizeof(ShadowMultiViewCB);
         }
+        if (m_mvWpoCB) {
+            m3 += sizeof(ShadowMultiViewWpoCB);
+        }
+        if (m_dagWpoCascadeCB) {
+            m2 += sizeof(ShadowDagCascadeWpoCB);
+        }
         if (m_mvCounters) {
             m3 += kMvCounterBytes;
         }
@@ -2194,6 +2262,66 @@ namespace snan::viewer
             return false;
         }
         m_dagShadersCompiled = true;
+        return true;
+    }
+
+    bool ShadowCascadeBatcher::EnsureDagWpoShaders(std::string* outError)
+    {
+        if (m_dagWpoShadersCompiled) {
+            return true;
+        }
+        if (m_dagWpoShadersFailed) {
+            return false;
+        }
+        if (!m_initialized || !m_device || m_shaderDir.empty()) {
+            SetError(outError, "ShadowCascadeBatcher::EnsureDagWpoShaders called before Initialize.");
+            return false;
+        }
+        if (!m_allowSyncM2M3Compile) {
+            SetError(outError, "ShadowCascadeBatcher::EnsureDagWpoShaders: synchronous render-thread compile disabled.");
+            return false;
+        }
+        std::vector<std::uint8_t> dxbc;
+        auto compile = [&](const wchar_t* file, const char* entry, const char* target, const D3D_SHADER_MACRO* macros) -> bool {
+            return D3D11NaniteRenderer::CompileCachedShaderFile(m_shaderDir, file, entry, target, macros, dxbc, outError);
+        };
+        const D3D_SHADER_MACRO csWpo[] = { { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO depthOnly[] = { { "SHADOW_ALPHA_TEST", "0" }, { "SHADOW_PARABOLOID", "0" }, { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO alphaTest[] = { { "SHADOW_ALPHA_TEST", "1" }, { "SHADOW_PARABOLOID", "0" }, { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO pbDepthOnly[] = { { "SHADOW_ALPHA_TEST", "0" }, { "SHADOW_PARABOLOID", "1" }, { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+        const D3D_SHADER_MACRO pbAlphaTest[] = { { "SHADOW_ALPHA_TEST", "1" }, { "SHADOW_PARABOLOID", "1" }, { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+
+        ComPtr<ID3D11ComputeShader> c0, c1, c2;
+        ComPtr<ID3D11VertexShader> v0, v1, v2, v3;
+        ComPtr<ID3D11Buffer> wpoCb;
+        if (!compile(L"NaniteShadowDagCS.hlsl", "CSShadowDagInstanceCull", "cs_5_0", csWpo) ||
+            FAILED(m_device->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c0.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagCS.hlsl", "CSShadowDagGroupClusterCull", "cs_5_0", csWpo) ||
+            FAILED(m_device->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c1.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagCS.hlsl", "CSShadowDagCoarseFallback", "cs_5_0", csWpo) ||
+            FAILED(m_device->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c2.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", "vs_5_0", depthOnly) ||
+            FAILED(m_device->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, v0.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", "vs_5_0", alphaTest) ||
+            FAILED(m_device->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, v1.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", "vs_5_0", pbDepthOnly) ||
+            FAILED(m_device->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, v2.ReleaseAndGetAddressOf())) ||
+            !compile(L"NaniteShadowDagDraw.hlsl", "VSShadowDagMain", "vs_5_0", pbAlphaTest) ||
+            FAILED(m_device->CreateVertexShader(dxbc.data(), dxbc.size(), nullptr, v3.ReleaseAndGetAddressOf())) ||
+            FAILED(CreateConstantBuffer(m_device.Get(), sizeof(ShadowDagCascadeWpoCB), nullptr, true, wpoCb))) {
+            m_dagWpoShadersFailed = true;
+            return false;
+        }
+        m_csDagInstCullWpo = std::move(c0);
+        m_csDagGroupClusterCullWpo = std::move(c1);
+        m_csDagCoarseFallbackWpo = std::move(c2);
+        m_vsDagDepthWpo = std::move(v0);
+        m_vsDagAlphaWpo = std::move(v1);
+        m_vsDagParabolicDepthWpo = std::move(v2);
+        m_vsDagParabolicAlphaWpo = std::move(v3);
+        m_dagWpoCascadeCB = std::move(wpoCb);
+        m_dagWpoShadersCompiled = true;
+        RecomputeAuxBytes();
         return true;
     }
 
@@ -2694,8 +2822,10 @@ namespace snan::viewer
             const bool instNonUniform = nonUniform || ((src.flags & kShadowFlagNonUniform) != 0u);
             const bool instDoubleSided = (src.flags & kShadowFlagDoubleSided) != 0u;
             const bool instAlphaTest = (src.flags & kShadowFlagAlphaTest) != 0u;
+            const bool instTreeSway = (src.flags & kShadowFlagTreeSway) != 0u;
             dst.assetIndex = src.assetIndex;
-            dst.flags = (instNonUniform ? 1u : 0u) | (instDoubleSided ? 2u : 0u) | (instAlphaTest ? 4u : 0u);
+            dst.flags = (instNonUniform ? 1u : 0u) | (instDoubleSided ? 2u : 0u) |
+                        (instAlphaTest ? 4u : 0u) | (instTreeSway ? 8u : 0u);
             dst.maxScale = maxScale;
             dst.pad = 0u;
             if ((src.flags & kShadowFlagHidden) != 0u) {
@@ -2895,8 +3025,19 @@ namespace snan::viewer
         }
         m_hiddenBits = p.hiddenBits;
         m_dagWorldSpheres.resize(p.instGpu.size());
+        m_dagSwayInstances.clear();
+        m_dagIsSwayInstance.assign(p.instGpu.size(), 0u);
         for (std::size_t i = 0; i < p.instGpu.size(); ++i) {
             std::memcpy(m_dagWorldSpheres[i].data(), p.instGpu[i].worldSphere, sizeof(m_dagWorldSpheres[i]));
+            if ((p.instGpu[i].flags & 8u) != 0u) {
+                DagSwayInstance sw{};
+                sw.instanceIndex = static_cast<std::uint32_t>(i);
+                sw.originX = p.instGpu[i].worldRow0[3];
+                sw.originY = p.instGpu[i].worldRow1[3];
+                sw.worldSphere = m_dagWorldSpheres[i];
+                m_dagSwayInstances.push_back(sw);
+                m_dagIsSwayInstance[i] = 1u;
+            }
         }
         m_dispatchRowGroups = dispatchRowGroups;
         m_dispatchX = dispatchX;
@@ -3152,7 +3293,8 @@ namespace snan::viewer
             di.worldRow2 = inst.worldRow2;
             di.worldSphere = inst.worldSphere;
             di.maxScale = 0.0f; // derive from transform
-            di.flags = inst.flags & (kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided | kShadowFlagAlphaTest);
+            di.flags = inst.flags & (kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided |
+                                     kShadowFlagAlphaTest | kShadowFlagTreeSway);
             dagInstances.push_back(di);
         }
         return UploadDagScene(assets, diffuseSlices, dagInstances, outError);
@@ -3288,6 +3430,8 @@ namespace snan::viewer
             nextVsmSt.accumShiftX = 0;
             nextVsmSt.accumShiftY = 0;
             nextVsmSt.pendingDirtyMask.fill(0u);
+            nextVsmSt.prevSwaying.clear();
+            nextVsmSt.prevSwayAmp = 0.0f;
             commitVsmState = true;
         } else if (isOrtho && !cascade.isParabolic && quadW <= kVsmMaxQuadDim && quadH <= kVsmMaxQuadDim) {
             const double invCur = 1.0 / static_cast<double>(vp._44);
@@ -3304,6 +3448,8 @@ namespace snan::viewer
                 nextVsmSt.valid = false;
                 nextVsmSt.hasPrevLinear = false;
                 nextVsmSt.pendingDirtyMask.fill(0u);
+                nextVsmSt.prevSwaying.clear();
+                nextVsmSt.prevSwayAmp = 0.0f;
                 commitVsmState = true;
             } else {
                 constexpr double kMaxLinearErrPx = 0.05;
@@ -3321,6 +3467,8 @@ namespace snan::viewer
                     nextVsmSt.accumShiftX = 0;
                     nextVsmSt.accumShiftY = 0;
                     nextVsmSt.pendingDirtyMask.fill(0u);
+                    nextVsmSt.prevSwaying.clear();
+                    nextVsmSt.prevSwayAmp = 0.0f;
                     std::memcpy(nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
                     nextVsmSt.hasPrevLinear = true;
                     commitVsmState = true;
@@ -3411,6 +3559,41 @@ namespace snan::viewer
                                     }
                                 }
                                 evictPages = VsmCountDirtyPages(evictMask);
+                                // Track 2 M0: UE 5.8 WPO Disable Distance dirty-page invalidation for swaying trees.
+                                // Gate CPU invalidation on GPU WPO shader availability so sync-disabled / fallback runs never dirty pages without GPU sway.
+                                const float rawSwayAmp = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+                                const float curSwayAmp = (!m_dagSwayInstances.empty() && rawSwayAmp > 0.0f && EnsureDagWpoShaders(nullptr))
+                                    ? rawSwayAmp : 0.0f;
+                                nextVsmSt.prevSwayAmp = curSwayAmp;
+                                if (!m_dagSwayInstances.empty()) {
+                                    const float wpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+                                    const float wpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+                                    const float swayCutoff = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 1e-3f)
+                                        ? cascade.treeSwayDisableDistance : 0.0f;
+                                    nextVsmSt.prevSwaying.assign(m_dagSwayInstances.size(), 0u);
+                                    const float maxSwayPad = 1.6f * std::max(curSwayAmp, vsmSt.prevSwayAmp);
+                                    for (std::size_t si = 0; si < m_dagSwayInstances.size(); ++si) {
+                                        const auto& sw = m_dagSwayInstances[si];
+                                        const bool hidden = (sw.instanceIndex < m_instanceCount) &&
+                                            (((m_hiddenBits[sw.instanceIndex >> 5u] >> (sw.instanceIndex & 31u)) & 1u) != 0u);
+                                        const bool wasSwaying = (si < vsmSt.prevSwaying.size()) && (vsmSt.prevSwaying[si] != 0u);
+                                        bool isSwaying = false;
+                                        if (!hidden && curSwayAmp > 0.0f) {
+                                            const float distXY = std::hypot(sw.originX - wpoCamX, sw.originY - wpoCamY);
+                                            const bool inGlobalFade = (distXY - sw.worldSphere[3]) < 80000.0f;
+                                            isSwaying = inGlobalFade && ((swayCutoff <= 0.0f) || (distXY < swayCutoff));
+                                        }
+                                        nextVsmSt.prevSwaying[si] = isSwaying ? 1u : 0u;
+                                        if (isSwaying || wasSwaying) {
+                                            std::array<float, 4> padded = sw.worldSphere;
+                                            padded[3] += maxSwayPad;
+                                            VsmMarkSphereDirty(vp, cascade.posAdjust, quadW, quadH, padded, evictMask);
+                                        }
+                                    }
+                                    evictPages = VsmCountDirtyPages(evictMask);
+                                } else {
+                                    nextVsmSt.prevSwaying.clear();
+                                }
 
                                 // Compute pixel-exact disjoint exposed border strips (avoids 64-px over-invalidation on small pans).
                                 std::uint32_t remX0 = 0u, remX1 = quadW;
@@ -3465,6 +3648,30 @@ namespace snan::viewer
                         nextVsmSt.anchorPosAdjust[2] = static_cast<double>(cascade.posAdjust.z);
                         nextVsmSt.accumShiftX = 0;
                         nextVsmSt.accumShiftY = 0;
+                        // Record initial swaying mask on cold/full redraw so next frame detects swaying -> static.
+                        const float rawSwayAmp = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+                        const float curSwayAmp = (!m_dagSwayInstances.empty() && rawSwayAmp > 0.0f && EnsureDagWpoShaders(nullptr))
+                            ? rawSwayAmp : 0.0f;
+                        nextVsmSt.prevSwayAmp = curSwayAmp;
+                        if (!m_dagSwayInstances.empty()) {
+                            const float wpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+                            const float wpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+                            const float swayCutoff = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 1e-3f)
+                                ? cascade.treeSwayDisableDistance : 0.0f;
+                            nextVsmSt.prevSwaying.assign(m_dagSwayInstances.size(), 0u);
+                            for (std::size_t si = 0; si < m_dagSwayInstances.size(); ++si) {
+                                const auto& sw = m_dagSwayInstances[si];
+                                const bool hidden = (sw.instanceIndex < m_instanceCount) &&
+                                    (((m_hiddenBits[sw.instanceIndex >> 5u] >> (sw.instanceIndex & 31u)) & 1u) != 0u);
+                                if (!hidden && curSwayAmp > 0.0f) {
+                                    const float distXY = std::hypot(sw.originX - wpoCamX, sw.originY - wpoCamY);
+                                    const bool inGlobalFade = (distXY - sw.worldSphere[3]) < 80000.0f;
+                                    nextVsmSt.prevSwaying[si] = (inGlobalFade && ((swayCutoff <= 0.0f) || (distXY < swayCutoff))) ? 1u : 0u;
+                                }
+                            }
+                        } else {
+                            nextVsmSt.prevSwaying.clear();
+                        }
                     }
                     nextVsmSt.valid = true;
                     std::memcpy(nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
@@ -3583,8 +3790,12 @@ namespace snan::viewer
                 nextVsmSt.accumShiftX = 0;
                 nextVsmSt.accumShiftY = 0;
                 nextVsmSt.pendingDirtyMask.fill(0u);
+                nextVsmSt.prevSwaying.clear();
+                nextVsmSt.prevSwayAmp = 0.0f;
                 m_vsmStates[cascade.cascadeIndex].valid = false;
                 m_vsmStates[cascade.cascadeIndex].pendingDirtyMask.fill(0u);
+                m_vsmStates[cascade.cascadeIndex].prevSwaying.clear();
+                m_vsmStates[cascade.cascadeIndex].prevSwayAmp = 0.0f;
             }
         }
         if (useVsm && dirtyPages == 0u) {
@@ -3607,6 +3818,7 @@ namespace snan::viewer
             if (commitVsmState) {
                 vsmSt = nextVsmSt;
             }
+            RecordFrameActivity(cascade.sourceFrame, false, true, false);
             if (slot) {
                 ctx->End(slot->end.Get());
                 ctx->End(slot->disjoint.Get());
@@ -3701,6 +3913,8 @@ namespace snan::viewer
         ccb.depthBiasClamp = rd.DepthBiasClamp;
         ccb.slopeScaledDepthBias = rd.SlopeScaledDepthBias;
         ccb.swSurvivorCapacity = swCap;
+        const float windAmp = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+        const bool useDagWpo = !m_dagSwayInstances.empty() && windAmp > 0.0f && EnsureDagWpoShaders(nullptr);
 
         DirectX::XMVECTOR det{};
         const DirectX::XMMATRIX invVp = DirectX::XMMatrixInverse(&det, DirectX::XMLoadFloat4x4(&vp));
@@ -3794,16 +4008,34 @@ namespace snan::viewer
             }
         }
 
+        ID3D11Buffer* activeCascadeCB = useDagWpo ? m_dagWpoCascadeCB.Get() : m_dagCascadeCB.Get();
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->Map(m_dagCascadeCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        if (FAILED(ctx->Map(activeCascadeCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
             if (slot) {
                 ctx->End(slot->end.Get());
                 ctx->End(slot->disjoint.Get());
             }
             return false;
         }
-        std::memcpy(mapped.pData, &ccb, sizeof(ccb));
-        ctx->Unmap(m_dagCascadeCB.Get(), 0);
+        if (useDagWpo) {
+            ShadowDagCascadeWpoCB wcb{};
+            wcb.base = ccb;
+            const float wpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+            const float wpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+            wcb.treeWind[0] = cascade.treeWind.x;
+            wcb.treeWind[1] = cascade.treeWind.y;
+            wcb.treeWind[2] = windAmp;
+            wcb.treeWind[3] = cascade.treeWind.w;
+            wcb.wpoCameraAndCutoff[0] = wpoCamX;
+            wcb.wpoCameraAndCutoff[1] = wpoCamY;
+            wcb.wpoCameraAndCutoff[2] = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 0.0f)
+                ? cascade.treeSwayDisableDistance : 0.0f;
+            wcb.wpoCameraAndCutoff[3] = 0.0f;
+            std::memcpy(mapped.pData, &wcb, sizeof(wcb));
+        } else {
+            std::memcpy(mapped.pData, &ccb, sizeof(ccb));
+        }
+        ctx->Unmap(activeCascadeCB, 0);
 
         // ---- Cluster-DAG cull + index emit (+ optional M2 SW micro-tri shadow raster) --------------------
         const UINT zero[4] = { 0u, 0u, 0u, 0u };
@@ -3816,7 +4048,7 @@ namespace snan::viewer
             m_swDepthClean = true;
         }
 
-        ID3D11Buffer* csCbs[2] = { m_dagSceneCB.Get(), m_dagCascadeCB.Get() };
+        ID3D11Buffer* csCbs[2] = { m_dagSceneCB.Get(), activeCascadeCB };
         ctx->CSSetConstantBuffers(0, 2, csCbs);
 
         // Pass 1: CSShadowDagInstanceCull -> GroupChunks (u0)
@@ -3831,7 +4063,7 @@ namespace snan::viewer
         };
         ctx->CSSetShaderResources(0, 11, srvsP1);
         ctx->CSSetUnorderedAccessViews(0, 5, uavsP1, nullptr);
-        ctx->CSSetShader(m_csDagInstCull.Get(), nullptr, 0);
+        ctx->CSSetShader(useDagWpo ? m_csDagInstCullWpo.Get() : m_csDagInstCull.Get(), nullptr, 0);
         ctx->Dispatch(dispatchX, dispatchY, 1);
 
         // Pass 2: CSShadowDagBuildGroupArgs -> DagIndirectArgs[64]
@@ -3847,7 +4079,7 @@ namespace snan::viewer
         ctx->CSSetUnorderedAccessViews(0, 5, uavsP3, nullptr);
         ID3D11ShaderResourceView* chunksSrv = m_dagGroupChunksSrv.Get();
         ctx->CSSetShaderResources(10, 1, &chunksSrv);
-        ctx->CSSetShader(m_csDagGroupClusterCull.Get(), nullptr, 0);
+        ctx->CSSetShader(useDagWpo ? m_csDagGroupClusterCullWpo.Get() : m_csDagGroupClusterCull.Get(), nullptr, 0);
         ctx->DispatchIndirect(m_dagArgs.Get(), 64u);
 
         // Pass 4: CSShadowDagPrefixAndArgs -> Draw[0,20,40] + Emit[64] + Retry[80] + SwDispatch[96] + SwCopy[112]
@@ -3865,7 +4097,7 @@ namespace snan::viewer
             m_dagSurvivorsUav.Get(), m_dagCountersUav.Get(), nullptr, nullptr, nullptr
         };
         ctx->CSSetUnorderedAccessViews(0, 5, uavsP5, nullptr);
-        ctx->CSSetShader(m_csDagCoarseFallback.Get(), nullptr, 0);
+        ctx->CSSetShader(useDagWpo ? m_csDagCoarseFallbackWpo.Get() : m_csDagCoarseFallback.Get(), nullptr, 0);
         ctx->DispatchIndirect(m_dagArgs.Get(), 80u);
 
         // Pass 6: CSShadowDagFinalizeRetry (immediate 1-thread no-op when normal pass succeeded).
@@ -4027,8 +4259,8 @@ namespace snan::viewer
             ctx->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
             ctx->VSSetShader(m_vsSwCopyTiles.Get(), nullptr, 0);
             ctx->PSSetShader(m_psSwDepthCopy.Get(), nullptr, 0);
-            ctx->VSSetConstantBuffers(1, 1, m_dagCascadeCB.GetAddressOf());
-            ctx->PSSetConstantBuffers(1, 1, m_dagCascadeCB.GetAddressOf());
+            ctx->VSSetConstantBuffers(1, 1, &activeCascadeCB);
+            ctx->PSSetConstantBuffers(1, 1, &activeCascadeCB);
             ID3D11ShaderResourceView* countersSrv = m_dagCountersSrv.Get();
             ctx->VSSetShaderResources(0, 1, &countersSrv);
             ctx->RSSetState(m_rsFullscreenScissor.Get());
@@ -4055,9 +4287,14 @@ namespace snan::viewer
             m_dagMaterialsSrv.Get(), m_dagSurvivorsSrv.Get(), m_dagAssetsSrv.Get()
         };
         ctx->VSSetShaderResources(0, 6, vsSrvs);
-        ctx->VSSetConstantBuffers(1, 1, m_dagCascadeCB.GetAddressOf());
+        ctx->VSSetConstantBuffers(1, 1, &activeCascadeCB);
         ctx->OMSetDepthStencilState(cascade.liveCascadeDSS ? cascade.liveCascadeDSS : m_defaultDss.Get(),
             cascade.liveCascadeDSS ? cascade.stencilRef : 0u);
+
+        ID3D11VertexShader* vsDepth = useDagWpo ? m_vsDagDepthWpo.Get() : m_vsDagDepth.Get();
+        ID3D11VertexShader* vsAlpha = useDagWpo ? m_vsDagAlphaWpo.Get() : m_vsDagAlpha.Get();
+        ID3D11VertexShader* vsPbDepth = useDagWpo ? m_vsDagParabolicDepthWpo.Get() : m_vsDagParabolicDepth.Get();
+        ID3D11VertexShader* vsPbAlpha = useDagWpo ? m_vsDagParabolicAlphaWpo.Get() : m_vsDagParabolicAlpha.Get();
 
         bool alphaBound = false;
         for (std::uint32_t b = 0; b < kBucketCount; ++b) {
@@ -4070,13 +4307,13 @@ namespace snan::viewer
                     m_atlasSrv ? m_atlasSrv.Get() : m_whiteAtlasSrv.Get(),
                     m_overflowAtlasSrv ? m_overflowAtlasSrv.Get() : m_whiteAtlasSrv.Get()
                 };
-                ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicAlpha.Get() : m_vsDagAlpha.Get(), nullptr, 0);
+                ctx->VSSetShader(cascade.isParabolic ? vsPbAlpha : vsAlpha, nullptr, 0);
                 ctx->PSSetShader(m_psDagAlpha.Get(), nullptr, 0);
                 ctx->PSSetShaderResources(10, 2, atlas);
                 ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
                 alphaBound = true;
             } else {
-                ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicDepth.Get() : m_vsDagDepth.Get(), nullptr, 0);
+                ctx->VSSetShader(cascade.isParabolic ? vsPbDepth : vsDepth, nullptr, 0);
                 ctx->PSSetShader(nullptr, nullptr, 0);
             }
             for (std::uint32_t r = 0u; r < drawScissorCount; ++r) {
@@ -4140,6 +4377,7 @@ namespace snan::viewer
                 outStats->dagMode = true;
             }
         }
+        RecordFrameActivity(cascade.sourceFrame, useSwRaster, useVsm, false);
         return true;
     }
 
@@ -4237,6 +4475,48 @@ namespace snan::viewer
             m_mvShadersCompiled = true;
         }
         return EnsureMultiViewStaticBuffers(outError);
+    }
+
+    bool ShadowCascadeBatcher::EnsureMultiViewWpoShaders(std::string* outError)
+    {
+        if (m_mvWpoShadersCompiled) {
+            return true;
+        }
+        if (m_mvWpoShadersFailed) {
+            return false;
+        }
+        if (!m_initialized || !m_device || m_shaderDir.empty()) {
+            return false;
+        }
+        if (!m_allowSyncM2M3Compile) {
+            return false;
+        }
+        ID3D11Device* dev = m_device.Get();
+        std::vector<std::uint8_t> dxbc;
+        const D3D_SHADER_MACRO mvWpo[] = { { "NANITE_SHADOW_WPO", "1" }, { nullptr, nullptr } };
+        auto compile = [&](const char* entry) -> bool {
+            return D3D11NaniteRenderer::CompileCachedShaderFile(
+                m_shaderDir, L"NaniteShadowMultiViewCS.hlsl", entry, "cs_5_0", mvWpo, dxbc, outError);
+        };
+        ComPtr<ID3D11ComputeShader> c0, c1, c2;
+        ComPtr<ID3D11Buffer> mvWpoCb;
+        if (!compile("CSMultiViewInstanceCull") ||
+            FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c0.ReleaseAndGetAddressOf())) ||
+            !compile("CSMultiViewGroupClusterCull") ||
+            FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c1.ReleaseAndGetAddressOf())) ||
+            !compile("CSMultiViewCoarseFallback") ||
+            FAILED(dev->CreateComputeShader(dxbc.data(), dxbc.size(), nullptr, c2.ReleaseAndGetAddressOf())) ||
+            FAILED(CreateConstantBuffer(dev, sizeof(ShadowMultiViewWpoCB), nullptr, true, mvWpoCb))) {
+            m_mvWpoShadersFailed = true;
+            return false;
+        }
+        m_csMvInstCullWpo = std::move(c0);
+        m_csMvGroupClusterCullWpo = std::move(c1);
+        m_csMvCoarseFallbackWpo = std::move(c2);
+        m_mvWpoCB = std::move(mvWpoCb);
+        m_mvWpoShadersCompiled = true;
+        RecomputeAuxBytes();
+        return true;
     }
 
     bool ShadowCascadeBatcher::EnsureMultiViewScratchCapacity(std::uint32_t viewCount)
@@ -4562,6 +4842,8 @@ namespace snan::viewer
             VsmCascadeState nextVsmSt{};
             bool commitVsmState = false;
             ShadowViewParamsGpu gpuParams{};
+            float treeWind[4]{};
+            float wpoCameraAndCutoff[4]{};
         };
 
         std::array<PerViewPrep, kMaxMultiViews> prep{};
@@ -4646,6 +4928,8 @@ namespace snan::viewer
                 pv.nextVsmSt.accumShiftX = 0;
                 pv.nextVsmSt.accumShiftY = 0;
                 pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                pv.nextVsmSt.prevSwaying.clear();
+                pv.nextVsmSt.prevSwayAmp = 0.0f;
                 pv.commitVsmState = true;
             } else if (pv.isOrtho && !cascade.isParabolic && pv.quadW <= kVsmMaxQuadDim && pv.quadH <= kVsmMaxQuadDim) {
                 const double invCur = 1.0 / static_cast<double>(vp._44);
@@ -4660,6 +4944,8 @@ namespace snan::viewer
                     pv.nextVsmSt.valid = false;
                     pv.nextVsmSt.hasPrevLinear = false;
                     pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                    pv.nextVsmSt.prevSwaying.clear();
+                    pv.nextVsmSt.prevSwayAmp = 0.0f;
                     pv.commitVsmState = true;
                 } else {
                     constexpr double kMaxLinearErrPx = 0.05;
@@ -4675,6 +4961,8 @@ namespace snan::viewer
                         pv.nextVsmSt.accumShiftX = 0;
                         pv.nextVsmSt.accumShiftY = 0;
                         pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                        pv.nextVsmSt.prevSwaying.clear();
+                        pv.nextVsmSt.prevSwayAmp = 0.0f;
                         std::memcpy(pv.nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
                         pv.nextVsmSt.hasPrevLinear = true;
                         pv.commitVsmState = true;
@@ -4761,6 +5049,39 @@ namespace snan::viewer
                                         }
                                     }
                                     pv.evictPages = VsmCountDirtyPages(pv.evictMask);
+                                    const float rawSwayAmp = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+                                    const float curSwayAmp = (!m_dagSwayInstances.empty() && rawSwayAmp > 0.0f &&
+                                        EnsureMultiViewWpoShaders(nullptr) && EnsureDagWpoShaders(nullptr)) ? rawSwayAmp : 0.0f;
+                                    pv.nextVsmSt.prevSwayAmp = curSwayAmp;
+                                    if (!m_dagSwayInstances.empty()) {
+                                        const float wpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+                                        const float wpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+                                        const float swayCutoff = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 1e-3f)
+                                            ? cascade.treeSwayDisableDistance : 0.0f;
+                                        pv.nextVsmSt.prevSwaying.assign(m_dagSwayInstances.size(), 0u);
+                                        const float maxSwayPad = 1.6f * std::max(curSwayAmp, vsmSt.prevSwayAmp);
+                                        for (std::size_t si = 0; si < m_dagSwayInstances.size(); ++si) {
+                                            const auto& sw = m_dagSwayInstances[si];
+                                            const bool hidden = (sw.instanceIndex < m_instanceCount) &&
+                                                (((m_hiddenBits[sw.instanceIndex >> 5u] >> (sw.instanceIndex & 31u)) & 1u) != 0u);
+                                            const bool wasSwaying = (si < vsmSt.prevSwaying.size()) && (vsmSt.prevSwaying[si] != 0u);
+                                            bool isSwaying = false;
+                                            if (!hidden && curSwayAmp > 0.0f) {
+                                                const float distXY = std::hypot(sw.originX - wpoCamX, sw.originY - wpoCamY);
+                                                const bool inGlobalFade = (distXY - sw.worldSphere[3]) < 80000.0f;
+                                                isSwaying = inGlobalFade && ((swayCutoff <= 0.0f) || (distXY < swayCutoff));
+                                            }
+                                            pv.nextVsmSt.prevSwaying[si] = isSwaying ? 1u : 0u;
+                                            if (isSwaying || wasSwaying) {
+                                                std::array<float, 4> padded = sw.worldSphere;
+                                                padded[3] += maxSwayPad;
+                                                VsmMarkSphereDirty(vp, cascade.posAdjust, pv.quadW, pv.quadH, padded, pv.evictMask);
+                                            }
+                                        }
+                                        pv.evictPages = VsmCountDirtyPages(pv.evictMask);
+                                    } else {
+                                        pv.nextVsmSt.prevSwaying.clear();
+                                    }
                                     std::uint32_t remX0 = 0u, remX1 = pv.quadW;
                                     if (pv.vsmShiftX > 0) {
                                         const auto sx = static_cast<std::uint32_t>(pv.vsmShiftX);
@@ -4811,6 +5132,29 @@ namespace snan::viewer
                             pv.nextVsmSt.anchorPosAdjust[2] = static_cast<double>(cascade.posAdjust.z);
                             pv.nextVsmSt.accumShiftX = 0;
                             pv.nextVsmSt.accumShiftY = 0;
+                            const float rawSwayAmp = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+                            const float curSwayAmp = (!m_dagSwayInstances.empty() && rawSwayAmp > 0.0f &&
+                                EnsureMultiViewWpoShaders(nullptr) && EnsureDagWpoShaders(nullptr)) ? rawSwayAmp : 0.0f;
+                            pv.nextVsmSt.prevSwayAmp = curSwayAmp;
+                            if (!m_dagSwayInstances.empty()) {
+                                const float wpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+                                const float wpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+                                const float swayCutoff = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 1e-3f)
+                                    ? cascade.treeSwayDisableDistance : 0.0f;
+                                pv.nextVsmSt.prevSwaying.assign(m_dagSwayInstances.size(), 0u);
+                                for (std::size_t si = 0; si < m_dagSwayInstances.size(); ++si) {
+                                    const auto& sw = m_dagSwayInstances[si];
+                                    const bool hidden = (sw.instanceIndex < m_instanceCount) &&
+                                        (((m_hiddenBits[sw.instanceIndex >> 5u] >> (sw.instanceIndex & 31u)) & 1u) != 0u);
+                                    if (!hidden && curSwayAmp > 0.0f) {
+                                        const float distXY = std::hypot(sw.originX - wpoCamX, sw.originY - wpoCamY);
+                                        const bool inGlobalFade = (distXY - sw.worldSphere[3]) < 80000.0f;
+                                        pv.nextVsmSt.prevSwaying[si] = (inGlobalFade && ((swayCutoff <= 0.0f) || (distXY < swayCutoff))) ? 1u : 0u;
+                                    }
+                                }
+                            } else {
+                                pv.nextVsmSt.prevSwaying.clear();
+                            }
                         }
                         pv.nextVsmSt.valid = true;
                         std::memcpy(pv.nextVsmSt.prevInvLin, curInvLin, sizeof(curInvLin));
@@ -4842,8 +5186,12 @@ namespace snan::viewer
                             pv.nextVsmSt.accumShiftX = 0;
                             pv.nextVsmSt.accumShiftY = 0;
                             pv.nextVsmSt.pendingDirtyMask.fill(0u);
+                            pv.nextVsmSt.prevSwaying.clear();
+                            pv.nextVsmSt.prevSwayAmp = 0.0f;
                             m_vsmStates[cascade.cascadeIndex].valid = false;
                             m_vsmStates[cascade.cascadeIndex].pendingDirtyMask.fill(0u);
+                            m_vsmStates[cascade.cascadeIndex].prevSwaying.clear();
+                            m_vsmStates[cascade.cascadeIndex].prevSwayAmp = 0.0f;
                         }
                     }
                 }
@@ -4878,6 +5226,17 @@ namespace snan::viewer
             std::memcpy(gp.vsmExposeRect1, pv.exposeRect1.data(), sizeof(gp.vsmExposeRect1));
             gp.quadWidth = static_cast<float>(pv.quadW);
             gp.quadHeight = static_cast<float>(pv.quadH);
+            const float mvWpoCamX = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.x : cascade.posAdjust.x;
+            const float mvWpoCamY = cascade.hasWpoCameraPos ? cascade.wpoCameraPos.y : cascade.posAdjust.y;
+            pv.treeWind[0] = cascade.treeWind.x;
+            pv.treeWind[1] = cascade.treeWind.y;
+            pv.treeWind[2] = (std::isfinite(cascade.treeWind.z) && cascade.treeWind.z > 0.0f) ? cascade.treeWind.z : 0.0f;
+            pv.treeWind[3] = cascade.treeWind.w;
+            pv.wpoCameraAndCutoff[0] = mvWpoCamX;
+            pv.wpoCameraAndCutoff[1] = mvWpoCamY;
+            pv.wpoCameraAndCutoff[2] = (std::isfinite(cascade.treeSwayDisableDistance) && cascade.treeSwayDisableDistance > 0.0f)
+                ? cascade.treeSwayDisableDistance : 0.0f;
+            pv.wpoCameraAndCutoff[3] = 0.0f;
             const bool vsmPartial = pv.useVsm && (pv.dirtyPages < pv.totalPages);
             gp.viewFlags = (vsmPartial ? kMvViewFlagVsmMask : 0u) |
                            ((vsmPartial && pv.evictPages > 0u) ? kMvViewFlagVsmPageMask : 0u) |
@@ -5060,18 +5419,20 @@ namespace snan::viewer
         }
 
         // ---- Single-Pass Multi-View Compute Culling + Unified Index Emission (0 or 7 dispatches total) ---
-        if (activeViewsMask != 0u) {
-            ShadowMultiViewCB mvcb{};
-            mvcb.viewCount = viewCount;
-            mvcb.activeViewsMask = activeViewsMask;
-            mvcb.sharedActiveCount = sharedActiveCount;
-            mvcb.sharedActiveRowGroups = dispatchRowGroups;
-            mvcb.multiViewFlags = mvFlags;
+        bool anyViewWpo = false;
+        if (!m_dagSwayInstances.empty() && activeViewsMask != 0u) {
             for (std::uint32_t v = 0; v < viewCount; ++v) {
-                mvcb.views[v] = prep[v].gpuParams;
+                if ((activeViewsMask & (1u << v)) != 0u && prep[v].treeWind[2] > 0.0f) {
+                    anyViewWpo = true;
+                    break;
+                }
             }
+        }
+        const bool useMvWpo = anyViewWpo && EnsureMultiViewWpoShaders(nullptr) && EnsureDagWpoShaders(nullptr);
+        if (activeViewsMask != 0u) {
+            ID3D11Buffer* activeMvCB = useMvWpo ? m_mvWpoCB.Get() : m_mvCB.Get();
             D3D11_MAPPED_SUBRESOURCE mm{};
-            if (FAILED(ctx->Map(m_mvCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mm))) {
+            if (FAILED(ctx->Map(activeMvCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mm))) {
                 if (slot) {
                     ctx->End(slot->afterCull.Get());
                     for (std::uint32_t v = 0; v < viewCount; ++v) {
@@ -5081,14 +5442,38 @@ namespace snan::viewer
                 }
                 return false;
             }
-            std::memcpy(mm.pData, &mvcb, sizeof(mvcb));
-            ctx->Unmap(m_mvCB.Get(), 0);
+            if (useMvWpo) {
+                ShadowMultiViewWpoCB mvcb{};
+                mvcb.viewCount = viewCount;
+                mvcb.activeViewsMask = activeViewsMask;
+                mvcb.sharedActiveCount = sharedActiveCount;
+                mvcb.sharedActiveRowGroups = dispatchRowGroups;
+                mvcb.multiViewFlags = mvFlags;
+                for (std::uint32_t v = 0; v < viewCount; ++v) {
+                    mvcb.views[v].base = prep[v].gpuParams;
+                    std::memcpy(mvcb.views[v].treeWind, prep[v].treeWind, sizeof(mvcb.views[v].treeWind));
+                    std::memcpy(mvcb.views[v].wpoCameraAndCutoff, prep[v].wpoCameraAndCutoff, sizeof(mvcb.views[v].wpoCameraAndCutoff));
+                }
+                std::memcpy(mm.pData, &mvcb, sizeof(mvcb));
+            } else {
+                ShadowMultiViewCB mvcb{};
+                mvcb.viewCount = viewCount;
+                mvcb.activeViewsMask = activeViewsMask;
+                mvcb.sharedActiveCount = sharedActiveCount;
+                mvcb.sharedActiveRowGroups = dispatchRowGroups;
+                mvcb.multiViewFlags = mvFlags;
+                for (std::uint32_t v = 0; v < viewCount; ++v) {
+                    mvcb.views[v] = prep[v].gpuParams;
+                }
+                std::memcpy(mm.pData, &mvcb, sizeof(mvcb));
+            }
+            ctx->Unmap(activeMvCB, 0);
 
             const UINT zero[4] = { 0u, 0u, 0u, 0u };
             ctx->ClearUnorderedAccessViewUint(m_mvCountersUav.Get(), zero);
             ctx->ClearUnorderedAccessViewUint(m_mvArgsUav.Get(), zero);
 
-            ID3D11Buffer* csCbs[2] = { m_dagSceneCB.Get(), m_mvCB.Get() };
+            ID3D11Buffer* csCbs[2] = { m_dagSceneCB.Get(), activeMvCB };
             ctx->CSSetConstantBuffers(0, 2, csCbs);
 
             // Pass 1: CSMultiViewInstanceCull -> coalesced view-masked 4-group packets (u0)
@@ -5103,7 +5488,7 @@ namespace snan::viewer
             };
             ctx->CSSetShaderResources(0, 11, srvsP1);
             ctx->CSSetUnorderedAccessViews(0, 4, uavsP1, nullptr);
-            ctx->CSSetShader(m_csMvInstCull.Get(), nullptr, 0);
+            ctx->CSSetShader(useMvWpo ? m_csMvInstCullWpo.Get() : m_csMvInstCull.Get(), nullptr, 0);
             ctx->Dispatch(dispatchX, dispatchY, 1u);
 
             // Pass 2: CSMultiViewBuildGroupArgs -> MvIndirectArgs[240]
@@ -5117,7 +5502,7 @@ namespace snan::viewer
             ctx->CSSetUnorderedAccessViews(0, 4, uavsP3, nullptr);
             ID3D11ShaderResourceView* chunksSrv = m_dagGroupChunksSrv.Get();
             ctx->CSSetShaderResources(10, 1, &chunksSrv);
-            ctx->CSSetShader(m_csMvGroupClusterCull.Get(), nullptr, 0);
+            ctx->CSSetShader(useMvWpo ? m_csMvGroupClusterCullWpo.Get() : m_csMvGroupClusterCull.Get(), nullptr, 0);
             ctx->DispatchIndirect(m_mvArgs.Get(), 240u);
 
             // Pass 4: CSMultiViewPrefixAndArgs -> 12x DrawIndirect[0..239] + Emit[240] + Retry[256]
@@ -5132,7 +5517,7 @@ namespace snan::viewer
 
             // Pass 5: CSMultiViewCoarseFallback (0 groups on normal frames; root-only crack-free fallback on overflow)
             ctx->CSSetUnorderedAccessViews(0, 4, uavsP3, nullptr);
-            ctx->CSSetShader(m_csMvCoarseFallback.Get(), nullptr, 0);
+            ctx->CSSetShader(useMvWpo ? m_csMvCoarseFallbackWpo.Get() : m_csMvCoarseFallback.Get(), nullptr, 0);
             ctx->DispatchIndirect(m_mvArgs.Get(), 256u);
 
             // Pass 6: CSMultiViewFinalizeRetry (immediate 1-thread no-op when normal pass succeeded)
@@ -5380,17 +5765,19 @@ namespace snan::viewer
 
                 // Draw view v using its [v*3 + 0..2] indirect draw args (only when view participated in cull).
                 if ((activeViewsMask & (1u << v)) != 0u) {
-                    ShadowDagCascadeCB drawCb{};
-                    drawCb.viewProjRel = cascade.viewProjRel;
-                    drawCb.posAdjust[0] = cascade.posAdjust.x;
-                    drawCb.posAdjust[1] = cascade.posAdjust.y;
-                    drawCb.posAdjust[2] = cascade.posAdjust.z;
-                    drawCb.clampedPancake = cascade.clampedPancake ? 1u : 0u;
-                    drawCb.isParabolic = cascade.isParabolic ? 1u : 0u;
-                    drawCb.parabolaParam[0] = cascade.parabolaParam.x;
-                    drawCb.parabolaParam[1] = cascade.parabolaParam.y;
+                    const bool viewDrawWpo = useMvWpo && pv.treeWind[2] > 0.0f;
+                    ID3D11Buffer* viewDrawCB = viewDrawWpo ? m_dagWpoCascadeCB.Get() : m_dagCascadeCB.Get();
+                    ShadowDagCascadeCB drawBase{};
+                    drawBase.viewProjRel = cascade.viewProjRel;
+                    drawBase.posAdjust[0] = cascade.posAdjust.x;
+                    drawBase.posAdjust[1] = cascade.posAdjust.y;
+                    drawBase.posAdjust[2] = cascade.posAdjust.z;
+                    drawBase.clampedPancake = cascade.clampedPancake ? 1u : 0u;
+                    drawBase.isParabolic = cascade.isParabolic ? 1u : 0u;
+                    drawBase.parabolaParam[0] = cascade.parabolaParam.x;
+                    drawBase.parabolaParam[1] = cascade.parabolaParam.y;
                     D3D11_MAPPED_SUBRESOURCE dm{};
-                    if (FAILED(ctx->Map(m_dagCascadeCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dm))) {
+                    if (FAILED(ctx->Map(viewDrawCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &dm))) {
                         for (std::uint32_t r = v; r < viewCount; ++r) {
                             m_vsmStates[views[r].cascadeIndex].valid = false;
                             if (slot) ctx->End(slot->afterView[r].Get());
@@ -5398,8 +5785,16 @@ namespace snan::viewer
                         if (slot) ctx->End(slot->disjoint.Get());
                         return false;
                     }
-                    std::memcpy(dm.pData, &drawCb, sizeof(drawCb));
-                    ctx->Unmap(m_dagCascadeCB.Get(), 0);
+                    if (viewDrawWpo) {
+                        ShadowDagCascadeWpoCB drawWpo{};
+                        drawWpo.base = drawBase;
+                        std::memcpy(drawWpo.treeWind, pv.treeWind, sizeof(drawWpo.treeWind));
+                        std::memcpy(drawWpo.wpoCameraAndCutoff, pv.wpoCameraAndCutoff, sizeof(drawWpo.wpoCameraAndCutoff));
+                        std::memcpy(dm.pData, &drawWpo, sizeof(drawWpo));
+                    } else {
+                        std::memcpy(dm.pData, &drawBase, sizeof(drawBase));
+                    }
+                    ctx->Unmap(viewDrawCB, 0);
 
                     ctx->IASetInputLayout(nullptr);
                     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -5408,12 +5803,17 @@ namespace snan::viewer
                     ctx->DSSetShader(nullptr, nullptr, 0);
                     ctx->GSSetShader(nullptr, nullptr, 0);
                     ctx->VSSetShaderResources(0, 6, vsSrvs);
-                    ctx->VSSetConstantBuffers(1, 1, m_dagCascadeCB.GetAddressOf());
+                    ctx->VSSetConstantBuffers(1, 1, &viewDrawCB);
                     ctx->RSSetViewports(1, &targetVp);
                     ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
                     ctx->OMSetDepthStencilState(cascade.liveCascadeDSS ? cascade.liveCascadeDSS : m_defaultDss.Get(),
                         cascade.liveCascadeDSS ? cascade.stencilRef : 0u);
                     ctx->OMSetRenderTargets(0, nullptr, targetDsv);
+
+                    ID3D11VertexShader* vsDepth = viewDrawWpo ? m_vsDagDepthWpo.Get() : m_vsDagDepth.Get();
+                    ID3D11VertexShader* vsAlpha = viewDrawWpo ? m_vsDagAlphaWpo.Get() : m_vsDagAlpha.Get();
+                    ID3D11VertexShader* vsPbDepth = viewDrawWpo ? m_vsDagParabolicDepthWpo.Get() : m_vsDagParabolicDepth.Get();
+                    ID3D11VertexShader* vsPbAlpha = viewDrawWpo ? m_vsDagParabolicAlphaWpo.Get() : m_vsDagParabolicAlpha.Get();
 
                     bool alphaBound = false;
                     for (std::uint32_t b = 0; b < kBucketCount; ++b) {
@@ -5426,13 +5826,13 @@ namespace snan::viewer
                                 m_atlasSrv ? m_atlasSrv.Get() : m_whiteAtlasSrv.Get(),
                                 m_overflowAtlasSrv ? m_overflowAtlasSrv.Get() : m_whiteAtlasSrv.Get()
                             };
-                            ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicAlpha.Get() : m_vsDagAlpha.Get(), nullptr, 0);
+                            ctx->VSSetShader(cascade.isParabolic ? vsPbAlpha : vsAlpha, nullptr, 0);
                             ctx->PSSetShader(m_psDagAlpha.Get(), nullptr, 0);
                             ctx->PSSetShaderResources(10, 2, atlas);
                             ctx->PSSetSamplers(0, 1, m_sampler.GetAddressOf());
                             alphaBound = true;
                         } else {
-                            ctx->VSSetShader(cascade.isParabolic ? m_vsDagParabolicDepth.Get() : m_vsDagDepth.Get(), nullptr, 0);
+                            ctx->VSSetShader(cascade.isParabolic ? vsPbDepth : vsDepth, nullptr, 0);
                             ctx->PSSetShader(nullptr, nullptr, 0);
                         }
                         const UINT argOffset = (v * kBucketCount + b) * 20u;
@@ -5515,6 +5915,17 @@ namespace snan::viewer
                 }
             }
         }
+        bool mvRanVsm = false;
+        std::uint64_t mvFrame = 0u;
+        for (std::uint32_t v = 0; v < viewCount; ++v) {
+            if (prep[v].useVsm) {
+                mvRanVsm = true;
+            }
+            if (mvFrame == 0u && views[v].sourceFrame != 0u) {
+                mvFrame = views[v].sourceFrame;
+            }
+        }
+        RecordFrameActivity(mvFrame, false, mvRanVsm, true);
         return true;
     }
 }

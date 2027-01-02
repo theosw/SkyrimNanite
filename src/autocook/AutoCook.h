@@ -44,12 +44,14 @@ struct Game {
     fs::path data;        // <game>\Data
     fs::path pluginLists; // The store's folder under %LOCALAPPDATA% containing plugins.txt
     fs::path prefs;       // The store's SkyrimPrefs.ini under Documents\My Games
+    std::optional<fs::path> vrOrder; // Skyrim VR: the plugins of the last start. The file may not exist yet.
 };
 // The plugin knows the store from the runtime. Only a standalone builder has to infer it from files.
 // pluginLists is empty when the game has never written a plugin list here.
 using skse::profiles::Store;
-Game FindGame(const fs::path& gameFolder, std::optional<Store> store);
-Game FindGame(const fs::path& gameFolder, const fs::path& localAppData, const fs::path& myGames, std::optional<Store> store);
+Game FindGame(const fs::path& gameFolder, std::optional<Store> store, std::optional<bool> vr = std::nullopt);
+Game FindGame(const fs::path& gameFolder, const fs::path& localAppData, const fs::path& myGames,
+              std::optional<Store> store, std::optional<bool> vr = std::nullopt);
 
 struct ModOrganizer {
     fs::path base; // Holds mods, profiles and overwrite.
@@ -78,7 +80,7 @@ struct Plan {
 };
 // detail stays Auto here. The builder decides it from the video memory.
 Plan MakePlan(const Game& game, const Settings& settings);
-const wchar_t* BuilderIntroduction(const Plan& plan, bool again, bool visits);
+const wchar_t* BuilderIntroduction(const Plan& plan, bool again, std::string_view reason);
 // Independent of the active season. The generated list can appear after the bake in the same session.
 std::string WinterRestartNotice(const Plan& plan, const fs::path& tamriel);
 
@@ -114,6 +116,7 @@ bool SimpleSnow(std::string_view prefsText);
 // Changes with everything that decides what a bake contains, apart from the files it already lists
 // in world.ssrc: load order, archives, swap and season rules, the grass cache and the plan.
 std::uint64_t InputKey(const Game& game, const Plan& plan);
+bool IsRestPoseUpgrade(std::uint64_t previous, std::uint64_t current);
 
 // Private folders. Never below Data, so nothing lands in MO2's Overwrite.
 fs::path UserFolder();                      // %LOCALAPPDATA%\SkyrimNanite
@@ -203,6 +206,7 @@ struct Verdict {
     bool Current() const { return reason.empty() && !build.empty(); }
 };
 inline constexpr char visitReason[] = "Building distance for newly visited worlds";
+inline constexpr char restPoseReason[] = "The tree and grass cache needs a one-time rebuild";
 using pipeline::InspectionMode;
 using InspectionLog = std::function<void(std::string_view)>;
 Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolder,

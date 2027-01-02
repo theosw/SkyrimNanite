@@ -1,10 +1,13 @@
 #include "AutoCook.h"
+#include "core/Parallel.h"
+#include "core/RestPoseRecipe.h"
 #include "pipeline/ProfileSources.h"
 #include "skse/Config.h"
 #include "skse/SeasonTracker.h"
 #include "world/SeasonSwaps.h"
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
+#include "world/Mo2Profile.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -23,7 +26,6 @@
 #include <cctype>
 #include <format>
 #include <fstream>
-#include <future>
 #include <mutex>
 #include <set>
 #include <unordered_set>
@@ -239,17 +241,22 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
     return s;
 }
 
-Game FindGame(const fs::path& folder, std::optional<Store> store) {
-    return FindGame(folder, knownFolder(FOLDERID_LocalAppData), knownFolder(FOLDERID_Documents) / L"My Games", store);
+Game FindGame(const fs::path& folder, std::optional<Store> store, std::optional<bool> vr) {
+    return FindGame(folder, knownFolder(FOLDERID_LocalAppData), knownFolder(FOLDERID_Documents) / L"My Games", store, vr);
 }
 
-Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myGames, std::optional<Store> store) {
+Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myGames,
+              std::optional<Store> store, std::optional<bool> vr) {
     Game g{folder / L"Data"};
     const auto readProfile = [&](const wchar_t* name) {
         if (g.pluginLists.empty() && isFile(local / name / L"plugins.txt")) g.pluginLists = local / name;
         if (g.prefs.empty() && isFile(myGames / name / L"SkyrimPrefs.ini")) g.prefs = myGames / name / L"SkyrimPrefs.ini";
     };
-    if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
+    const bool isVr = vr ? *vr : isFile(folder / L"SkyrimVR.exe");
+    if (isVr) {
+        readProfile(L"Skyrim VR");
+        g.vrOrder = myGames / L"Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt";
+    } else if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
         // Before a GOG profile has been initialized, the unsuffixed files can belong to a separate Steam install.
         readProfile(L"Skyrim Special Edition GOG");
     } else {
@@ -330,7 +337,9 @@ std::optional<ModOrganizer> FindModOrganizer(const Game& game) {
 }
 
 std::string ProfileId(const Game& game, const std::optional<ModOrganizer>& mo2) {
-    const auto place = lower(Utf8(mo2 ? mo2->base / L"profiles" / FromUtf8(mo2->profile) : game.data.parent_path()));
+    auto place = lower(Utf8(mo2 ? mo2->base / L"profiles" / FromUtf8(mo2->profile) : game.data.parent_path()));
+    // Keep Skyrim VR profiles and caches separate from desktop SE/AE even if an MO2 profile name or folder matches.
+    if (game.vrOrder) place += "|skyrimvr";
     std::string name;
     for (const unsigned char c : mo2 ? mo2->profile : std::string("Skyrim"))
         if (std::isalnum(c) && c < 128) name += char(c);
@@ -429,11 +438,14 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     return plan;
 }
 
-const wchar_t* BuilderIntroduction(const Plan& plan, bool again, bool visits) {
-    if (visits) return L"Building distant scenery for the new lands you visited. Skyrim starts when it is done.";
+const wchar_t* BuilderIntroduction(const Plan& plan, bool again, std::string_view reason) {
+    if (reason == visitReason) return L"Building distant scenery for the new lands you visited. Skyrim starts when it is done.";
     if (plan.winterUpdatePending)
         return L"Seasons of Skyrim writes its winter snow list on first launch. Next time you start Skyrim, "
                L"SkyrimNanite will reuse this build for a winter update.";
+    if (reason == restPoseReason)
+        return L"Updating trees and grass to restore missing geometry. Unchanged models and textures are used again. "
+               L"Skyrim starts when it is done.";
     if (again) return L"Your mods, load order or settings changed. Unchanged models and textures are used again. Skyrim starts when it is done.";
     return L"SkyrimNanite draws far away trees, buildings and grass from your own mods. This happens once, "
            L"then Skyrim starts. Shift+Home or Ctrl+Shift+N opens the settings in the game.";
@@ -577,6 +589,18 @@ Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSumm
     return result;
 }
 
+namespace {
+// Append to the published one-click-3 key. This recognizes a recipe-only
+// upgrade without enumerating the profile a second time under the loader lock.
+std::uint64_t withRestPoseRecipe(std::uint64_t inputs) {
+    return XXH64(&kRestPoseRecipe, sizeof(kRestPoseRecipe), inputs);
+}
+} // namespace
+
+bool IsRestPoseUpgrade(std::uint64_t previous, std::uint64_t current) {
+    return previous != current && withRestPoseRecipe(previous) == current;
+}
+
 std::uint64_t InputKey(const Game& game, const Plan& plan) {
     Key key;
     key.Text(kBuildFormat);
@@ -606,6 +630,10 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
         eachLine(ReadText(file), [&](std::string_view line) {
             if (line.front() != '#' && line.front() != ';') key.Text(lower(line));
         });
+    }
+    if (game.vrOrder) {
+        key.Text("skyrim-vr-1");
+        for (const auto& name : world::VrMasters(*game.vrOrder)) key.Text(name);
     }
     // Directory order differs between file systems.
     std::set<std::string> names;
@@ -653,7 +681,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     key.Number(cells);
     key.Number(bytes);
     key.Number(newest);
-    return key.Value();
+    return withRestPoseRecipe(key.Value());
 }
 
 fs::path UserFolder() {
@@ -938,10 +966,12 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
                 return "Missing seasonal Tamriel terrain profile";
         }
     }
-    std::vector<std::future<pipeline::ProfileSources>> loading;
+    std::vector<pipeline::ProfileSources> loaded;
     if (mode == InspectionMode::Parallel) {
-        for (const auto& world : worlds)
-            loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
+        loaded.resize(worlds.size());
+        ParallelFor(worlds.size(), unsigned(worlds.size()), [&](std::size_t i) {
+            loaded[i] = pipeline::LoadProfileSources(worlds[i] / L"world.ssrc");
+        });
     }
     // The seasons share nearly all of their files with the usual world. Look each one up once.
     pipeline::ProfileSources all;
@@ -951,7 +981,7 @@ std::string firstChange(const Game& game, const fs::path& build, bool virtualTer
             progress.Phase(std::format("LoadManifests {}/{} (at or after {})", i + 1, worlds.size(),
                                        Utf8(worlds[i].lexically_relative(build))));
         auto sources = mode == InspectionMode::SerialStartup
-            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : loading[i].get();
+            ? pipeline::LoadProfileSources(worlds[i] / L"world.ssrc") : std::move(loaded[i]);
         if (virtualTerrain) {
             const auto& dir = worlds[i];
             const auto root = dir.parent_path() == build ? dir : dir.parent_path();
@@ -980,6 +1010,7 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
     Verdict v;
     InspectionProgress progress{log};
     // Never overlap directory enumeration with manifest or live source reads under USVFS.
+    // SKSE for VR also loads plugins under the loader lock, where new threads cannot start.
     progress.Phase("InputKey");
     v.key = InputKey(game, plan);
     progress.Phase("ReadRecords");
@@ -999,7 +1030,7 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder,
         return v;
     }
     if (record->key != v.key) {
-        v.reason = "Your mods, load order or settings changed";
+        v.reason = IsRestPoseUpgrade(record->key, v.key) ? restPoseReason : "Your mods, load order or settings changed";
         return v;
     }
     v.reason = firstChange(game, v.build, plan.virtualTerrain && std::ranges::contains(plan.worlds, "Tamriel"),

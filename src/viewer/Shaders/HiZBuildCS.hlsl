@@ -9,6 +9,8 @@
 //
 // Map a full-resolution pixel p to min(p >> (level + 1), lastTexel).
 
+#include "StereoCommon.hlsli"
+
 Texture2D<float>   SrcDepth : register(t0);
 Texture2D<float>   SceneDepth : register(t1);
 StructuredBuffer<uint> SoftwareZ : register(t2);
@@ -22,7 +24,7 @@ cbuffer NaniteDispatchCB : register(b1)
     uint SrcHeight;
     uint DstWidth;
     uint DstHeight;
-    uint ReverseZFlag;
+    uint SrcCorner; // y << 16 | x of the view within the depth targets
     uint Param5;
     uint Param6;
 };
@@ -44,17 +46,18 @@ float4 ReadDepthQuad(Texture2D<float> tex, int3 p)
 
 float FoldDepth(float a, float b)
 {
-    return ReverseZFlag != 0 ? min(a, b) : max(a, b);
+    return (Phase & 8u) != 0 ? min(a, b) : max(a, b);
 }
 
 float ReduceDepth(uint2 dst)
 {
     const uint2 p = dst * 2u;
+    const uint2 corner = uint2(SrcCorner & 0xffffu, SrcCorner >> 16u);
     const uint2 size = uint2(SrcWidth, SrcHeight);
-    float z = ReverseZFlag != 0 ? 1.0f : 0.0f;
+    float z = (Phase & 8u) != 0 ? 1.0f : 0.0f;
     [branch] if (all(p + 1u < size) && all(p + 3u != size))
     {
-        const int3 origin = int3(p, 0);
+        const int3 origin = EyeDepthTexel(p, corner);
         float4 d = ReadDepthQuad(SrcDepth, origin);
         if (Phase & 1u)
         {
@@ -89,7 +92,7 @@ float ReduceDepth(uint2 dst)
         {
             [loop] for (uint x = p.x; x <= last.x; ++x)
             {
-                const int3 q = int3(x, y, 0);
+                const int3 q = EyeDepthTexel(int2(x, y), corner);
                 float d = SrcDepth.Load(q);
                 if (Phase & 1u)
                     d = MergeSceneDepth(d, SceneDepth.Load(q));
@@ -121,7 +124,7 @@ groupshared float gsFirst[64];
 void HiZPairCS(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const bool valid = id.x < DstWidth && id.y < DstHeight;
-    float z = ReverseZFlag != 0 ? 1.0f : 0.0f;
+    float z = (Phase & 8u) != 0 ? 1.0f : 0.0f;
     [branch] if (valid)
     {
         z = ReduceDepth(id.xy);

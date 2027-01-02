@@ -4,6 +4,7 @@
 #include "SeasonTracker.h"
 #include "ParentUpdates.h"
 #include "viewer/ReplayFrame.h"
+#include "viewer/NativeNearShadows.h"
 #include "viewer/StandaloneD3D11.h"
 #include "world/ParentTestCases.h"
 #include "../../tests/TestHostShaders.inl"
@@ -664,6 +665,32 @@ TEST_CASE("Temporary object ownership is limited to the active adaptive view", "
     f.settings.debugMode = 0;
     f.isWorldMap = true;
     CHECK(wlCount() == 0);
+}
+
+TEST_CASE("Both eyes ignore even a stale desktop whitelist and borrowed shadow cascades", "[vr][object-handoff]") {
+    SkyrimFrameSnapshot f;
+    FillCamera(f, {20000, -14000, 3500}, {20000, 0, 0}, 16.0f / 9.0f);
+    const std::array forms{0x12345u};
+    const std::array pieces{snan::viewer::ObjectPlacement{12, 44, 7}, snan::viewer::ObjectPlacement{12, 44, 8}};
+    f.objectHandoff = pieces;
+    snan::viewer::NativeNearShadows nearShadows{};
+    nearShadows.active = true;
+    f.nativeNearShadows = &nearShadows;
+    f.settings.activeCellWhitelist = f.settings.activeCellNearShadows = true;
+    f.activeCellWhitelistForms = forms;
+    const auto desktop = NaniteRuntimeBackend::MakeRenderParams(f, false);
+    CHECK(std::ranges::equal(desktop.objectHandoff, pieces));
+    REQUIRE(desktop.activeCellWhitelistForms.size() == 1);
+    REQUIRE(desktop.nativeNearShadows == &nearShadows);
+    f.settings.stereo = true; // Simulate stale desktop settings as well as the borrowed spans.
+    for (unsigned eye : {0u, 1u}) {
+        f.eyeIndex = eye;
+        const auto p = NaniteRuntimeBackend::MakeRenderParams(f, false);
+        CHECK(p.eyeIndex == eye);
+        CHECK(std::ranges::equal(p.objectHandoff, pieces));
+        CHECK(p.activeCellWhitelistForms.empty());
+        CHECK_FALSE(p.nativeNearShadows);
+    }
 }
 
 TEST_CASE("Shipped ENB ground shadows advance the distant sun fade on the main frame clock", "[gpu][distant-sun]") {

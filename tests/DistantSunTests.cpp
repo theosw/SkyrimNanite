@@ -1256,4 +1256,74 @@ TEST_CASE("DistantSun M1 regressions: cutout parity, M3 coarse root fallback on 
         for (const auto& message : bigCap.renderer.DrainDebugMessages()) FAIL_CHECK(message);
         for (const auto& message : tightCap.renderer.DrainDebugMessages()) FAIL_CHECK(message);
     }
+
+    // Track 8 M0 (N1): UsingSunDagActive() reflects true DAG execution and legacy fallback preserves sun-map caching.
+    {
+        SunScene dagScene;
+        SunScene::Create(dagScene, 64, 64, 32.0f);
+        dagScene.Board(8000.0f, XMMatrixIdentity(), 0.0f, 0.0f, 0.0f);
+        dagScene.Board(1200.0f, XMMatrixIdentity(), 0.0f, 0.0f, 2000.0f);
+        std::string err;
+        REQUIRE(dagScene.renderer.CommitScene(&err));
+        dagScene.Sun(0.0, 45.0);
+
+        dagScene.p.naniteShadowLod = true;
+        (void)dagScene.Light();
+        CHECK(dagScene.renderer.UsingSunDagActive());
+        const auto dagRefreshes = dagScene.renderer.DistantSunRefreshes();
+        (void)dagScene.Light();
+        CHECK(dagScene.renderer.DistantSunRefreshes() == dagRefreshes); // stationary DAG stays cached
+
+        dagScene.p.naniteShadowLod = false;
+        (void)dagScene.Light();
+        CHECK_FALSE(dagScene.renderer.UsingSunDagActive());
+        for (const auto& message : dagScene.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+
+        // Unindexed renderer forces legacy fallback when naniteShadowLod=true: UsingSunDagActive() must be false
+        // AND the fallback sun map must stay cached across repeat frames (refreshes stays flat).
+        SunScene fallbackScene;
+        test::MakeDevice(fallbackScene.dev, fallbackScene.ctx, D3D11_CREATE_DEVICE_DEBUG);
+        fallbackScene.width = fallbackScene.height = 64u;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = d.Height = 64u; d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.SampleDesc.Count = d.ArraySize = d.MipLevels = 1u; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        REQUIRE(SUCCEEDED(fallbackScene.dev->CreateTexture2D(&d, nullptr, &fallbackScene.color)));
+        REQUIRE(SUCCEEDED(fallbackScene.dev->CreateRenderTargetView(fallbackScene.color.Get(), nullptr, &fallbackScene.rtv)));
+        d.BindFlags = 0u; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        REQUIRE(SUCCEEDED(fallbackScene.dev->CreateTexture2D(&d, nullptr, &fallbackScene.staging)));
+        d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        d.Usage = D3D11_USAGE_DEFAULT; d.CPUAccessFlags = 0u;
+        REQUIRE(SUCCEEDED(fallbackScene.dev->CreateTexture2D(&d, nullptr, &fallbackScene.depth)));
+        REQUIRE(SUCCEEDED(fallbackScene.dev->CreateDepthStencilView(fallbackScene.depth.Get(), nullptr, &fallbackScene.dsv)));
+        RendererConfig cfg;
+        cfg.width = cfg.height = 64u;
+        cfg.indexedObjects = false;
+        cfg.chunkCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 4096u;
+        cfg.candidateCapacity = 256u;
+        REQUIRE(fallbackScene.renderer.InitializeExternal(fallbackScene.dev.Get(), fallbackScene.ctx.Get(),
+            cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+        auto& p = fallbackScene.p;
+        p.viewport = {0, 0, 64.f, 64.f, 0, 1}; p.rtWidth = p.rtHeight = 64u;
+        p.mainRTV = fallbackScene.rtv.Get(); p.skyrimDSV = fallbackScene.dsv.Get();
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {SunScene::eyeX, SunScene::eyeY, SunScene::eyeZ};
+        p.zFar = 40000.f; p.projY = 2.f * SunScene::eyeZ / (32.f * 64.f);
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 0, -1, 0), XMVectorSet(0, 1, 0, 0));
+        XMStoreFloat4x4(&p.viewProj, view * XMMatrixPerspectiveFovRH(2.f * std::atan(1.0f / p.projY), 1.f, p.zNear, p.zFar));
+        p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = p.viewProj;
+        p.enableHiZ = p.enableBackfaceCone = false;
+        p.sunColor = {1, 0, 0}; p.skyAmbient = p.groundAmbient = {0, 0.25f, 0};
+        fallbackScene.Board(8000.0f, XMMatrixIdentity(), 0.0f, 0.0f, 0.0f);
+        fallbackScene.Board(1200.0f, XMMatrixIdentity(), 0.0f, 0.0f, 2000.0f);
+        REQUIRE(fallbackScene.renderer.CommitScene(&err));
+        fallbackScene.Sun(0.0, 45.0);
+        fallbackScene.p.naniteShadowLod = true;
+        (void)fallbackScene.Light();
+        CHECK_FALSE(fallbackScene.renderer.UsingSunDagActive());
+        const auto fallbackRefreshes = fallbackScene.renderer.DistantSunRefreshes();
+        REQUIRE(fallbackRefreshes == 1u);
+        (void)fallbackScene.Light();
+        CHECK_FALSE(fallbackScene.renderer.UsingSunDagActive());
+        CHECK(fallbackScene.renderer.DistantSunRefreshes() == fallbackRefreshes); // N1: cached across frames!
+        for (const auto& message : fallbackScene.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+    }
 }

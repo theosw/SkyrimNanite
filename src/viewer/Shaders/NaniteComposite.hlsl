@@ -158,6 +158,89 @@ float4 PSInspection(float4 pos : SV_Position) : SV_Target0
 #define DISTANT_SUN_FILTER_ONLY
 #define DISTANT_SUN_ROWS ShadeSun
 #include "DistantSun.hlsli"
+#if SCREEN_SHADE_NEAR_SHADOWS
+cbuffer NearShadowCB : register(b1)
+{
+    row_major float4x4 NearRelToLight[3];
+    float4 NearUvBounds[3];
+    float4 NearCascadeParams[3]; // x=startSplit, y=endSplit, z=texelWorldSize, w=arraySlice
+    float4 NearShadowMeta;       // x=maxSplitDistance, y=rcpTexW, z=rcpTexH, w=shadowStrength
+    uint   NearCascadeCount;
+    uint   NearShadowFlags;      // bit0=isArray
+    float2 NearShadowPad;
+};
+Texture2D<float>         NearShadowAtlas  : register(t8);
+Texture2DArray<float>    NearShadowArray  : register(t9);
+SamplerComparisonState   NearShadowCmp    : register(s1);
+
+float SampleNearCascadePcf(uint idx, float3 rel, float3 normal, out bool inside)
+{
+    const float4 params = NearCascadeParams[idx];
+    const float4 bounds = NearUvBounds[idx];
+    const float3 biasedRel = rel + normal * (params.z * 1.5f);
+    const float3 ls = mul(float4(biasedRel, 1.0f), NearRelToLight[idx]).xyz;
+    inside = all(ls.xy >= bounds.xy) && all(ls.xy <= bounds.zw) && ls.z > 0.0f && ls.z < 1.0f;
+    if (!inside)
+        return 1.0f;
+    const float cmpZ = saturate(ls.z - 0.00045f);
+    const float2 ts = NearShadowMeta.yz;
+    [branch] if ((NearShadowFlags & 1u) != 0u)
+    {
+        const float slice = params.w;
+        const float c0 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy, slice), cmpZ);
+        const float c1 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy + float2(ts.x, 0.0f), slice), cmpZ);
+        const float c2 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy - float2(ts.x, 0.0f), slice), cmpZ);
+        const float c3 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy + float2(0.0f, ts.y), slice), cmpZ);
+        const float c4 = NearShadowArray.SampleCmpLevelZero(NearShadowCmp, float3(ls.xy - float2(0.0f, ts.y), slice), cmpZ);
+        return (c0 * 4.0f + c1 + c2 + c3 + c4) * 0.125f;
+    }
+    const float c0 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy, cmpZ);
+    const float c1 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy + float2(ts.x, 0.0f), cmpZ);
+    const float c2 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy - float2(ts.x, 0.0f), cmpZ);
+    const float c3 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy + float2(0.0f, ts.y), cmpZ);
+    const float c4 = NearShadowAtlas.SampleCmpLevelZero(NearShadowCmp, ls.xy - float2(0.0f, ts.y), cmpZ);
+    return (c0 * 4.0f + c1 + c2 + c3 + c4) * 0.125f;
+}
+
+float SampleNearCascadeShadow(float3 rel, float3 normal, float viewDepth)
+{
+    if (NearCascadeCount == 0u || NearShadowMeta.x <= 0.0f || viewDepth >= NearShadowMeta.x)
+        return 1.0f;
+    uint primary = 0u;
+    if (NearCascadeCount > 1u && viewDepth >= NearCascadeParams[0].y)
+        primary = 1u;
+    if (NearCascadeCount > 2u && viewDepth >= NearCascadeParams[1].y)
+        primary = 2u;
+
+    bool inside = false;
+    float vis = SampleNearCascadePcf(primary, rel, normal, inside);
+    if (!inside && primary + 1u < NearCascadeCount)
+    {
+        primary += 1u;
+        vis = SampleNearCascadePcf(primary, rel, normal, inside);
+    }
+    if (!inside)
+        return 1.0f;
+
+    [branch] if (primary + 1u < NearCascadeCount)
+    {
+        const float nextStart = NearCascadeParams[primary + 1u].x;
+        const float curEnd = NearCascadeParams[primary].y;
+        if (viewDepth > nextStart && curEnd > nextStart + 1.0f)
+        {
+            bool nextInside = false;
+            const float nextVis = SampleNearCascadePcf(primary + 1u, rel, normal, nextInside);
+            if (nextInside)
+            {
+                const float blend = smoothstep(nextStart, curEnd, viewDepth);
+                vis = lerp(vis, nextVis, blend);
+            }
+        }
+    }
+    const float fade = 1.0f - smoothstep(NearShadowMeta.x * 0.88f, NearShadowMeta.x, viewDepth);
+    return lerp(1.0f, vis, fade);
+}
+#endif
 // ENB shadows and occludes the game's own objects while it draws them, so a later
 // draw gets neither. Work both out from depth and darken our private colour, before
 // any other pass reads it. Fitted offline to the game's objects under Nolvus' preset.
@@ -249,7 +332,12 @@ float4 PSScreenShade(float4 svPos : SV_Position) : SV_Target0
     [branch] if (ScreenShade.y > 0.0f)
     {
         const float radius = 160.0f;
+#if SCREEN_SHADE_NEAR_SHADOWS
+        // Cap foreground AO disk spread to prevent 400x400 px L1/L2 cache thrashing on Ring-0 boulders.
+        const float spread = clamp(ScreenSun.w * radius / w, 2.0f, 48.0f);
+#else
         const float spread = clamp(ScreenSun.w * radius / w, 2.0f, 200.0f);
+#endif
         const float ring = frac(noise * 7.31f + 0.37f);
         float covered = 0.0f;
         [unroll] for (uint a = 0u; a < 4u; ++a)
@@ -268,12 +356,42 @@ float4 PSScreenShade(float4 svPos : SV_Position) : SV_Target0
         }
         open = pow(max(1.0f - saturate(covered * 0.25f - 1.0f), 1.0e-3f), ScreenShade.y);
     }
+#if SCREEN_SHADE_NEAR_SHADOWS
+    float nearDarken = 0.0f;
+    float nearCoverage = 0.0f;
+    [branch] if (NearCascadeCount > 0u && NearShadowMeta.x > 0.0f && NearShadowMeta.w > 0.0f && w < NearShadowMeta.x)
+    {
+        nearCoverage = 1.0f - smoothstep(NearShadowMeta.x * 0.85f, NearShadowMeta.x, w);
+        float3 worldN = DistantNormal.Load(int3(pixel, 0)).xyz * 2.0f - 1.0f;
+        const float nLenSq = dot(worldN, worldN);
+        worldN = nLenSq > 1.0e-4f ? worldN * rsqrt(nLenSq) : ScreenSun.xyz;
+        const float sunFacing = saturate((dot(worldN, ScreenSun.xyz) + 0.08f) / 0.35f);
+        const float cascadeVis = SampleNearCascadeShadow(rel, worldN, w);
+        nearDarken = (1.0f - cascadeVis) * sunFacing * NearShadowMeta.w;
+        // Guard against removing direct sunlight twice when DistantSunLight already shadowed this
+        // surface during NaniteDraw.hlsl (matches the screen-shadow DistantSun guard above).
+        const float3 pSun = SunClip(rel);
+        [branch] if (nearDarken > 0.0f && PrivateDepth.z > 0.0f &&
+                     max(abs(pSun.x), abs(pSun.y)) < 0.99f && pSun.z > 0.0f && pSun.z < 1.0f)
+        {
+            nearDarken *= lerp(1.0f, FilterDistantSun(pSun),
+                               (1.0f - smoothstep(17408.0f, 22528.0f, length(rel))) *
+                               smoothstep(0.04f, 0.10f, ScreenSun.z));
+        }
+    }
+#endif
     // ENB takes sky light away under trees and roofs, but only from what the game draws near the camera.
     // The sun map seen from well above the surface is a fair measure of that cover.
     [branch] if (PrivateDepth.w > 0.0f)
     {
         const float3 p = SunClip(rel);
+#if SCREEN_SHADE_NEAR_SHADOWS
+        // Inside native cascade range, real directional shadow cascades + AO handle near-field occlusion,
+        // avoiding 68 uncached DistantSunDepth loads per foreground pixel under MinRing=0.
+        const float weight = PrivateDepth.w * (1.0f - smoothstep(17408.0f, 22528.0f, length(rel))) * (1.0f - nearCoverage);
+#else
         const float weight = PrivateDepth.w * (1.0f - smoothstep(17408.0f, 22528.0f, length(rel)));
+#endif
         [branch] if (weight > 0.0f && max(abs(p.x), abs(p.y)) < 0.9f && p.z > 0.0f && p.z < 1.0f)
         {
             const float reach = 1600.0f;
@@ -290,7 +408,12 @@ float4 PSScreenShade(float4 svPos : SV_Position) : SV_Target0
             open *= 1.0f - weight * (1.0f - sky / 16.0f) * lerp(1.0f, 0.2f, FilterDistantSun(p));
         }
     }
+#if SCREEN_SHADE_NEAR_SHADOWS
+    const float totalShadow = max(shadow * ScreenShade.x, nearDarken);
+    const float light = lerp(1.0f, open * (1.0f - totalShadow), fade);
+#else
     const float light = lerp(1.0f, open * (1.0f - shadow * ScreenShade.x), fade);
+#endif
     return float4(light.xxx, 1.0f);
 }
 #endif
@@ -351,6 +474,21 @@ float PSDepthCopy(float4 svPos : SV_Position) : SV_Depth
     return PSComposite(svPos).depth;
 }
 
+bool HitsWaterCell(int2 cell, float3 ray, float z, bool adjacent)
+{
+    if (any(cell < 0) || any(cell > 255))
+        return false;
+    const float height = CellWater.Load(int3(cell, 0)) - CellWaterEye.z;
+    if (!(height < 0.0f && abs(z - CellWaterDepth.y * ray.z / height) <= CellWaterEye.w))
+        return false;
+    if (!adjacent)
+        return true;
+    // A neighbouring plane can explain a rounded depth only if the ray
+    // actually hits its quad. Never extend a river across a dry bank.
+    const float2 hit = CellWaterEye.xy + ray.xy * (height / ray.z);
+    return all((int2)floor(hit / 4096.0f) + 128 == cell);
+}
+
 // The sea has one height per worldspace, rivers and lakes one per cell.
 bool OnCellWater(float3 ray, float mainZ)
 {
@@ -358,10 +496,25 @@ bool OnCellWater(float3 ray, float mainZ)
     [branch] if (CellWaterEye.w > 0.0f && ray.z < 0.0f)
     {
         const float z = (mainZ - 1.0f) - CellWaterDepth.x;
-        const int2 cell = (int2)floor((CellWaterEye.xy + ray.xy * (CellWaterDepth.y / z)) / 4096.0f) + 128;
-        const bool known = all(cell >= 0) && all(cell <= 255);
-        const float height = CellWater.Load(int3(cell, 0)) - CellWaterEye.z;
-        onWater = known && height < 0.0f && abs(z - CellWaterDepth.y * ray.z / height) <= CellWaterEye.w;
+        const float2 offset = ray.xy * (CellWaterDepth.y / z);
+        const float2 grid = (CellWaterEye.xy + offset) / 4096.0f;
+        const int2 cell = (int2)floor(grid) + 128;
+        onWater = HitsWaterCell(cell, ray, z, false);
+        // At a cell edge, D24 projection error can select the dry side or the
+        // next step in the river. Bound the search by the same depth tolerance,
+        // using the larger XY displacement at the far end of that interval.
+        [branch] if (!onWater && -z > CellWaterEye.w)
+        {
+            const float2 radius = abs(offset) * (CellWaterEye.w / (-z - CellWaterEye.w)) / 4096.0f;
+            const float2 center = frac(grid) - 0.5f;
+            const int2 delta = abs(center) + radius >= 0.5f ? (int2)sign(center) : 0;
+            [branch] if (delta.x != 0)
+                onWater = HitsWaterCell(cell + int2(delta.x, 0), ray, z, true);
+            [branch] if (delta.y != 0 && !onWater)
+                onWater = HitsWaterCell(cell + int2(0, delta.y), ray, z, true);
+            [branch] if (all(delta != 0) && !onWater)
+                onWater = HitsWaterCell(cell + delta, ray, z, true);
+        }
     }
     return onWater;
 }

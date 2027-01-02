@@ -237,6 +237,7 @@ std::vector<world::WorldspaceSummary> enumerate(const BakeRequest& request, Work
     world::Mo2Options options;
     options.gameData = request.game.data;
     options.pluginLists = request.game.pluginLists;
+    options.vrOrder = request.game.vrOrder;
     options.lenient = true;
     world::VirtualFileSystem files;
     std::vector<world::WorldspaceSummary> worlds;
@@ -302,6 +303,7 @@ std::vector<std::wstring> CookArguments(const BakeRequest& r, const std::string&
     const auto add = [&](auto&&... text) { (a.emplace_back(text), ...); };
     const auto text = [](const std::string& s) { return FromUtf8(s).wstring(); };
     add(L"--game-data", r.game.data.wstring(), L"--plugin-lists", r.game.pluginLists.wstring());
+    if (r.game.vrOrder) add(L"--vr-order", r.game.vrOrder->wstring());
     add(L"--lenient", L"--package", L"--progress", L"--track-parents", L"--landscape-textures", L"--terrain-shadows");
     add(L"--atlas-size", std::to_wstring(r.plan.AtlasSize()), L"--max-atlas-slices", L"4096", L"--format", L"bc3");
     add(L"--grass-stride", std::to_wstring(r.plan.GrassStride()));
@@ -341,6 +343,33 @@ void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<c
     SaveCandidates(build, remaining);
 }
 
+void PublishReplacement(const BakeRequest& request, const Record& record,
+                        std::span<const std::string> worlds, const fs::path& upgradeFrom) {
+    const auto staged = request.folder / FromUtf8(record.build + ".tmp");
+    const auto published = request.folder / FromUtf8(record.build);
+    // The cooker can omit optional worlds or seasons after an error. On upgrade
+    // we already have a good copy. Don't retire it for a partial replacement.
+    if (!upgradeFrom.empty()) {
+        for (const auto& dir : WorldFolders(upgradeFrom)) {
+            const auto relative = dir.lexically_relative(upgradeFrom);
+            if (present(staged / relative / L"world.ssrc")) continue;
+            const bool season = dir.parent_path() != upgradeFrom;
+            if (season && !std::ranges::contains(request.plan.seasons, Utf8(dir.filename()))) continue;
+            const auto world = ReadText((season ? dir.parent_path() : dir) / L"world.txt");
+            if (!world.empty() && !std::ranges::contains(worlds, world)) continue;
+            throw std::runtime_error("Could not update " + Utf8(relative) + ". Kept the previous build.");
+        }
+    }
+    retry([&](std::error_code& ec) { fs::rename(staged, published, ec); });
+    try {
+        SaveRecord(request.folder, record);
+    } catch (...) {
+        // The atomic cache.ini replacement failed. Only our new directory is unpublished.
+        removeAll(published);
+        throw;
+    }
+}
+
 bool RetirePreviousCache(const fs::path& previous, const fs::path& folder) {
     if (previous.empty() || within(folder, previous)) return true;
     const auto record = previous / L"gpu-hang.ini";
@@ -365,6 +394,8 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             if (e.is_directory() && e.path().extension() == L".tmp" && e.path() != work) removeAll(e.path());
 
         const auto previous = LoadRecord(request.previous);
+        const auto upgradeFrom = previous && IsRestPoseUpgrade(previous->key, request.key)
+            ? request.previous / FromUtf8(previous->build) : fs::path{};
         fs::path old;
         if (previous && previous->detail == request.plan.detail)
             old = request.previous / FromUtf8(previous->build);
@@ -389,6 +420,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
                     surveyed = true;
                 }
             } catch (const std::exception& e) {
+                if (!upgradeFrom.empty()) throw;
                 worker.Log(std::string("Warning: could not discover worlds. ") + e.what());
             }
             worker.CheckStop();
@@ -542,11 +574,11 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         if (extend) {
             PublishAdditions(old, work, selection.cook, request.background);
             removeAll(work);
+            SaveRecord(request.folder, record);
         } else {
             if (surveyed && request.plan.visited) SaveCandidates(work, selection.remaining);
-            retry([&](std::error_code& ec) { fs::rename(work, request.folder / FromUtf8(name), ec); });
+            PublishReplacement(request, record, worlds, upgradeFrom);
         }
-        SaveRecord(request.folder, record);
         // Visit-addition extensions never start with a rebuild request pending; preserve any
         // rebuild.txt or mismatch request written while a background cook was running, while
         // still clearing any older failed.ini record.

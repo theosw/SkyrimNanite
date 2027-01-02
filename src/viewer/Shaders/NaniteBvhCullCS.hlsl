@@ -4,16 +4,20 @@
 // inside the BVH traversal loop.
 //
 // Per phase (phase 1 = previous-frame Hi-Z, phase 2 = current-frame Hi-Z re-test):
-//   BvhInstanceCullCS  1 thread / instance   cell mask + frustum + Hi-Z, BVH root test -> (instance, rootNode)
-//   BvhTraverseCS      1 thread / root item  thread-local stack BVH walk -> candidate clusters
+//   BvhInstanceCullCS  1 thread / instance   small assets -> flat chunks upward in ClusterScratch[0..];
+//                                            large assets (>= Param0) -> BVH roots downward in ClusterScratch[cap-1..].
+//   BvhBuildArgsCS     1 thread              overlap check + DispatchIndirect args for GroupCullCS & BvhTraverseCS.
+//   BvhTraverseCS      1 thread / root item  thread-local stack BVH walk + bounded 8-leaf spill & TG-coalesced flush.
 //
-// BvhStats (u7) raw UAV byte offsets:
+// BvhStats (u7) raw UAV byte offsets (32 bytes total):
 //   [0]  rootsEmitted
 //   [4]  nodesVisited
 //   [8]  nodesPrunedError
 //   [12] nodesPrunedFrustum
 //   [16] leavesVisited
 //   [20] candidatesEmitted
+//   [24] phase1BvhRoots
+//   [28] phase2BvhRoots
 
 #include "NaniteCommon.hlsli"
 
@@ -29,6 +33,8 @@ struct SnanGpuBvhNode           // 32 bytes
 
 StructuredBuffer<NaniteInstance> Instances       : register(t0);
 StructuredBuffer<NaniteAsset>    Assets          : register(t1);
+StructuredBuffer<NaniteLevel>    Levels          : register(t2);
+StructuredBuffer<uint>           SortedGroups    : register(t3);
 StructuredBuffer<SnanGpuGroup>   Groups          : register(t4);
 StructuredBuffer<SnanGpuCluster> Clusters        : register(t5);
 StructuredBuffer<uint>           CellMask        : register(t7);
@@ -41,9 +47,11 @@ StructuredBuffer<uint2>          AssetBvhMeta    : register(t14); // .x = rootOf
 
 RWByteAddressBuffer              WorkState       : register(u0);
 RWByteAddressBuffer              Stats           : register(u1);
+RWByteAddressBuffer              BvhIndirectArgs : register(u2);
 RWStructuredBuffer<uint2>        Candidates      : register(u3);  // [2][CandidateCapacity] (instance, cluster | ownerDrop<<24)
-RWStructuredBuffer<uint4>        ClusterScratch  : register(u4);  // (instanceIndex, rootNodeIndex, 0, 0)
+RWStructuredBuffer<uint4>        ClusterScratch  : register(u4);  // [0..flat-1] flat chunks, [cap-1..cap-bvh] BVH roots
 RWStructuredBuffer<uint>         Phase2Instances : register(u5);  // [Phase2InstanceCapacity]
+RWByteAddressBuffer              IndirectArgs    : register(u6);
 RWByteAddressBuffer              BvhStats        : register(u7);
 
 #include "NanitePlacement.hlsli"
@@ -61,8 +69,8 @@ bool PlacementAllowed(InstanceBounds b, uint index)
 // Group-shared allocation & telemetry
 // ---------------------------------------------------------------------------
 groupshared uint gsStat[NANITE_STAT_COUNT];
-groupshared uint gsAlloc[2];
-groupshared uint gsAllocBase[2];
+groupshared uint gsAlloc[3];
+groupshared uint gsAllocBase[3];
 groupshared uint gsBvh[5];
 
 void InitGroupShared(uint gi)
@@ -71,7 +79,7 @@ void InitGroupShared(uint gi)
     {
         gsStat[gi] = 0u;
     }
-    if (gi < 2u)
+    if (gi < 3u)
     {
         gsAlloc[gi] = 0u;
         gsAllocBase[gi] = 0u;
@@ -80,6 +88,15 @@ void InitGroupShared(uint gi)
     {
         gsBvh[gi] = 0u;
     }
+}
+
+uint3 DispatchDims(uint groups)
+{
+    if (groups <= 65535u)
+    {
+        return uint3(groups, 1u, 1u);
+    }
+    return uint3(NANITE_DISPATCH_ROW_GROUPS, (groups + NANITE_DISPATCH_ROW_GROUPS - 1u) / NANITE_DISPATCH_ROW_GROUPS, 1u);
 }
 
 void AddStat(uint index, uint value)
@@ -154,8 +171,12 @@ void RequestVisibleRefinement(uint groupIndex, NaniteInstance inst)
 // ---------------------------------------------------------------------------
 uint HiZTestBox(float3 bmin, float3 bmax, NaniteInstance inst, float4x4 viewProj)
 {
+#if NANITE_WPO_CUTOFF
+    const float swayPad = TreeSwayPad(inst);
+#else
     const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
         ? (1.6f * TreeWind.z) : 0.0f;
+#endif
     [branch] if (swayPad > 0.0f)
     {
         const float3 rx = float3(inst.world0.x, inst.world1.x, inst.world2.x);
@@ -270,8 +291,42 @@ uint GroupWeight(float projectedPx, NaniteInstance inst, uint groupIndex)
 
 float InstanceSwayPad(NaniteInstance inst)
 {
+#if NANITE_WPO_CUTOFF
+    return TreeSwayPad(inst);
+#else
     return ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
         ? (1.6f * TreeWind.z) : 0.0f;
+#endif
+}
+
+uint SelectLevels(NaniteInstance inst, NaniteAsset asset, float4 worldSphere, out uint chunkCount)
+{
+    const float dist = length(worldSphere.xyz - CameraPos);
+    const float dMin = max(dist - worldSphere.w, ZNear);
+    const float dMax = max(dist + worldSphere.w, ZNear);
+    const float k = inst.maxScale * ProjY * 0.5f * ScreenHeight;
+
+    uint mask = 0u;
+    chunkCount = 0u;
+    const bool assetResident = IsAssetFullyResident(inst.assetIndex);
+    const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
+    const float threshold = PlacementLimit(inst);
+    const float ownerLimit = ActiveSupportSplit(inst) != 0u
+        ? min(threshold, TreeSupportCapPx) : threshold * ownerMin;
+    const uint levelCount = min(asset.levelCount, 32u);
+    [loop]
+    for (uint l = 0u; l < levelCount; ++l)
+    {
+        const NaniteLevel lv = Levels[asset.levelOffset + l];
+        const bool parentOver = (lv.maxGroupError * k) / dMin > ownerLimit * 0.99f;
+        const bool refinedUnder = (lv.minRefinedError * k) / dMax <= threshold * 1.01f;
+        if (parentOver && (refinedUnder || !assetResident) && lv.groupCount > 0u)
+        {
+            mask |= 1u << l;
+            chunkCount += (lv.groupCount + 63u) / 64u;
+        }
+    }
+    return mask;
 }
 
 // Conservative test for a BVH root subtree.
@@ -339,9 +394,14 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     bool defer = false;
     bool assetResident = false;
+    uint levelMask = 0u;
+    uint flatChunkCount = 0u;
+    uint levelOffset = 0u;
     uint rootKeepCount = 0u;
     uint rootOffset = 0u;
     uint rootCount = 0u;
+    uint keepMask = 0u;
+    uint frustMask = 0u;
     uint localPrunedErr = 0u;
     uint localPrunedFrust = 0u;
 
@@ -364,6 +424,7 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     {
         const NaniteInstance inst = Instances[instanceIndex];
         const NaniteAsset asset = Assets[inst.assetIndex];
+        levelOffset = asset.levelOffset;
         uint result = HIZ_VISIBLE;
         [branch] if (phase2 || (EnableHiZ != 0u && PrevHiZValid != 0u))
             result = HiZTestBox(asset.aabbMin, asset.aabbMax, inst, phase2 ? ViewProj : PrevViewProj);
@@ -379,51 +440,70 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             AddStat(STAT_VISIBLE_INSTANCES, 1u);
 
             const uint2 meta = AssetBvhMeta[inst.assetIndex];
-            rootOffset = meta.x;
-            rootCount = meta.y;
-            assetResident = IsAssetFullyResident(inst.assetIndex);
-
-            const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
-            const float threshold = PlacementLimit(inst);
-            const float ownerLimit = ActiveSupportSplit(inst) != 0u
-                ? min(threshold, TreeSupportCapPx) : threshold * ownerMin;
-            const float swayPad = InstanceSwayPad(inst);
-
-            [loop]
-            for (uint r = 0u; r < rootCount; ++r)
+            const bool useBvh = (meta.y > 0u) && (asset.clusterCount >= Param0);
+            if (!useBvh)
             {
-                const uint test = TestBvhRoot(BvhRoots[rootOffset + r], inst, swayPad, ownerLimit, threshold, assetResident);
-                if (test == 0u)
+                levelMask = SelectLevels(inst, asset, Bounds[instanceIndex].worldSphere, flatChunkCount);
+            }
+            else
+            {
+                rootOffset = meta.x;
+                rootCount = meta.y;
+                assetResident = IsAssetFullyResident(inst.assetIndex);
+
+                const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
+                const float threshold = PlacementLimit(inst);
+                const float ownerLimit = ActiveSupportSplit(inst) != 0u
+                    ? min(threshold, TreeSupportCapPx) : threshold * ownerMin;
+                const float swayPad = InstanceSwayPad(inst);
+
+                [loop]
+                for (uint r = 0u; r < rootCount; ++r)
                 {
-                    ++rootKeepCount;
-                }
-                else if (test == 3u)
-                {
-                    ++localPrunedFrust;
-                    ++rootKeepCount;
-                }
-                else if (test == 1u)
-                {
-                    ++localPrunedFrust;
-                }
-                else
-                {
-                    ++localPrunedErr;
+                    const uint test = TestBvhRoot(BvhRoots[rootOffset + r], inst, swayPad, ownerLimit, threshold, assetResident);
+                    if (test == 0u)
+                    {
+                        ++rootKeepCount;
+                        if (r < 32u) keepMask |= (1u << r);
+                    }
+                    else if (test == 3u)
+                    {
+                        ++localPrunedFrust;
+                        ++rootKeepCount;
+                        if (r < 32u)
+                        {
+                            keepMask |= (1u << r);
+                            frustMask |= (1u << r);
+                        }
+                    }
+                    else if (test == 1u)
+                    {
+                        ++localPrunedFrust;
+                    }
+                    else
+                    {
+                        ++localPrunedErr;
+                    }
                 }
             }
         }
     }
 
-    uint localChunk = 0u;
+    uint localFlatChunk = 0u;
     uint localDefer = 0u;
-    if (rootKeepCount != 0u)
+    uint localBvhRoot = 0u;
+    if (flatChunkCount != 0u)
     {
-        InterlockedAdd(gsAlloc[0], rootKeepCount, localChunk);
-        InterlockedAdd(gsBvh[0], rootKeepCount);
+        InterlockedAdd(gsAlloc[0], flatChunkCount, localFlatChunk);
     }
     if (defer)
     {
         InterlockedAdd(gsAlloc[1], 1u, localDefer);
+    }
+    if (rootKeepCount != 0u)
+    {
+        InterlockedAdd(gsAlloc[2], rootKeepCount, localBvhRoot);
+        InterlockedAdd(gsBvh[0], rootKeepCount);
     }
     if (localPrunedErr != 0u)
     {
@@ -449,6 +529,12 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             WorkState.InterlockedAdd(WS_P2_INSTANCES, gsAlloc[1], base);
         }
         gsAllocBase[1] = base;
+        base = 0u;
+        if (gsAlloc[2] != 0u)
+        {
+            BvhStats.InterlockedAdd(phase2 ? 28u : 24u, gsAlloc[2], base);
+        }
+        gsAllocBase[2] = base;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -465,34 +551,79 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
     }
 
-    if (rootKeepCount != 0u)
+    if (flatChunkCount != 0u)
     {
-        const NaniteInstance inst = Instances[instanceIndex];
-        const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
-        const float threshold = PlacementLimit(inst);
-        const float ownerLimit = ActiveSupportSplit(inst) != 0u
-            ? min(threshold, TreeSupportCapPx) : threshold * ownerMin;
-        const float swayPad = InstanceSwayPad(inst);
-
-        uint dst = gsAllocBase[0] + localChunk;
-        uint emitted = 0u;
+        uint dst = gsAllocBase[0] + localFlatChunk;
+        uint mask = levelMask;
         [loop]
-        for (uint r = 0u; r < rootCount && emitted < rootKeepCount; ++r)
+        while (mask != 0u)
         {
-            const uint2 root = BvhRoots[rootOffset + r];
-            const uint test = TestBvhRoot(root, inst, swayPad, ownerLimit, threshold, assetResident);
-            if (test == 0u || test == 3u)
+            const uint l = firstbitlow(mask);
+            mask &= mask - 1u;
+            const NaniteLevel lv = Levels[levelOffset + l];
+            [loop]
+            for (uint c = 0u; c < lv.groupCount; c += 64u)
             {
                 if (dst < ChunkCapacity)
                 {
-                    ClusterScratch[dst] = uint4(instanceIndex, root.x, test == 3u ? 1u : 0u, 0u);
+                    ClusterScratch[dst] = uint4(instanceIndex, lv.groupListOffset + c, min(64u, lv.groupCount - c), 0u);
                 }
                 else
                 {
                     AddOverflow(OVERFLOW_CHUNKS);
                 }
                 ++dst;
-                ++emitted;
+            }
+        }
+    }
+
+    if (rootKeepCount != 0u)
+    {
+        uint bvhPos = gsAllocBase[2] + localBvhRoot;
+        uint km = keepMask;
+        [loop]
+        while (km != 0u)
+        {
+            const uint r = firstbitlow(km);
+            km &= km - 1u;
+            const uint2 root = BvhRoots[rootOffset + r];
+            if (bvhPos < ChunkCapacity)
+            {
+                ClusterScratch[ChunkCapacity - 1u - bvhPos] = uint4(instanceIndex, root.x, (frustMask >> r) & 1u, 0u);
+            }
+            else
+            {
+                AddOverflow(OVERFLOW_CHUNKS);
+            }
+            ++bvhPos;
+        }
+
+        [branch] if (rootCount > 32u)
+        {
+            const NaniteInstance inst = Instances[instanceIndex];
+            const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
+            const float threshold = PlacementLimit(inst);
+            const float ownerLimit = ActiveSupportSplit(inst) != 0u
+                ? min(threshold, TreeSupportCapPx) : threshold * ownerMin;
+            const float swayPad = InstanceSwayPad(inst);
+
+            [loop]
+            for (uint r = 32u; r < rootCount; ++r)
+            {
+                const uint2 root = BvhRoots[rootOffset + r];
+                const uint test = TestBvhRoot(root, inst, swayPad, ownerLimit, threshold, assetResident);
+                if (test == 0u || test == 3u)
+                {
+                    if (bvhPos < ChunkCapacity)
+                    {
+                        ClusterScratch[ChunkCapacity - 1u - bvhPos] = uint4(instanceIndex, root.x, test == 3u ? 1u : 0u, 0u);
+                    }
+                    else
+                    {
+                        AddOverflow(OVERFLOW_CHUNKS);
+                    }
+                    ++bvhPos;
+                }
             }
         }
     }
@@ -508,8 +639,39 @@ void BvhInstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 }
 
 // ---------------------------------------------------------------------------
-// 2. BVH traversal: one thread per (instanceIndex, rootNodeIndex) work item.
+// 2. Hybrid indirect-args builder + fail-closed bidirectional overlap guard.
+// ---------------------------------------------------------------------------
+[numthreads(1, 1, 1)]
+void BvhBuildArgsCS()
+{
+    const uint phaseIdx = Phase - 1u;
+    const uint flatOff = phaseIdx == 0u ? WS_P1_CHUNKS : WS_P2_CHUNKS;
+    const uint bvhOff = phaseIdx == 0u ? 24u : 28u;
+    const uint flatRaw = WorkState.Load(flatOff);
+    const uint bvhRaw = BvhStats.Load(bvhOff);
+
+    // Fail-closed: if upward flat chunks and downward BVH roots overlapped in ClusterScratch,
+    // zero both counters and both dispatches so neither shader decodes the opposite item type.
+    if (flatRaw > ChunkCapacity || bvhRaw > ChunkCapacity || flatRaw > ChunkCapacity - bvhRaw)
+    {
+        Stats.InterlockedOr(STAT_OVERFLOW_FLAGS * 4u, OVERFLOW_CHUNKS);
+        WorkState.Store(flatOff, 0u);
+        BvhStats.Store(bvhOff, 0u);
+        IndirectArgs.Store3(phaseIdx == 0u ? ARGS_P1_GROUPCULL : ARGS_P2_GROUPCULL, uint3(0u, 0u, 0u));
+        BvhIndirectArgs.Store3(0u, uint3(0u, 0u, 0u));
+        return;
+    }
+
+    IndirectArgs.Store3(phaseIdx == 0u ? ARGS_P1_GROUPCULL : ARGS_P2_GROUPCULL, DispatchDims(flatRaw));
+    const uint bvhGroups = (bvhRaw + 63u) / 64u;
+    BvhIndirectArgs.Store3(0u, DispatchDims(bvhGroups));
+}
+
+// ---------------------------------------------------------------------------
+// 3. BVH traversal: one thread per (instanceIndex, rootNodeIndex) work item.
 //    ZERO GroupMemoryBarrierWithGroupSync() inside the traversal loop.
+//    Buffers up to 8 visible leaves per thread with explicit spill flush on full,
+//    then coalesces all remaining leaves into ONE global atomic per threadgroup.
 // ---------------------------------------------------------------------------
 [numthreads(64, 1, 1)]
 void BvhTraverseCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
@@ -519,7 +681,7 @@ void BvhTraverseCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     const uint phaseIdx = Phase - 1u;
     const uint itemIdx = LinearGroupIndex(gid) * 64u + gi;
-    const uint itemCount = min(WorkState.Load(phaseIdx == 0u ? WS_P1_CHUNKS : WS_P2_CHUNKS), ChunkCapacity);
+    const uint itemCount = min(BvhStats.Load(phaseIdx == 0u ? 24u : 28u), ChunkCapacity);
 
     uint localNodes = 0u;
     uint localPrunedErr = 0u;
@@ -527,11 +689,17 @@ void BvhTraverseCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint localLeaves = 0u;
     uint localCands = 0u;
 
+    uint2 localLeaf[8]; // .x = clusterOffset, .y = (clusterCount & 0xFFFFu) | (ownerDrop << 16u)
+    uint leafCount = 0u;
+    uint localLeafClusters = 0u;
+    uint leafInstanceIndex = 0u;
+
     if (itemIdx < itemCount)
     {
-        const uint4 item = ClusterScratch[itemIdx];
+        const uint4 item = ClusterScratch[ChunkCapacity - 1u - itemIdx];
         const uint instanceIndex = item.x;
         const uint rootNodeIdx = item.y;
+        leafInstanceIndex = instanceIndex;
 
         const NaniteInstance inst = Instances[instanceIndex];
         const float ownerMin = BlendFoliage(inst) ? (1.0f - FoliageBand) : 1.0f;
@@ -567,24 +735,42 @@ void BvhTraverseCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     {
                         if (!nodeFrustCulled)
                         {
-                            uint base = 0u;
-                            WorkState.InterlockedAdd(phaseIdx == 0u ? WS_P1_CANDIDATES : WS_P2_CANDIDATES, n, base);
-                            const uint regionBase = phaseIdx * CandidateCapacity;
-                            [loop]
-                            for (uint j = 0u; j < n; ++j)
+                            if (leafCount == 8u)
                             {
-                                const uint idx = base + j;
-                                if (idx < CandidateCapacity)
+                                // Explicit spill flush: never drop geometry on deep multi-leaf subtrees.
+                                uint base = 0u;
+                                WorkState.InterlockedAdd(phaseIdx == 0u ? WS_P1_CANDIDATES : WS_P2_CANDIDATES, localLeafClusters, base);
+                                const uint regionBase = phaseIdx * CandidateCapacity;
+                                uint cur = base;
+                                bool overflowed = false;
+                                [loop]
+                                for (uint lf = 0u; lf < 8u && !overflowed; ++lf)
                                 {
-                                    Candidates[regionBase + idx] = uint2(instanceIndex, (grp.clusterOffset + j) | (ownerDrop << 24u));
+                                    const uint cOff = localLeaf[lf].x;
+                                    const uint cCnt = localLeaf[lf].y & 0xFFFFu;
+                                    const uint cDrop = localLeaf[lf].y >> 16u;
+                                    [loop]
+                                    for (uint j = 0u; j < cCnt; ++j)
+                                    {
+                                        if (cur < CandidateCapacity)
+                                        {
+                                            Candidates[regionBase + cur] = uint2(instanceIndex, (cOff + j) | (cDrop << 24u));
+                                        }
+                                        else
+                                        {
+                                            AddOverflow(OVERFLOW_CANDIDATES);
+                                            overflowed = true;
+                                            break;
+                                        }
+                                        ++cur;
+                                    }
                                 }
-                                else
-                                {
-                                    AddOverflow(OVERFLOW_CANDIDATES);
-                                    break;
-                                }
+                                localCands += localLeafClusters;
+                                leafCount = 0u;
+                                localLeafClusters = 0u;
                             }
-                            localCands += n;
+                            localLeaf[leafCount++] = uint2(grp.clusterOffset, (n & 0xFFFFu) | (ownerDrop << 16u));
+                            localLeafClusters += n;
                         }
                         else
                         {
@@ -663,6 +849,55 @@ void BvhTraverseCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 }
             }
         }
+    }
+
+    // Post-loop threadgroup-coalesced candidate flush (uniform sync, 1 global atomic / 64 threads).
+    uint localBaseOffset = 0u;
+    if (localLeafClusters != 0u)
+    {
+        InterlockedAdd(gsAlloc[0], localLeafClusters, localBaseOffset);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gi == 0u)
+    {
+        uint base = 0u;
+        if (gsAlloc[0] != 0u)
+        {
+            WorkState.InterlockedAdd(phaseIdx == 0u ? WS_P1_CANDIDATES : WS_P2_CANDIDATES, gsAlloc[0], base);
+        }
+        gsAllocBase[0] = base;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (leafCount != 0u)
+    {
+        const uint regionBase = phaseIdx * CandidateCapacity;
+        uint cur = gsAllocBase[0] + localBaseOffset;
+        bool overflowed = false;
+        [loop]
+        for (uint lf = 0u; lf < leafCount && !overflowed; ++lf)
+        {
+            const uint cOff = localLeaf[lf].x;
+            const uint cCnt = localLeaf[lf].y & 0xFFFFu;
+            const uint cDrop = localLeaf[lf].y >> 16u;
+            [loop]
+            for (uint j = 0u; j < cCnt; ++j)
+            {
+                if (cur < CandidateCapacity)
+                {
+                    Candidates[regionBase + cur] = uint2(leafInstanceIndex, (cOff + j) | (cDrop << 24u));
+                }
+                else
+                {
+                    AddOverflow(OVERFLOW_CANDIDATES);
+                    overflowed = true;
+                    break;
+                }
+                ++cur;
+            }
+        }
+        localCands += localLeafClusters;
     }
 
     AddStat(STAT_CANDIDATE_CLUSTERS, localCands);

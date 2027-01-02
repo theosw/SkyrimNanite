@@ -11,6 +11,7 @@
 #include <d3d11.h>
 #include <DirectXMath.h>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -18,7 +19,7 @@
 #include <string_view>
 #include <vector>
 
-namespace snan::viewer { struct NativeFogInput; struct NativeLightingInputs; }
+namespace snan::viewer { struct NativeFogInput; struct NativeLightingInputs; struct NativeNearShadows; }
 namespace snan::world { struct ParentCatalog; class TerrainBoundary; }
 
 namespace snan::skse {
@@ -31,6 +32,7 @@ struct SkyrimFrameSnapshot {
     ID3D11DeviceContext* context{};
     float screenShadow{}, screenOcclusion{}; // darkening from depth, zero is off
     float skyCover{};                        // sky light lost under full cover, worked out from the sun map
+    bool enbShadingActive{};                 // ENB shading owns screenShadow/screenOcclusion this frame (0 at night)
     ID3D11RenderTargetView *mainRTV{}, *normalRTV{}, *motionRTV{};
     ID3D11DepthStencilView* mainDSV{};
     ID3D11RenderTargetView* mainCopyRTV{};
@@ -54,6 +56,7 @@ struct SkyrimFrameSnapshot {
         return projMat._34 == 1.f && projMat._33 <= 0.f && projMat._33 > -.01f && projMat._43 > 0.f;
     }
     DirectX::XMFLOAT3 posAdjust{}, prevPosAdjust{};
+    std::uint32_t eyeIndex{}; // Skyrim VR draws the left eye first, then the right one in the same frame
     float viewNear{}, viewFar{};
     DirectX::XMFLOAT3 sunDir{}, sunColor{}, sunAmbient{}, directionalAmbient[3][2]{};
     DirectX::XMFLOAT4 directionalAmbientTransform[3]{}; // rotation rows with translation in w
@@ -87,6 +90,7 @@ struct SkyrimFrameSnapshot {
     bool culledObjectLOD{}, culledTreeLOD{};
     bool fullGeometry{}, finerNeedles{}, sourceTextures{};
     const viewer::NativeLightingInputs* nativeLighting{}; // set only inside the renderer's own opaque pass
+    const viewer::NativeNearShadows* nativeNearShadows{}; // borrowed directional cascades for active-cell receivers
     photo::CaptureResult* recordSpot{}; // optional, valid only during this main pass
     // Diagnostics only: engine-side camera/player positions (absolute world units), for posAdjust calibration.
     DirectX::XMFLOAT3 engineCameraPos{}, playerPos{};
@@ -210,6 +214,127 @@ struct ShadowCascadeSnapshot {
     Config settings{};
 };
 
+// Snapshot of both requested INI settings and actual active runtime state for every opt-in parity / shadow feature.
+// Used for deterministic startup, state-change, and F8 reload observability (closing the 0.4.0 review M1 gap).
+struct FeatureStateSnapshot {
+    bool reqSw{};
+    bool reqSwMasked{};
+    bool reqForceSm5{};
+    bool reqUnifiedVis{};
+    bool reqStreamedMat{};
+    bool reqGpuBvh{};
+    std::uint32_t reqGpuBvhMinClusters{64u};
+    bool reqCompactPool{};
+    bool reqBitstream{};
+    bool reqShadowBatch{};
+    bool reqPointSpotShadowBatch{};
+    bool reqShadowLod{};
+    float reqShadowErrorTexels{1.0f};
+    bool reqShadowSw{};
+    bool reqShadowVsm{};
+    bool reqMultiView{};
+
+    bool activeSw{};
+    std::uint8_t activeRasterBackend{}; // 0=HW, 1=NVAPI, 2=SM5, 3=Coverage (mirrors viewer::RasterBackend)
+    bool activeSwMasked{};
+    bool pendingSwMasked{};
+    bool activeNvapi{};
+    bool activeUnifiedVis{};
+    bool activeStreamedMat{};
+    bool readyGpuBvh{};
+    bool activeGpuBvh{};
+    std::uint32_t activeGpuBvhMinClusters{0u};
+    bool activeCompactPool{};
+    bool activeBitstream{};
+    bool activeShadowBatcher{};
+    bool activeShadowDag{};
+    bool activeSunDag{};
+    bool activeShadowSw{};
+    bool activeShadowVsm{};
+    bool activeMultiView{};
+
+    bool operator==(const FeatureStateSnapshot&) const noexcept = default;
+
+    [[nodiscard]] const char* ActiveRasterModeName() const noexcept {
+        switch (activeRasterBackend) {
+        case 1u: return "NVAPI";
+        case 2u: return "SM5";
+        case 3u: return "Coverage";
+        default: return "HW";
+        }
+    }
+
+    [[nodiscard]] std::string Format() const {
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "req(sw=%d,m=%d,sm5=%d,vis=%d,sm=%d,bvh=%d,bvhMin=%u,cp=%d,bc=%d,shB=%d,shPt=%d,shLod=%d,shErr=%.2f,shSw=%d,shVsm=%d,shMv=%d) "
+            "active(sw=%d[%s],m=%d,mPend=%d,nv=%d,vis=%d,sm=%d,bvh=%d(rdy=%d,min=%u),cp=%d,bc=%d,shB=%d,shDag=%d,sunDag=%d,shSw=%d,shVsm=%d,shMv=%d)",
+            int(reqSw), int(reqSwMasked), int(reqForceSm5), int(reqUnifiedVis), int(reqStreamedMat),
+            int(reqGpuBvh), reqGpuBvhMinClusters, int(reqCompactPool), int(reqBitstream),
+            int(reqShadowBatch), int(reqPointSpotShadowBatch), int(reqShadowLod), reqShadowErrorTexels,
+            int(reqShadowSw), int(reqShadowVsm), int(reqMultiView),
+            int(activeSw), ActiveRasterModeName(), int(activeSwMasked), int(pendingSwMasked),
+            int(activeNvapi), int(activeUnifiedVis), int(activeStreamedMat),
+            int(activeGpuBvh), int(readyGpuBvh), activeGpuBvhMinClusters, int(activeCompactPool), int(activeBitstream),
+            int(activeShadowBatcher), int(activeShadowDag), int(activeSunDag),
+            int(activeShadowSw), int(activeShadowVsm), int(activeMultiView));
+        return buf;
+    }
+};
+
+// Pure state-change gate for per-frame [ParityState] logging (avoids hot-path log churn on
+// transient VSM clean-hit shadow skips and Coverage<->SM5 sparse-threshold boundary jitter while
+// logging all requested changes, activations, and sustained fallbacks immediately).
+inline bool ShouldLogParityStateChange(const FeatureStateSnapshot& prev, const FeatureStateSnapshot& cur,
+                                       std::uint32_t& shadowSubInactiveStreak,
+                                       std::uint32_t& rasterJitterStreak,
+                                       std::uint32_t shadowHysteresisFrames = 120u,
+                                       std::uint32_t rasterJitterFrames = 30u) noexcept {
+    auto prevCore = prev;
+    auto curCore = cur;
+    prevCore.activeShadowSw = curCore.activeShadowSw = false;
+    prevCore.activeShadowVsm = curCore.activeShadowVsm = false;
+    prevCore.activeMultiView = curCore.activeMultiView = false;
+    const bool onlySm5CoverageFlip = prev.activeSw && cur.activeSw &&
+        ((prev.activeRasterBackend == 2u && cur.activeRasterBackend == 3u) ||
+         (prev.activeRasterBackend == 3u && cur.activeRasterBackend == 2u));
+    if (onlySm5CoverageFlip) {
+        prevCore.activeRasterBackend = curCore.activeRasterBackend = 2u;
+    }
+    const bool coreChanged = (prevCore != curCore);
+    const bool subActivated = (!prev.activeShadowSw && cur.activeShadowSw) ||
+                              (!prev.activeShadowVsm && cur.activeShadowVsm) ||
+                              (!prev.activeMultiView && cur.activeMultiView);
+    const bool subDropped = (prev.activeShadowSw && !cur.activeShadowSw) ||
+                            (prev.activeShadowVsm && !cur.activeShadowVsm) ||
+                            (prev.activeMultiView && !cur.activeMultiView);
+    if (coreChanged || subActivated) {
+        shadowSubInactiveStreak = 0u;
+        rasterJitterStreak = 0u;
+        return true;
+    }
+    if (onlySm5CoverageFlip) {
+        if (++rasterJitterStreak >= rasterJitterFrames) {
+            rasterJitterStreak = 0u;
+            shadowSubInactiveStreak = 0u;
+            return true;
+        }
+    } else {
+        rasterJitterStreak = 0u;
+    }
+    if (subDropped) {
+        if (++shadowSubInactiveStreak >= shadowHysteresisFrames) {
+            shadowSubInactiveStreak = 0u;
+            rasterJitterStreak = 0u;
+            return true;
+        }
+    } else {
+        shadowSubInactiveStreak = 0u;
+    }
+    return false;
+}
+
 // Only a confirmed interior transition inside one save may reuse a verified
 // exterior. Zero by itself also denotes menus, a load or a missing world.
 enum class WorldChange { Replace, EnterInterior, ReturnFromInterior };
@@ -289,6 +414,27 @@ class IRuntimeNaniteBackend {
     virtual photo::TextureStatus PhotoTextureStatus() const { return {}; }
     virtual void DiscardPhotoTextures() {}
     virtual void RequestShaderReload() {}
+    virtual void OnConfigReloaded(const Config&, std::uint64_t /*currentFrame*/ = 0u) {}
+    virtual FeatureStateSnapshot DescribeFeatureState(const Config& settings, std::uint64_t /*currentFrame*/ = 0u) const {
+        FeatureStateSnapshot s{};
+        s.reqSw = settings.softwareRaster;
+        s.reqSwMasked = settings.softwareRasterMasked;
+        s.reqForceSm5 = settings.forceSm5Raster;
+        s.reqUnifiedVis = settings.unifiedVisBuffer;
+        s.reqStreamedMat = settings.streamedMaterials;
+        s.reqGpuBvh = settings.gpuBvhCull;
+        s.reqGpuBvhMinClusters = settings.gpuBvhMinClusters;
+        s.reqCompactPool = settings.compactStreamingPool;
+        s.reqBitstream = settings.naniteBitstreamCompression;
+        s.reqShadowBatch = settings.enableShadowCascadeBatching;
+        s.reqPointSpotShadowBatch = settings.enablePointSpotShadowBatching;
+        s.reqShadowLod = settings.naniteShadowLod;
+        s.reqShadowErrorTexels = settings.naniteShadowErrorTexels;
+        s.reqShadowSw = settings.naniteShadowSwRaster;
+        s.reqShadowVsm = settings.naniteVsmPageCache;
+        s.reqMultiView = settings.multiViewCull;
+        return s;
+    }
     // Render thread only. Each activation publishes a fresh, immutable catalog.
     virtual std::shared_ptr<const world::ParentCatalog> GetParentCatalog() const { return {}; }
     // Render thread only. Immutable cooked cell-occupancy index for the uploaded exterior worldspace.

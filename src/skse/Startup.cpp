@@ -52,15 +52,19 @@ BuilderActivity Activity(HANDLE job, HANDLE process, const fs::path& log) {
 const wchar_t* StoreArgument(profiles::Store store) {
     return store == profiles::Store::GOG ? L" --store gog" : L" --store steam";
 }
+const wchar_t* EditionArgument(bool vr) {
+    return vr ? L" --vr" : L" --desktop";
+}
 
-BuilderResult RunBuilder(const fs::path& gameFolder, const fs::path& ini, profiles::Store store,
+BuilderResult RunBuilder(const fs::path& gameFolder, const fs::path& ini, profiles::Store store, bool vr,
                          const std::string& reason, const fs::path& log) {
     const auto virtualExe = gameFolder / L"Data/SKSE/Plugins/SkyrimNanite/Tools/SkyrimNaniteBuilder.exe";
     const bool usvfs = ::GetModuleHandleW(L"usvfs_x64.dll") != nullptr;
     const auto quote = [](const std::wstring& s) { return L" \"" + s + L"\""; };
     auto text = reason;
     std::erase(text, '"');
-    const auto args = L" --game" + quote(gameFolder.wstring()) + StoreArgument(store) + L" --ini" + quote(ini.wstring()) +
+    const auto args = L" --game" + quote(gameFolder.wstring()) + StoreArgument(store) + EditionArgument(vr) +
+                      L" --ini" + quote(ini.wstring()) +
                       L" --reason" + quote(autocook::FromUtf8(text).wstring()) + L" --parent " +
                       std::to_wstring(::GetCurrentProcessId());
     PROCESS_INFORMATION info{};
@@ -135,12 +139,14 @@ bool HasKitCache(const fs::path& data) {
 void Prepare(const fs::path& gameFolder, Startup& s) {
     const auto start = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-    const auto game = autocook::FindGame(gameFolder, s.gameProfile.store);
+    const bool vr = s.gameProfile.file == profiles::kVrProfile.file;
+    const auto game = autocook::FindGame(gameFolder, s.gameProfile.store, vr);
     const auto mo2 = autocook::FindModOrganizer(game);
     const auto id = autocook::ProfileId(game, mo2);
     s.profileId = id;
     s.own = autocook::OwnSettings(id);
-    const auto config = Config::Load(s.ini, s.own, s.environment);
+    auto config = Config::Load(s.ini, s.own, s.environment);
+    if (vr && config) config->RestrictToStereoSurfaces();
     if (std::error_code ec; std::filesystem::is_regular_file(CustomIni(s.ini), ec))
         spdlog::info("[Config] {} wins over {}", autocook::Utf8(CustomIni(s.ini).filename()), autocook::Utf8(s.ini.filename()));
     if (HasKitCache(game.data)) {
@@ -153,7 +159,8 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
         spdlog::warn("[Cache] {}", s.status);
         return;
     }
-    const auto settings = autocook::Settings::Load(s.ini, s.own);
+    auto settings = autocook::Settings::Load(s.ini, s.own);
+    if (vr) settings.virtualTerrain = false;
     const auto plan = autocook::MakePlan(game, settings);
     s.chosenDetail = settings.detail;
     if (plan.worlds.empty() && !plan.discover) {
@@ -193,14 +200,15 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
         spdlog::error("[Cache] {}. Retrying after a builder or mod change, or a manual rebuild.", s.status);
         return;
     }
-    if (!settings.automatic || !config || !config->enabled || config->benchmarkReferenceOnly) {
-        s.status = verdict.reason + ". Building is turned off.";
+    const auto disabled = BuilderDisabledReason(plan, config && config->enabled && !config->benchmarkReferenceOnly);
+    if (!disabled.empty()) {
+        s.status = std::format("{}. {}", verdict.reason, disabled);
         spdlog::info("[Cache] {}", s.status);
         return;
     }
     const auto log = autocook::LogFolder(settings) / L"build.log";
     const auto before = ReadLogStamp(log);
-    const auto result = RunBuilder(gameFolder, s.ini, s.gameProfile.store, verdict.reason, log);
+    const auto result = RunBuilder(gameFolder, s.ini, s.gameProfile.store, vr, verdict.reason, log);
     if (result.state == BuilderResult::Exited)
         spdlog::info("[Cache] The builder returned {} after {:.0f} s", result.code, ms() / 1000);
     FlushLog();
@@ -380,10 +388,11 @@ bool LiveWorldCooker::Start(const Startup& startup, const autocook::Candidate& w
 
     const fs::path gameFolder = startup.gameFolder;
     const auto store = startup.gameProfile.store;
+    const bool vr = startup.gameProfile.file == profiles::kVrProfile.file;
     const fs::path ini = startup.ini;
     const fs::path cache = startup.cache;
     try {
-        impl_->worker = std::jthread([this, gameFolder, store, ini, cache, world](std::stop_token stop) noexcept {
+        impl_->worker = std::jthread([this, gameFolder, store, vr, ini, cache, world](std::stop_token stop) noexcept {
             auto finish = [&](std::vector<std::uint32_t> newlyReady, bool showFallbackToast) noexcept {
                 try {
                     const std::scoped_lock lock(impl_->mutex);
@@ -411,7 +420,7 @@ bool LiveWorldCooker::Start(const Startup& startup, const autocook::Candidate& w
                 const bool usvfs = ::GetModuleHandleW(L"usvfs_x64.dll") != nullptr;
                 const auto quote = [](const std::wstring& s) { return L" \"" + s + L"\""; };
                 const auto args = L" --background --game" + quote(gameFolder.wstring()) + StoreArgument(store) +
-                                  L" --ini" + quote(ini.wstring()) +
+                                  EditionArgument(vr) + L" --ini" + quote(ini.wstring()) +
                                   L" --reason" + quote(autocook::FromUtf8(autocook::visitReason).wstring()) + L" --parent " +
                                   std::to_wstring(::GetCurrentProcessId());
 

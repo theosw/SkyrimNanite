@@ -20,6 +20,7 @@ enum ShadowInstanceFlags : std::uint32_t {
     kShadowFlagDoubleSided = 1u << 1u,
     kShadowFlagHidden      = 1u << 2u, // Dynamically evicted/disabled; culled on GPU without re-upload
     kShadowFlagNonUniform  = 1u << 3u, // Non-uniform or mirrored transform (disables normal-cone cull)
+    kShadowFlagTreeSway    = 1u << 4u, // Swaying TREE caster subject to TreeWind + UE 5.8 WPO Disable Distance
 };
 
 struct ShadowVertex {

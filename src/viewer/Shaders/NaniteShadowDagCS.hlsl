@@ -13,9 +13,16 @@
 #define SHADOW_DAG_FLAG_DOUBLE_SIDED 2u
 #define SHADOW_DAG_FLAG_ALPHA_BLEND  64u
 
+#ifndef NANITE_SHADOW_WPO
+#define NANITE_SHADOW_WPO 0
+#endif
+
 #define SHADOW_DAG_INST_NON_UNIFORM  1u
 #define SHADOW_DAG_INST_DOUBLE_SIDED 2u
 #define SHADOW_DAG_INST_ALPHA_TEST   4u
+#if NANITE_SHADOW_WPO
+#define SHADOW_DAG_INST_TREE_SWAY    8u
+#endif
 
 #define SHADOW_SW_FLAG_ENABLE        1u
 #define SHADOW_SW_FLAG_VSM_MASK      2u
@@ -165,6 +172,11 @@ cbuffer ShadowDagCascadeCB : register(b1)
     uint4  VsmExposeRect0;      // [x0, y0, x1, y1] exact exposed pan strip 0 (empty if x0 >= x1 || y0 >= y1)
     uint4  VsmExposeRect1;      // [x0, y0, x1, y1] exact exposed pan strip 1
     int4   SwClipRect;          // [minX, minY, maxX, maxY] inclusive local clip bounds for SW raster
+#if NANITE_SHADOW_WPO
+    // M0 UE 5.8 WPO Disable Distance + Tree Wind (bytes 368..399)
+    float4 TreeWind;            // xy = normalized wind dir, z = sway amplitude (0 = off), w = time (s)
+    float4 WpoCameraAndCutoff;  // xy = camera XY, z = TreeSwayDisableDistance (0 = no cutoff), w = 0
+#endif
 };
 
 StructuredBuffer<ShadowDagInstanceGpu> ShadowDagInstances       : register(t0);
@@ -209,6 +221,27 @@ float3 TransformDagDir(ShadowDagInstanceGpu inst, float3 d)
 {
     return float3(dot(inst.worldRow0.xyz, d), dot(inst.worldRow1.xyz, d), dot(inst.worldRow2.xyz, d));
 }
+
+#if NANITE_SHADOW_WPO
+float ShadowSwayPad(ShadowDagInstanceGpu inst)
+{
+    if ((inst.flags & SHADOW_DAG_INST_TREE_SWAY) == 0u || TreeWind.z <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float fade = 1.0f;
+    if (WpoCameraAndCutoff.z > 1e-3f)
+    {
+        const float2 originXY = float2(inst.worldRow0.w, inst.worldRow1.w);
+        fade = 1.0f - smoothstep(WpoCameraAndCutoff.z * 0.80f, WpoCameraAndCutoff.z, length(originXY - WpoCameraAndCutoff.xy));
+        if (fade <= 0.0f)
+        {
+            return 0.0f;
+        }
+    }
+    return 1.6f * TreeWind.z * fade;
+}
+#endif
 
 bool SphereInCascade(float3 center, float radius)
 {
@@ -355,11 +388,20 @@ void CSShadowDagInstanceCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         if (idx < InstanceCount && (((InstanceHiddenMask[idx >> 5u] >> (idx & 31u)) & 1u) == 0u))
         {
             const ShadowDagInstanceGpu inst = ShadowDagInstances[idx];
+#if NANITE_SHADOW_WPO
+            const float swayPad = ShadowSwayPad(inst);
+            // When ActiveIndexCount > 0, instances already passed Skyrim's own cascade culling; skip instance-level
+            // world-sphere rejection so nothing is over-culled, while keeping group & cluster frustum culling active.
+            if (inst.assetIndex < AssetCount &&
+                (ActiveIndexCount != 0u || SphereInCascade(inst.worldSphere.xyz, inst.worldSphere.w + swayPad)) &&
+                OrthoSphereTouchesDirtyPages(inst.worldSphere.xyz, inst.worldSphere.w + swayPad))
+#else
             // When ActiveIndexCount > 0, instances already passed Skyrim's own cascade culling; skip instance-level
             // world-sphere rejection so nothing is over-culled, while keeping group & cluster frustum culling active.
             if (inst.assetIndex < AssetCount &&
                 (ActiveIndexCount != 0u || SphereInCascade(inst.worldSphere.xyz, inst.worldSphere.w)) &&
                 OrthoSphereTouchesDirtyPages(inst.worldSphere.xyz, inst.worldSphere.w))
+#endif
             {
                 const ShadowDagAssetGpu asset = ShadowDagAssets[inst.assetIndex];
                 levelOffset = asset.levelOffset;
@@ -539,19 +581,38 @@ void CSShadowDagGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
 
             if (GroupExceedsError(grp, inst))
             {
+#if NANITE_SHADOW_WPO
+                const float swayPad = ShadowSwayPad(inst);
+#endif
                 const float3 grpCenterW = TransformDagPoint(inst, grp.center);
                 const float grpRadiusW = grp.radius * inst.maxScale;
+#if NANITE_SHADOW_WPO
+                if (SphereInCascade(grpCenterW, grpRadiusW + swayPad) && OrthoSphereTouchesDirtyPages(grpCenterW, grpRadiusW + swayPad))
+#else
                 if (SphereInCascade(grpCenterW, grpRadiusW) && OrthoSphereTouchesDirtyPages(grpCenterW, grpRadiusW))
+#endif
                 {
                     // Precompute world-to-NDC linear axes once per group when SW or VSM tight OBB projection is active.
                     float3 ax0 = float3(0.0f, 0.0f, 0.0f);
                     float3 ax1 = float3(0.0f, 0.0f, 0.0f);
                     float3 ax2 = float3(0.0f, 0.0f, 0.0f);
+#if NANITE_SHADOW_WPO
+                    float3 swayNdcPad = float3(0.0f, 0.0f, 0.0f);
+#endif
                     if (enableSw || enableVsm)
                     {
                         ax0 = mul(float4(inst.worldRow0.x, inst.worldRow1.x, inst.worldRow2.x, 0.0f), CascadeViewProjRel).xyz * orthoInvW;
                         ax1 = mul(float4(inst.worldRow0.y, inst.worldRow1.y, inst.worldRow2.y, 0.0f), CascadeViewProjRel).xyz * orthoInvW;
                         ax2 = mul(float4(inst.worldRow0.z, inst.worldRow1.z, inst.worldRow2.z, 0.0f), CascadeViewProjRel).xyz * orthoInvW;
+#if NANITE_SHADOW_WPO
+                        if (swayPad > 0.0f)
+                        {
+                            swayNdcPad = swayPad * float3(
+                                length(CascadeViewProjRel._11_21_31),
+                                length(CascadeViewProjRel._12_22_32),
+                                length(CascadeViewProjRel._13_23_33)) * abs(orthoInvW);
+                        }
+#endif
                     }
 
                     const uint cCount = grp.clusterCount;
@@ -574,7 +635,11 @@ void CSShadowDagGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                         }
                         const float3 clCenterW = TransformDagPoint(inst, cl.center);
                         const float clRadiusW = cl.radius * inst.maxScale;
+#if NANITE_SHADOW_WPO
+                        if (!SphereInCascade(clCenterW, clRadiusW + swayPad))
+#else
                         if (!SphereInCascade(clCenterW, clRadiusW))
+#endif
                         {
                             continue;
                         }
@@ -587,7 +652,11 @@ void CSShadowDagGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                             const float3 localE = 0.5f * (cl.aabbMax - cl.aabbMin);
                             const float3 worldC = TransformDagPoint(inst, localC);
                             const float3 ndcC = mul(float4(worldC - PosAdjust, 1.0f), CascadeViewProjRel).xyz * orthoInvW;
+#if NANITE_SHADOW_WPO
+                            const float3 ndcE = abs(ax0) * localE.x + abs(ax1) * localE.y + abs(ax2) * localE.z + swayNdcPad;
+#else
                             const float3 ndcE = abs(ax0) * localE.x + abs(ax1) * localE.y + abs(ax2) * localE.z;
+#endif
                             const float3 ndcMin = ndcC - ndcE;
                             const float3 ndcMax = ndcC + ndcE;
                             clPxMin = (ndcMin.x * 0.5f + 0.5f) * QuadWidth;
@@ -603,7 +672,11 @@ void CSShadowDagGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                             {
                                 continue;
                             }
+#if NANITE_SHADOW_WPO
+                            if (enableSw && swayPad == 0.0f && ndcMin.z >= 0.0f && ndcMax.z <= 1.0f)
+#else
                             if (enableSw && ndcMin.z >= 0.0f && ndcMax.z <= 1.0f)
+#endif
                             {
                                 const float extentPx = max(clPxMax - clPxMin, clPyMax - clPyMin);
                                 routeSw = (extentPx <= SwMaxClusterExtentPx);
@@ -624,8 +697,13 @@ void CSShadowDagGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                         const uint bucket = isAlphaTest ? 2u : (isDoubleSided ? 1u : 0u);
 
                         // Normal-cone backface cull for opaque single-sided clusters only (matches HW CULL_BACK).
+#if NANITE_SHADOW_WPO
+                        if (bucket == 0u && swayPad == 0.0f && EnableConeCull != 0u && (inst.flags & SHADOW_DAG_INST_NON_UNIFORM) == 0u &&
+                            inst.maxScale > 1e-6f)
+#else
                         if (bucket == 0u && EnableConeCull != 0u && (inst.flags & SHADOW_DAG_INST_NON_UNIFORM) == 0u &&
                             inst.maxScale > 1e-6f)
+#endif
                         {
                             float3 axis;
                             int cutoffS8;
@@ -943,9 +1021,16 @@ void CSShadowDagCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         return;
     }
     const ShadowDagInstanceGpu inst = ShadowDagInstances[idx];
+#if NANITE_SHADOW_WPO
+    const float swayPad = ShadowSwayPad(inst);
+    if (inst.assetIndex >= AssetCount ||
+        (ActiveIndexCount == 0u && !SphereInCascade(inst.worldSphere.xyz, inst.worldSphere.w + swayPad)) ||
+        !OrthoSphereTouchesDirtyPages(inst.worldSphere.xyz, inst.worldSphere.w + swayPad))
+#else
     if (inst.assetIndex >= AssetCount ||
         (ActiveIndexCount == 0u && !SphereInCascade(inst.worldSphere.xyz, inst.worldSphere.w)) ||
         !OrthoSphereTouchesDirtyPages(inst.worldSphere.xyz, inst.worldSphere.w))
+#endif
     {
         return;
     }
@@ -959,7 +1044,11 @@ void CSShadowDagCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             continue; // coarsest crack-free DAG roots only
         }
         const float3 grpCenterW = TransformDagPoint(inst, grp.center);
+#if NANITE_SHADOW_WPO
+        if (!SphereInCascade(grpCenterW, grp.radius * inst.maxScale + swayPad))
+#else
         if (!SphereInCascade(grpCenterW, grp.radius * inst.maxScale))
+#endif
         {
             continue;
         }
@@ -974,7 +1063,11 @@ void CSShadowDagCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 continue;
             }
             const float3 clCenterW = TransformDagPoint(inst, cl.center);
+#if NANITE_SHADOW_WPO
+            if (!SphereInCascade(clCenterW, cl.radius * inst.maxScale + swayPad))
+#else
             if (!SphereInCascade(clCenterW, cl.radius * inst.maxScale))
+#endif
             {
                 continue;
             }
@@ -990,8 +1083,13 @@ void CSShadowDagCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                        (((cl.packedMeta >> 24u) & SHADOW_DAG_FLAG_DOUBLE_SIDED) != 0u) ||
                                        ((inst.flags & SHADOW_DAG_INST_DOUBLE_SIDED) != 0u);
             const uint bucket = isAlphaTest ? 2u : (isDoubleSided ? 1u : 0u);
+#if NANITE_SHADOW_WPO
+            if (bucket == 0u && swayPad == 0.0f && EnableConeCull != 0u && (inst.flags & SHADOW_DAG_INST_NON_UNIFORM) == 0u &&
+                inst.maxScale > 1e-6f)
+#else
             if (bucket == 0u && EnableConeCull != 0u && (inst.flags & SHADOW_DAG_INST_NON_UNIFORM) == 0u &&
                 inst.maxScale > 1e-6f)
+#endif
             {
                 float3 axis;
                 int cutoffS8;

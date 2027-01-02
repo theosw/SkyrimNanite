@@ -112,6 +112,7 @@ struct EnbFrame {
 
 struct Config {
     bool enabled = true;
+    bool stereo = false; // Skyrim VR, not a setting
     bool suppressVanillaObjectLOD = true;
     bool suppressVanillaTreeLOD = true;
     // Guard BGSDistantObjectBlock::{Attach,Prepare,Detach} against null blocks returned by corrupt .bto / BSA cache reads.
@@ -129,6 +130,8 @@ struct Config {
     bool activeCellStaticNanite = false; // Startup-only, experimental static draws and reference probes.
     bool activeCellWhitelistCensus = false; // Opt-in read-only active-cell static-opaque opportunity census (zero suppression).
     bool activeCellWhitelist = false; // Opt-in live 0-horizon active-cell static-opaque whitelist replacement (default OFF, hot-toggleable).
+    bool activeCellEarlySuppress = false; // Opt-in early pre-batch suppression at BSTriShape::OnVisible when ActiveCellWhitelist=true (default OFF, hot-toggleable).
+    bool activeCellNearShadows = false; // Opt-in native directional shadow-cascade reception & near-field composite fast path when ActiveCellWhitelist=true (default OFF, hot-toggleable; designed for MinRing=0).
     std::uint32_t activeCellWhitelistScope = 1; // 1 = primary static-opaque (mountains/rocks/architecture), 2 = all strict exterior statics.
     bool activeCellWhitelistAllowEnvMap = true; // Allow kEnvMap/kProjectedUV when ActiveCellWhitelist=true (still blocks glow/emissive/parallax/PBR).
     bool activeCellWhitelistAllowTwoSided = false; // Opt-in M2: allow opaque rigid kTwoSided mountain/rock/cliff slabs (still blocks foliage/alpha/decal).
@@ -215,7 +218,12 @@ struct Config {
     bool compactWorkBuffers = false;
     bool doubleTriangleCapacity = false;
     bool gpuBvhCull = false;
+    std::uint32_t gpuBvhMinClusters = 64u;
     bool compactStreamingPool = false;
+    bool naniteBitstreamCompression = false;
+    bool snanV2Format = false;
+    bool compressedVramPool = false;
+    std::uint32_t decodedCacheMB = 32u;
     bool enableDistantNormals = true;
     bool enableDistantFx = true;
     // Settings are copied for every frame. Share the immutable load-time filters.
@@ -230,6 +238,7 @@ struct Config {
     float treeCanopyFadeDistance = 0.f;
     bool treeSway = true;
     float treeSwayStrength = 1.0f;
+    float treeSwayDisableDistance = 0.0f; // 0 = disabled (unchanged); >0 = UE 5.8 WPO disable distance (world units)
     bool csSnowCover = true;
     float grassMaxDistance = 36000.0f;
     float grassBrightness = 1.0f;
@@ -286,12 +295,57 @@ struct Config {
         if (!passive) return;
         enabled = forceVanillaLODSuppression = enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
         naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
+        naniteBitstreamCompression = false;
+        snanV2Format = false;
+        compressedVramPool = false;
         activeCellWhitelist = false;
+        activeCellEarlySuppress = false;
+        activeCellNearShadows = false;
         activeCellWhitelistCensus = false;
         captureFrame = 0;
         captureSceneColor = false;
         captureImageStages = ImageTraceMode::Off;
         ribbonProbe = RibbonProbe::Off;
+    }
+    // Skyrim VR draws each frame for two eyes. Everything here knows only one camera, or belongs to a pass that VR never runs.
+    // Because desktop and VR share one INI, enforce all stereo-unsafe defaults, auto resolutions, and overrides here
+    // after every Config::Load and hot reload without altering desktop behavior.
+    void RestrictToStereoSurfaces() noexcept {
+        stereo = true;
+        freezeHandoffOnLoad = activeCellWhitelistAllowTwoSided = false;
+        softwareRaster = softwareRasterMasked = forceSm5Raster = unifiedVisBuffer = streamedMaterials = false;
+        gpuBvhCull = sceneDepthHiZ = debugSplitSweep = false;
+        doubleTriangleCapacity = compactWorkBuffers = compactStreamingPool = naniteBitstreamCompression = false;
+        snanV2Format = compressedVramPool = false;
+        decodedCacheMB = 32u;
+        nativeDetail = wideDetail = staticLights = surfaceMasks = false;
+        naniteShadowLod = naniteShadowSwRaster = naniteVsmPageCache = multiViewCull = false;
+        activeCellWhitelist = activeCellWhitelistCensus = activeCellWhitelistAllowEnvMap = false;
+        activeCellEarlySuppress = activeCellNearShadows = false;
+        tightCityExteriorFootprint = false;
+        treeSwayDisableDistance = 0.f;
+        shadowBatchIncludeAlphaTest = terrainShadows = false;
+        menuKey = compactMenuKey = {};
+        prewarmBeforeSuppression = predictiveStreaming = false;
+        distantRenderScale = 1.f;
+        repairWaterHorizon = matchImageFog = false;
+        preserveNativeDepthTies = false;
+        enableWaterReflections = false;
+        reuseDistantGrass = false;
+        smoothCellHandoff = shadowRangeHandoff = false;
+        groundShadows = distantSunShadows = shadowOverlap = landSurface = false;
+        enableShadowCascadeBatching = enablePointSpotShadowBatching = false;
+        enbLighting = enbShading = false;
+        worldMap = false;
+        virtualTerrain = activeCellStaticNanite = false;
+        debugMode = 0;
+        debugSplit = 0.f;
+        debugSplitFeatherPx = 0.f;
+        captureFrame = 0;
+        captureSceneColor = false;
+        captureImageStages = ImageTraceMode::Off;
+        ribbonProbe = RibbonProbe::Off;
+        ribbonProbeGeometry.clear();
     }
     // Later files win: the mod's INI, the user's CustomIni() next to it, and `own` with what the player chose in the game.
     static std::optional<Config> Load(const std::filesystem::path& file, const std::filesystem::path& own = {},

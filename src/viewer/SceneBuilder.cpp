@@ -2,6 +2,7 @@
 
 #include "autocook/AutoCook.h"
 #include "core/Quantization.h"
+#include "core/SnanV2Format.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/GrassLod.h"
 #include "pipeline/LandscapeMaterials.h"
@@ -2117,7 +2118,8 @@ namespace snan::viewer
         return fxCount;
     }
 
-    bool ExtractSubmeshSubset(const SnanAsset& src, std::uint64_t keepMask, bool diskBacked, SnanAsset& out)
+    bool ExtractSubmeshSubset(const SnanAsset& src, std::uint64_t keepMask, bool diskBacked, SnanAsset& out,
+                              const SnanDiskSource* srcDisk = nullptr, SnanDiskSource* outDisk = nullptr)
     {
         if (!keepMask) return false;
         constexpr std::uint32_t kDrop = 0xFFFFFFFFu;
@@ -2128,6 +2130,18 @@ namespace snan::viewer
         dst.flags = src.flags;
         dst.sourceHash = src.sourceHash;
         dst.materials = src.materials;
+        const bool isV2Disk = diskBacked && srcDisk && srcDisk->isSnanV2;
+        const bool v2Compressed = isV2Disk && src.vertices.empty();
+        SnanDiskSource dstDisk{};
+        if (isV2Disk) {
+            dstDisk.fileIndex = srcDisk->fileIndex;
+            dstDisk.fileVertexCount = srcDisk->fileVertexCount;
+            dstDisk.fileTriangleCount = srcDisk->fileTriangleCount;
+            dstDisk.isSnanV2 = true;
+            dstDisk.snanV2RecomputedCones = srcDisk->snanV2RecomputedCones;
+            dstDisk.snanV2PosExp = srcDisk->snanV2PosExp;
+            dstDisk.snbcPayloadFileOffset = srcDisk->snbcPayloadFileOffset;
+        }
 
         for (const auto& sm : src.submeshes) {
             if (sm.materialIndex >= 64u || ((keepMask >> sm.materialIndex) & 1ull) == 0ull)
@@ -2139,10 +2153,18 @@ namespace snan::viewer
             for (std::uint32_t g = sm.groupOffset; g < sm.groupOffset + sm.groupCount && g < src.groups.size(); ++g) {
                 groupMap[g] = static_cast<std::uint32_t>(dst.groups.size());
                 dst.groups.push_back(src.groups[g]);
+                if (isV2Disk) {
+                    if (g >= srcDisk->snbcGroupSpans.size()) return false;
+                    dstDisk.snbcGroupSpans.push_back(srcDisk->snbcGroupSpans[g]);
+                }
             }
             for (std::uint32_t c = sm.clusterOffset; c < sm.clusterOffset + sm.clusterCount && c < src.clusters.size(); ++c) {
                 clusterMap[c] = static_cast<std::uint32_t>(dst.clusters.size());
                 dst.clusters.push_back(src.clusters[c]);
+                if (isV2Disk) {
+                    if (c >= srcDisk->snbcClusterSpans.size()) return false;
+                    dstDisk.snbcClusterSpans.push_back(srcDisk->snbcClusterSpans[c]);
+                }
             }
             for (std::uint32_t n = sm.bvhNodeOffset; n < sm.bvhNodeOffset + sm.bvhNodeCount && n < src.bvhNodes.size(); ++n) {
                 bvhMap[n] = static_cast<std::uint32_t>(dst.bvhNodes.size());
@@ -2160,9 +2182,14 @@ namespace snan::viewer
                 if (map[first + k] != map[first] + k) return false;
             return true;
         };
-        for (SnanGpuGroup& g : dst.groups) {
+        for (std::size_t gi = 0; gi < dst.groups.size(); ++gi) {
+            SnanGpuGroup& g = dst.groups[gi];
             if (!contiguous(clusterMap, g.clusterOffset, g.clusterCount)) return false;
             g.clusterOffset = g.clusterCount ? clusterMap[g.clusterOffset] : 0u;
+            if (isV2Disk) {
+                dstDisk.snbcGroupSpans[gi].clusterOffset = g.clusterOffset;
+                dstDisk.snbcGroupSpans[gi].clusterCount = g.clusterCount;
+            }
         }
         for (SnanGpuCluster& c : dst.clusters) {
             if (c.parentGroup >= groupMap.size() || groupMap[c.parentGroup] == kDrop) return false;
@@ -2188,13 +2215,25 @@ namespace snan::viewer
         const auto kept = DistantSun::KeptGroups(dst);
         float mn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
         float mx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-        for (SnanGpuCluster& c : dst.clusters) {
+        for (std::size_t ci = 0; ci < dst.clusters.size(); ++ci) {
+            SnanGpuCluster& c = dst.clusters[ci];
             for (int k = 0; k < 3; ++k) {
                 mn[k] = std::min(mn[k], c.aabbMin[k]);
                 mx[k] = std::max(mx[k], c.aabbMax[k]);
             }
             const bool inMemory = !diskBacked || kept[c.parentGroup];
             if (!inMemory) continue;
+            if (v2Compressed) {
+                auto& cs = dstDisk.snbcClusterSpans[ci];
+                if (static_cast<std::size_t>(cs.wordOffset) + cs.wordCount > srcDisk->snbcPinnedWords.size())
+                    return false;
+                const auto newWordOff = static_cast<std::uint32_t>(dstDisk.snbcPinnedWords.size());
+                dstDisk.snbcPinnedWords.insert(dstDisk.snbcPinnedWords.end(),
+                                               srcDisk->snbcPinnedWords.begin() + cs.wordOffset,
+                                               srcDisk->snbcPinnedWords.begin() + cs.wordOffset + cs.wordCount);
+                cs.wordOffset = newWordOff;
+                continue;
+            }
             const std::uint32_t vc = UnpackClusterVertexCount(c.packedCounts);
             const std::uint32_t tc = UnpackClusterTriangleCount(c.packedCounts);
             if (static_cast<std::size_t>(c.vertexOffset) + vc > src.vertices.size() ||
@@ -2217,6 +2256,9 @@ namespace snan::viewer
         const float dx = mx[0] - mn[0], dy = mx[1] - mn[1], dz = mx[2] - mn[2];
         dst.boundingSphere[3] = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
         out = std::move(dst);
+        if (outDisk) {
+            *outDisk = isV2Disk ? std::move(dstDisk) : (srcDisk ? *srcDisk : SnanDiskSource{});
+        }
         return true;
     }
 
@@ -2302,7 +2344,8 @@ namespace snan::viewer
     }
 
     bool LoadSnanMetadataAndRoots(const std::filesystem::path& path, std::uint32_t fileIndex, bool filterAlphaBlendFx,
-        SnanAsset& outAsset, SnanDiskSource& outDisk, SnanPartialLoadStats* outStats, std::string* outError)
+        SnanAsset& outAsset, SnanDiskSource& outDisk, SnanPartialLoadStats* outStats, std::string* outError,
+        bool keepSnanV2Compressed)
     {
         auto fail = [&](const std::string& msg) {
             if (outError) {
@@ -2323,6 +2366,124 @@ namespace snan::viewer
             return fail("cannot stat");
         }
         stats.fileBytes = static_cast<std::uint64_t>(size.QuadPart);
+        // Probe magic + version first so .snan v2 routes to the clean-room v2 partial loader without affecting v1.
+        std::uint32_t magicVer[2]{};
+        if (!f.ReadAt(0, magicVer, sizeof(magicVer), stats.bytesRead)) {
+            return fail("truncated header");
+        }
+        if (magicVer[0] == kSnanMagic && magicVer[1] == kSnanV2Version) {
+            CloseHandle(f.h);
+            f.h = INVALID_HANDLE_VALUE;
+            SnanV2PartialAsset partial;
+            std::string v2Err;
+            if (!LoadSnanV2MetadataAndRoots(path, partial, kSnanV2DefaultPinnedKeptError, &v2Err)) {
+                return fail(v2Err);
+            }
+            stats.fileBytes = partial.fileBytes;
+            stats.bytesRead = partial.bytesRead;
+
+            auto origSubmeshes = partial.metadata.submeshes;
+            auto origMaterials = partial.metadata.materials;
+            if (filterAlphaBlendFx) {
+                stats.fxSubmeshesFiltered = FilterAlphaBlendFxSubmeshes(partial.metadata, &stats.fullyFiltered);
+                if (stats.fullyFiltered) {
+                    outAsset = std::move(partial.metadata);
+                    if (outStats) *outStats = stats;
+                    return true;
+                }
+                if (stats.fxSubmeshesFiltered > 0u) {
+                    auto isFx = [&](const SnanSubmeshRecord& sm) {
+                        if (sm.materialIndex >= origMaterials.size()) return false;
+                        const std::uint32_t fl = origMaterials[sm.materialIndex].flags;
+                        return (fl & kMaterialFlagAlphaBlend) != 0u && (fl & kMaterialFlagAlphaTest) == 0u;
+                    };
+                    std::vector<SnanV2SnbcGroupSpan> filteredGS;
+                    std::vector<SnanV2SnbcClusterSpan> filteredCS;
+                    filteredGS.reserve(partial.metadata.groups.size());
+                    filteredCS.reserve(partial.metadata.clusters.size());
+                    for (const auto& sm : origSubmeshes) {
+                        if (isFx(sm)) continue;
+                        for (std::uint32_t g = sm.groupOffset; g < sm.groupOffset + sm.groupCount && g < partial.groupSpans.size(); ++g) {
+                            filteredGS.push_back(partial.groupSpans[g]);
+                        }
+                        for (std::uint32_t c = sm.clusterOffset; c < sm.clusterOffset + sm.clusterCount && c < partial.clusterSpans.size(); ++c) {
+                            filteredCS.push_back(partial.clusterSpans[c]);
+                        }
+                    }
+                    if (filteredGS.size() != partial.metadata.groups.size() ||
+                        filteredCS.size() != partial.metadata.clusters.size()) {
+                        return fail("FX submesh remap disagreed with SNBC span tables");
+                    }
+                    for (std::size_t gi = 0; gi < filteredGS.size(); ++gi) {
+                        filteredGS[gi].clusterOffset = partial.metadata.groups[gi].clusterOffset;
+                        filteredGS[gi].clusterCount = partial.metadata.groups[gi].clusterCount;
+                    }
+                    partial.groupSpans = std::move(filteredGS);
+                    partial.clusterSpans = std::move(filteredCS);
+                }
+            }
+
+            SnanAsset& a = partial.metadata;
+            const auto kept = DistantSun::KeptGroups(a);
+            std::uint64_t allDecodedBytes = 0;
+            std::uint64_t pinnedDecodedBytes = 0;
+            for (std::uint32_t ci = 0; ci < a.clusters.size(); ++ci) {
+                const SnanGpuCluster& c = a.clusters[ci];
+                const std::uint32_t vc = UnpackClusterVertexCount(c.packedCounts);
+                const std::uint32_t tc = UnpackClusterTriangleCount(c.packedCounts);
+                const std::uint64_t cb = static_cast<std::uint64_t>(vc) * sizeof(SnanGpuVertex) + tc * 4ull;
+                allDecodedBytes += cb;
+                if (kept[c.parentGroup]) {
+                    pinnedDecodedBytes += cb;
+                }
+            }
+
+            if (!keepSnanV2Compressed) {
+                // CPU-decode pinned roots for default-OFF / non-CompressedVramPool consumers.
+                std::vector<SnanGpuVertex> decV;
+                std::vector<std::uint32_t> decT;
+                for (std::uint32_t ci = 0; ci < a.clusters.size(); ++ci) {
+                    SnanGpuCluster& c = a.clusters[ci];
+                    if (!kept[c.parentGroup]) continue;
+                    const auto& cs = partial.clusterSpans[ci];
+                    if (static_cast<std::uint64_t>(cs.wordOffset) + cs.wordCount > partial.pinnedWords.size()) {
+                        return fail("pinned SNBC span outside pinnedWords");
+                    }
+                    const auto rec = std::span<const std::uint32_t>(partial.pinnedWords).subspan(cs.wordOffset, cs.wordCount);
+                    if (!DecodeClusterBitstream(rec, decV, decT, nullptr, &v2Err) ||
+                        decV.size() != UnpackClusterVertexCount(c.packedCounts) ||
+                        decT.size() != UnpackClusterTriangleCount(c.packedCounts)) {
+                        return fail("CPU decode of .snan v2 pinned cluster failed: " + v2Err);
+                    }
+                    c.vertexOffset = static_cast<std::uint32_t>(a.vertices.size());
+                    c.triangleOffset = static_cast<std::uint32_t>(a.packedTriangles.size());
+                    a.vertices.insert(a.vertices.end(), decV.begin(), decV.end());
+                    a.packedTriangles.insert(a.packedTriangles.end(), decT.begin(), decT.end());
+                }
+                stats.rootGeometryBytes = a.vertices.size() * sizeof(SnanGpuVertex) + a.packedTriangles.size() * 4ull;
+            } else {
+                stats.rootGeometryBytes = static_cast<std::uint64_t>(partial.pinnedWords.size()) * 4ull;
+            }
+            stats.diskGeometryBytes = static_cast<std::uint64_t>(partial.totalPayloadWords - partial.pinnedWordCount) * 4ull;
+
+            outDisk.fileIndex = fileIndex;
+            outDisk.fileVertexCount = partial.decodedVertexCount;
+            outDisk.fileTriangleCount = partial.decodedTriangleCount;
+            outDisk.isSnanV2 = true;
+            outDisk.snanV2RecomputedCones = (partial.containerFlags & kSnanV2FlagRecomputedSnappedCones) != 0u;
+            outDisk.snanV2PosExp = partial.posExp;
+            outDisk.snbcPayloadFileOffset = partial.snbcPayloadFileOffset;
+            outDisk.snbcGroupSpans = std::move(partial.groupSpans);
+            outDisk.snbcClusterSpans = std::move(partial.clusterSpans);
+            if (keepSnanV2Compressed) {
+                outDisk.snbcPinnedWords = std::move(partial.pinnedWords);
+            }
+            outAsset = std::move(a);
+            if (outStats) *outStats = stats;
+            return true;
+        }
+
+        stats.bytesRead = 0;
         SnanFileHeader hdr{};
         if (!f.ReadAt(0, &hdr, sizeof(hdr), stats.bytesRead)) {
             return fail("truncated header");
@@ -2948,17 +3109,44 @@ namespace snan::viewer
         const std::filesystem::path root = manifestPath.parent_path();
         std::error_code none;
         const bool season = std::filesystem::is_directory(root.parent_path() / "meshes", none);
-        const auto meshFile = [&](const std::string& relative) {
+        const auto meshFile = [&](const std::string& relative, std::filesystem::path* outV1Fallback = nullptr, bool* outIsV2 = nullptr) {
+            if (outIsV2) *outIsV2 = false;
             std::error_code ec;
-            auto own = root / relative;
-            return season && !std::filesystem::is_regular_file(own, ec) ? root.parent_path() / relative : own;
+            auto v1Own = root / relative;
+            const bool hasOwnV1 = std::filesystem::is_regular_file(v1Own, ec);
+            auto v1Resolved = (season && !hasOwnV1) ? (root.parent_path() / relative) : v1Own;
+            if (outV1Fallback) *outV1Fallback = v1Resolved;
+            if (options.preferSnanV2) {
+                // Look up only the sibling produced by the matching repacker.
+                // Season precedence: season v2 -> season v1 -> parent v2 -> parent v1 (never let parent v2 shadow season v1).
+                std::filesystem::path relP(relative);
+                std::string relStr = relP.generic_string();
+                if (relStr.starts_with("meshes/")) {
+                    const auto v2Rel = std::filesystem::path("meshes_v2") / SnanV2Sibling(relStr.substr(7));
+                    auto v2Own = root / v2Rel;
+                    if (std::filesystem::is_regular_file(v2Own, ec)) {
+                        if (outIsV2) *outIsV2 = true;
+                        return v2Own;
+                    }
+                    if (season && !hasOwnV1) {
+                        auto v2Parent = root.parent_path() / v2Rel;
+                        if (std::filesystem::is_regular_file(v2Parent, ec)) {
+                            if (outIsV2) *outIsV2 = true;
+                            return v2Parent;
+                        }
+                    }
+                }
+            }
+            return v1Resolved;
         };
         std::vector<SnanAsset> loaded(toLoad.size());
         std::vector<SnanDiskSource> loadedDisk(toLoad.size());
+        std::vector<std::filesystem::path> resolvedPaths(toLoad.size());
         std::vector<std::uint8_t> ok(toLoad.size(), 0u);   // 1 = renderable, 2 = nothing but FX
         std::atomic<std::size_t> next{ 0 };
         std::atomic<std::uint64_t> bytes{ 0 }, residentBytes{ 0 }, onDiskBytes{ 0 };
         std::atomic<std::uint32_t> fxSubmeshes{ 0 };
+        std::atomic<std::uint32_t> v2FallbackWarned{ 0 };
         std::atomic<bool> workerFailed{false};
         {
             const unsigned workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
@@ -2968,35 +3156,88 @@ namespace snan::viewer
                     try {
                         for (std::size_t k = next++; k < toLoad.size() && !workerFailed.load(); k = next++) {
                             const auto& cooked = manifest.meshes[toLoad[k]];
-                            const std::filesystem::path file = meshFile(cooked.snanRelPath);
-                            std::uint64_t fileBytes = 0;
-                            if (options.diskBackedGeometry) {
-                                SnanPartialLoadStats ps;
-                                if (LoadSnanMetadataAndRoots(file, static_cast<std::uint32_t>(k), options.filterAlphaBlendFx, loaded[k], loadedDisk[k], &ps)) {
-                                    fxSubmeshes += ps.fxSubmeshesFiltered;
-                                    ok[k] = ps.fullyFiltered ? 2u : 1u;
-                                    fileBytes = ps.fileBytes;
-                                    bytes += ps.bytesRead;
-                                    residentBytes += ps.rootGeometryBytes;
-                                    onDiskBytes += ps.diskGeometryBytes;
+                            std::filesystem::path v1Fallback;
+                            bool isV2File = false;
+                            const std::filesystem::path primaryFile = meshFile(cooked.snanRelPath, &v1Fallback, &isV2File);
+
+                            auto tryLoadOne = [&](const std::filesystem::path& file, bool asV2) -> std::uint8_t {
+                                SnanAsset candAsset;
+                                SnanDiskSource candDisk;
+                                std::uint8_t status = 0u;
+                                std::uint64_t fileBytes = 0;
+                                std::uint64_t readBytes = 0, rootB = 0, diskB = 0;
+                                std::uint32_t fx = 0u;
+                                if (options.diskBackedGeometry) {
+                                    SnanPartialLoadStats ps;
+                                    if (LoadSnanMetadataAndRoots(file, static_cast<std::uint32_t>(k), options.filterAlphaBlendFx,
+                                                                 candAsset, candDisk, &ps, nullptr, options.keepSnanV2Compressed)) {
+                                        fx = ps.fxSubmeshesFiltered;
+                                        status = ps.fullyFiltered ? 2u : 1u;
+                                        fileBytes = ps.fileBytes;
+                                        readBytes = ps.bytesRead;
+                                        rootB = ps.rootGeometryBytes;
+                                        diskB = ps.diskGeometryBytes;
+                                    }
+                                } else if (asV2) {
+                                    if (LoadSnanV2AsAsset(file, candAsset) && ValidateSnanAsset(candAsset).ok) {
+                                        bool fully = false;
+                                        if (options.filterAlphaBlendFx) {
+                                            fx = FilterAlphaBlendFxSubmeshes(candAsset, &fully);
+                                        }
+                                        status = fully ? 2u : 1u;
+                                        std::error_code fsec;
+                                        fileBytes = std::filesystem::file_size(file, fsec);
+                                        readBytes = fileBytes;
+                                        rootB = candAsset.vertices.size() * sizeof(SnanGpuVertex) + candAsset.packedTriangles.size() * 4ull;
+                                    }
+                                } else if (LoadSnanFile(file, candAsset) && ValidateSnanAsset(candAsset).ok) {
+                                    bool fully = false;
+                                    if (options.filterAlphaBlendFx) {
+                                        fx = FilterAlphaBlendFxSubmeshes(candAsset, &fully);
+                                    }
+                                    status = fully ? 2u : 1u;
+                                    if (options.runtimeWorldspace) {
+                                        std::error_code fsec;
+                                        fileBytes = std::filesystem::file_size(file, fsec);
+                                    }
+                                    readBytes = cooked.diskBytes;
+                                    rootB = candAsset.vertices.size() * sizeof(SnanGpuVertex) + candAsset.packedTriangles.size() * 4ull;
                                 }
-                            } else if (LoadSnanFile(file, loaded[k]) && ValidateSnanAsset(loaded[k]).ok) {
-                                bool fully = false;
-                                if (options.filterAlphaBlendFx) {
-                                    fxSubmeshes += FilterAlphaBlendFxSubmeshes(loaded[k], &fully);
+                                // A new repacker might itself have been given the old v1.
+                                // Partition recovery adds whole submeshes. Compare before FX removal.
+                                const bool restV2 = asV2 && cooked.snanRelPath.ends_with("-rest.snan");
+                                const auto submeshes = status == 2u ? fx : candAsset.submeshes.size() + fx;
+                                if (status && (options.runtimeWorldspace || restV2) &&
+                                    ((!asV2 && fileBytes != cooked.diskBytes) || candAsset.sourceHash != cooked.sourceHash ||
+                                     (restV2 && submeshes != cooked.submeshCount))) {
+                                    status = 0u;
                                 }
-                                ok[k] = fully ? 2u : 1u;
-                                if (options.runtimeWorldspace)
-                                    fileBytes = std::filesystem::file_size(file);
-                                bytes += cooked.diskBytes;
-                                residentBytes += loaded[k].vertices.size() * sizeof(SnanGpuVertex) + loaded[k].packedTriangles.size() * 4ull;
+                                if (status) {
+                                    resolvedPaths[k] = file;
+                                    fxSubmeshes += fx;
+                                    bytes += readBytes;
+                                    residentBytes += rootB;
+                                    onDiskBytes += diskB;
+                                    if (status == 1u) {
+                                        loaded[k] = std::move(candAsset);
+                                        loadedDisk[k] = std::move(candDisk);
+                                    }
+                                }
+                                return status;
+                            };
+
+                            std::uint8_t st = tryLoadOne(primaryFile, isV2File);
+                            if (!st && isV2File && v1Fallback != primaryFile) {
+                                std::error_code fec;
+                                if (std::filesystem::is_regular_file(v1Fallback, fec)) {
+                                    st = tryLoadOne(v1Fallback, false);
+                                    if (st && v2FallbackWarned.fetch_add(1u) < 16u) {
+                                        spdlog::warn("[SnanV2Format] Failed to load '{}'; fell back cleanly to .snan v1 '{}'.",
+                                                     autocook::Utf8(primaryFile), autocook::Utf8(v1Fallback));
+                                    }
+                                }
                             }
-                            if (options.runtimeWorldspace && (fileBytes != cooked.diskBytes || loaded[k].sourceHash != cooked.sourceHash))
-                                ok[k] = 0;
-                            if (ok[k] != 1u) {
-                                loaded[k] = SnanAsset{};
-                                loadedDisk[k] = SnanDiskSource{};
-                            }
+                            ok[k] = st;
                         }
                     } catch (...) {
                         // Exceptions escaping a child thread terminate the game, even when the caller has a handler.
@@ -3050,10 +3291,10 @@ namespace snan::viewer
             }
             const std::uint32_t meshIndex = toLoad[k];
             if (store) {
-                SnanDiskSource d = loadedDisk[k];
+                SnanDiskSource d = std::move(loadedDisk[k]);
                 d.fileIndex = static_cast<std::uint32_t>(store->files.size());
-                store->files.push_back(meshFile(manifest.meshes[meshIndex].snanRelPath));
-                s.assetDiskSources.push_back(d);
+                store->files.push_back(resolvedPaths[k]);
+                s.assetDiskSources.push_back(std::move(d));
             }
             assetOfMesh[meshIndex] = static_cast<std::uint32_t>(s.assets.size());
             std::vector<std::uint32_t> slices;
@@ -3171,10 +3412,12 @@ namespace snan::viewer
                     const std::uint64_t partMask = part.submeshMask & presentMask;
                     if (!partMask) continue;
                     SnanAsset spinAsset;
-                    if (!ExtractSubmeshSubset(origAsset, partMask, diskBacked, spinAsset))
+                    SnanDiskSource spinDisk;
+                    if (!ExtractSubmeshSubset(origAsset, partMask, diskBacked, spinAsset,
+                                              diskBacked ? &origDisk : nullptr, diskBacked ? &spinDisk : nullptr))
                         continue;
                     const auto childIdx = static_cast<std::uint32_t>(s.assets.size());
-                    if (s.diskStore) s.assetDiskSources.push_back(origDisk);
+                    if (s.diskStore) s.assetDiskSources.push_back(std::move(spinDisk));
                     s.assetDiffuseSlices.push_back(origSlices);
                     s.assetNames.push_back(origName + "#spin");
                     s.assets.push_back(std::move(spinAsset));
@@ -3186,8 +3429,11 @@ namespace snan::viewer
                 const std::uint64_t staticMask = presentMask & ~animatedUnion;
                 if (staticMask) {
                     SnanAsset staticAsset;
-                    if (ExtractSubmeshSubset(origAsset, staticMask, diskBacked, staticAsset)) {
+                    SnanDiskSource staticDisk;
+                    if (ExtractSubmeshSubset(origAsset, staticMask, diskBacked, staticAsset,
+                                             diskBacked ? &origDisk : nullptr, diskBacked ? &staticDisk : nullptr)) {
                         s.assets[assetIdx] = std::move(staticAsset);
+                        if (diskBacked) s.assetDiskSources[assetIdx] = std::move(staticDisk);
                     } else {
                         // Cannot cleanly isolate static remainder; keep whole mesh static to prevent double blades.
                         continue;

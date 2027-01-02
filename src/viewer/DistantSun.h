@@ -118,7 +118,8 @@ namespace snan::viewer
         double turned = never; // when the current map began to replace the previous one
         float blend = 1.0f;    // from the previous map to the current one
         bool hasProjection{}, valid{}, failed{}; // Caster changes invalidate depth only.
-        bool dagLod = false;                     // Track A M1: opt-in Cluster-DAG shadow LOD cut (default OFF)
+        bool dagLod = false;                     // Track A M1: requested Cluster-DAG shadow LOD cache key (default OFF)
+        bool drawnWithDag = false;               // True iff the currently cached sun map was drawn by DrawDistantSunDag()
         float errorTexels = 1.0f;
         HRESULT failHr = S_OK;
         const char* failStage = nullptr;

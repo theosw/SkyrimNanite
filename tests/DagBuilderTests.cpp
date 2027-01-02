@@ -18,6 +18,7 @@
 #include <random>
 #include <set>
 #include <span>
+#include <sstream>
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -450,6 +451,75 @@ TEST_CASE("Material boundaries meet at bit-identical edges across independent DA
             REQUIRE(lockedEdgesPreserved);
         }
     }
+}
+
+TEST_CASE("Legacy tree rest poses can store all faces in skin partitions", "[nif][tree-partitions]")
+{
+    nifly::NifFile file;
+    file.Create(nifly::NiVersion::getSK());
+    const std::vector<nifly::Vector3> vertices{{0,0,0}, {1,0,0}, {1,1,0}, {0,1,0}};
+    const std::vector<nifly::Vector2> uv{{0,0}, {1,0}, {1,1}, {0,1}};
+    const std::vector<nifly::Triangle> empty;
+    auto *shape = file.CreateShapeFromData("Leaves", &vertices, &empty, &uv);
+    REQUIRE(shape);
+    file.CreateSkinning(shape);
+    auto &header = file.GetHeader();
+    auto *skin = header.GetBlock<nifly::NiSkinInstance>(shape->SkinInstanceRef());
+    REQUIRE(skin);
+    auto *parts = header.GetBlock(skin->skinPartitionRef);
+    REQUIRE(parts);
+    parts->numPartitions = 2;
+    parts->partitions.assign(2, {});
+    for (auto &part : parts->partitions)
+    {
+        part.hasVertexMap = part.hasFaces = true;
+        part.numVertices = 3;
+        part.numTriangles = 1;
+        part.triangles = {{1, 2, 0}};
+    }
+    parts->partitions[0].vertexMap = {2, 0, 1};
+    parts->partitions[1].vertexMap = {3, 0, 2};
+
+    std::vector<uint32_t> expected;
+    SECTION("map each partition into the original vertex stream")
+    {
+        expected = {0,1,2, 0,2,3};
+    }
+    SECTION("an existing shape list takes precedence")
+    {
+        shape->SetTriangles({{0,1,3}});
+        expected = {0,1,3};
+    }
+    SECTION("reject an invalid local index instead of producing a partial mesh")
+    {
+        parts->partitions[1].triangles[0].p1 = 3;
+    }
+    SECTION("reject a mapping outside the shape")
+    {
+        parts->partitions[1].vertexMap[0] = 4;
+    }
+    std::ostringstream out;
+    REQUIRE(file.Save(out, {.optimize = false, .sortBlocks = false}) == 0);
+    const auto data = out.view();
+    const std::span bytes{reinterpret_cast<const uint8_t *>(data.data()), data.size()};
+    std::vector<RawSubmeshInput> meshes;
+    CHECK_FALSE(LoadNifFromMemory(bytes, "tree", {}, meshes));
+    std::string error;
+    const bool ok = LoadNifFromMemory(bytes, "tree", {.skipSkinned = false}, meshes, &error);
+    INFO(error);
+    if (expected.empty())
+    {
+        REQUIRE_FALSE(ok);
+        CHECK(meshes.empty());
+        CHECK(error.find("Invalid") != std::string::npos);
+        return;
+    }
+    REQUIRE(ok);
+    REQUIRE(meshes.size() == 1);
+    CHECK(meshes.front().vertices.size() == 4);
+    CHECK(meshes.front().indices == expected);
+    const auto asset = build(meshes, {.foliageBorderDilation = true});
+    CHECK(asset.submeshes.size() == 1);
 }
 
 TEST_CASE("A non-finite SSE bitangent regenerates only its own frame", "[tangents]")

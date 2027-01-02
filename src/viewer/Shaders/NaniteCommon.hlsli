@@ -40,9 +40,11 @@
 #define WS_P2_SURVIVORS     20
 #define WS_P2_INSTANCES     24
 #define WS_P1_TOTAL_TRIS    28
-#define WS_SW_TOTAL         32     // software survivors in phase 1
+#define WS_SW_TOTAL         32     // software survivors in phase 1 (opaque half when SW_MASKED=1)
 #define WS_COVERAGE_ARGS    36     // 3 dispatch words, disjoint from the draw UAV
+#define WS_SW_MASKED_ARGS   36     // 3 dispatch words for masked SW raster (disjoint from SW_COVERAGE)
 #define WS_COVERAGE_LIMIT   48     // zero for filtered output, otherwise one index window
+#define WS_SW_MASKED_TOTAL  52     // masked/foliage software survivors in phase 1 (SW_MASKED=1)
 #define WS_BUCKET_TRIS      64     // uint[2][64]
 #define WS_BUCKET_BASE      576    // uint[2][64]
 #define WS_SIZE_BYTES       1088
@@ -309,7 +311,11 @@ cbuffer NaniteFrameCB : register(b0)
     float  FramePad0;
 #endif
     float  FrameSunBlend;         // from the previous sun map to this one, 1 = only this one
+#if NANITE_WPO_CUTOFF
+    float  TreeSwayDisableDist;   // world units, >0 = smooth fade to static past this distance (UE 5.8 WPO disable distance)
+#else
     float  FramePad1;
+#endif
     float4 FrameSunPrevious[4];
     float4 TreeWind;              // xy = normalized wind dir, z = sway amplitude (world units, 0 = off), w = time (s)
     float4 FoliageColorAdjust;    // x = treeBrightness, y = treeSaturation, z = grassBrightness, w = grassSaturation
@@ -501,6 +507,21 @@ float3 TransformPoint(NaniteInstance inst, float3 p)
     return float3(dot(inst.world0, p1), dot(inst.world1, p1), dot(inst.world2, p1));
 }
 
+#if NANITE_WPO_CUTOFF
+float TreeSwayFade(NaniteInstance inst)
+{
+    if (TreeSwayDisableDist <= 1e-3f) return 1.0f;
+    const float2 originXY = float2(inst.world0.w, inst.world1.w);
+    return 1.0f - smoothstep(TreeSwayDisableDist * 0.80f, TreeSwayDisableDist, length(originXY - CameraPos.xy));
+}
+
+float TreeSwayPad(NaniteInstance inst)
+{
+    if ((inst.flags & INSTANCE_FLAG_TREE_SWAY) == 0u || TreeWind.z <= 0.0f) return 0.0f;
+    return 1.6f * TreeWind.z * TreeSwayFade(inst);
+}
+#endif
+
 // Smooth, root-pinned wind sway for distant 3D TREE placements. Uses only the quantized placement
 // origin and world position so adjacent LOD clusters move in lockstep without seams.
 float3 ApplyTreeSway(NaniteInstance inst, float3 worldPos, float vertexAlpha, bool isTreeLeaf)
@@ -510,6 +531,10 @@ float3 ApplyTreeSway(NaniteInstance inst, float3 worldPos, float vertexAlpha, bo
     const float3 origin = float3(inst.world0.w, inst.world1.w, inst.world2.w);
     const float heightAboveBase = max(0.0f, worldPos.z - origin.z);
     if (heightAboveBase <= 1.0f) return worldPos;
+#if NANITE_WPO_CUTOFF
+    const float wpoFade = TreeSwayFade(inst);
+    if (wpoFade <= 0.0f) return worldPos;
+#endif
     const float distFade = 1.0f - smoothstep(48000.0f, 80000.0f, length(worldPos.xy - CameraPos.xy));
     if (distFade <= 0.0f) return worldPos;
     const float h = saturate(heightAboveBase / 900.0f);
@@ -524,7 +549,11 @@ float3 ApplyTreeSway(NaniteInstance inst, float3 worldPos, float vertexAlpha, bo
     const float gustWave = 0.65f + 0.35f * sin(t * 0.55f - dot(origin.xy, windDir) * 0.00055f);
     const float primary = sin(t * 1.15f * freqScale + phase) + 0.35f * sin(t * 2.35f * freqScale + phase * 1.7f);
     const float crossSway = 0.30f * sin(t * 0.88f * freqScale + phase * 2.3f + 1.1f);
+#if NANITE_WPO_CUTOFF
+    const float scaledAmp = amp * distFade * wpoFade * gustWave;
+#else
     const float scaledAmp = amp * distFade * gustWave;
+#endif
     float2 deltaXY = (windDir * (primary * 0.72f + 0.28f) + perpDir * crossSway) * (scaledAmp * bend);
     float deltaZ = -abs(primary) * (scaledAmp * bend * 0.06f);
     if (isTreeLeaf)

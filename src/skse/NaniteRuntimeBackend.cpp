@@ -395,6 +395,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     viewer::ExternalRenderParams p;
     const bool worldMap = !reflection && !f.isWaterReflectionPass && f.isWorldMap;
     p.isWorldMap = worldMap;
+    p.eyeIndex = f.eyeIndex;
     p.mainRTV = f.mainRTV;
     p.normalRTV = f.normalRTV;
     p.motionRTV = f.motionRTV;
@@ -428,6 +429,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     if (!worldMap && mainLit && f.depthSRV) {
         p.screenShadow = f.screenShadow;
         p.screenOcclusion = f.screenOcclusion;
+        p.enbShadingActive = f.enbShadingActive;
     }
     if (p.groundShadows) p.skyCover = f.skyCover;
     p.landSurface = !worldMap && mainLit && f.settings.landSurface;
@@ -449,14 +451,17 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.mainFrameNumber = f.frameNumber;
     if (!worldMap && !f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
         p.objectHandoff = f.objectHandoff;
-    if (!worldMap && !f.parentLod && mainLit && !f.fullGeometry && !f.activeCellWhitelistForms.empty())
+    if (!worldMap && !f.parentLod && mainLit && !f.fullGeometry && !f.settings.stereo && !f.activeCellWhitelistForms.empty()) {
         p.activeCellWhitelistForms = f.activeCellWhitelistForms;
+        if (f.nativeNearShadows && f.nativeNearShadows->active)
+            p.nativeNearShadows = f.nativeNearShadows;
+    }
     if (!worldMap && p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
     const bool inspect = f.settings.debugMode && !reflection && !f.isWaterReflectionPass;
     if (p.smoothCellHandoff || p.distantSunShadows || (inspect && f.settings.debugSplitSweep))
         p.mainFrameSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     p.mainColorSRV = (p.preserveNativeDepthTies || p.smoothCellHandoff) ? f.mainColorSRV : nullptr;
-    p.skyrimDepthSRV = (p.repairWaterHorizon || p.sceneDepthHiZ || p.preserveNativeDepthTies || p.screenShadow > 0.f || p.screenOcclusion > 0.f) ? f.depthSRV : nullptr;
+    p.skyrimDepthSRV = (p.repairWaterHorizon || p.sceneDepthHiZ || p.preserveNativeDepthTies || p.screenShadow > 0.f || p.screenOcclusion > 0.f || p.nativeNearShadows != nullptr) ? f.depthSRV : nullptr;
     p.passRTV = f.passRTV;
     p.passDSV = f.passDSV;
     p.viewport = f.viewport;
@@ -559,6 +564,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.unifiedVisBuffer = f.settings.unifiedVisBuffer && !worldMap;
     p.streamedMaterials = f.settings.streamedMaterials && !worldMap;
     p.gpuBvhCull = f.settings.gpuBvhCull && !worldMap;
+    p.gpuBvhMinClusters = f.settings.gpuBvhMinClusters;
     p.naniteShadowLod = f.settings.naniteShadowLod;
     p.naniteShadowErrorTexels = f.settings.naniteShadowErrorTexels;
     p.enableBackfaceCone = true;
@@ -655,8 +661,14 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     cfg.materialStreamPoolMB = settings.materialStreamPoolMB;
     cfg.materialStreamBudgetMBPerFrame = settings.materialStreamBudgetMBPerFrame;
     cfg.gpuBvhCull = settings.gpuBvhCull;
-    cfg.compactStreamingPool = settings.compactStreamingPool;
+    cfg.gpuBvhMinClusters = settings.gpuBvhMinClusters;
+    cfg.compactStreamingPool = !settings.stereo && settings.compactStreamingPool;
+    cfg.naniteBitstreamCompression = !settings.stereo && settings.naniteBitstreamCompression;
+    cfg.compressedVramPool = !settings.stereo && settings.compressedVramPool;
+    cfg.decodedCacheMB = std::clamp(settings.decodedCacheMB, 8u, 256u);
+    cfg.stereoFeedback = settings.stereo;
     cfg.reuseGrass = settings.reuseDistantGrass;
+    cfg.prewarmWpoCutoff = settings.treeSway && settings.treeSwayDisableDistance > 0.0f;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;
     cfg.width = 1920; // resized to Skyrim's kMAIN on the first pass
@@ -665,21 +677,28 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     const auto shaders = dataDir_ / "Shaders";
     nativeLightingError_.clear();
     streamedMaterialsAtStart_ = settings.streamedMaterials;
+    bitstreamCompressionAtStart_ = !settings.stereo && settings.naniteBitstreamCompression;
+    compressedVramPoolAtStart_ = !settings.stereo && settings.compressedVramPool;
     smallCard_ = SmallCard(device);
     initialized_ = renderer_.InitializeExternal(device, context, cfg, shaders, &error);
-    if (initialized_)
-        spdlog::info("Nanite renderer ready on {} (shaders {}, unifiedVisBuffer={}, streamedMaterials={}, matPoolMB={}, matBudgetMB={}, gpuBvhCull={}, compactStreamingPool={})",
+    if (initialized_) {
+        spdlog::info("Nanite renderer ready on {} (shaders {}, unifiedVisBuffer={}, streamedMaterials={}, matPoolMB={}, matBudgetMB={}, gpuBvhCull={}, gpuBvhMinClusters={}, compactStreamingPool={}, bitstreamCompressionReq={}, bitstreamShaderReady={}, snanV2FormatReq={}, compressedVramPoolReq={}, decodedCacheMB={})",
                      renderer_.AdapterName(), autocook::Utf8(shaders),
                      cfg.unifiedVisBuffer, cfg.streamedMaterials,
                      cfg.materialStreamPoolMB, cfg.materialStreamBudgetMBPerFrame,
-                     cfg.gpuBvhCull, cfg.compactStreamingPool);
-    else
+                     cfg.gpuBvhCull, cfg.gpuBvhMinClusters, cfg.compactStreamingPool,
+                     cfg.naniteBitstreamCompression, renderer_.HasBitstreamDecodeShader(),
+                     !settings.stereo && settings.snanV2Format, cfg.compressedVramPool, cfg.decodedCacheMB);
+        if (!settings.stereo && settings.snanV2Format) {
+            spdlog::info("[SnanV2Format] SnanV2Format=true active: preferring meshes_v2/*.snan2 when present (fallback to .snan v1).");
+        }
+    } else
         spdlog::error("Nanite renderer initialization failed: {}", nativeLightingError_ = error.empty() ? "unknown error" : error);
     if (initialized_ && settings.nativeLighting) {
         // <Data>/SKSE/Plugins/SkyrimNanite holds this plugin's files. The renderer keeps its own in <Data>/Shaders.
         error.clear();
         const auto host = dataDir_.parent_path().parent_path().parent_path() / "Shaders";
-        if (renderer_.LoadNativeLighting(dataDir_, host, &error, settings.virtualTerrain)) {
+        if (renderer_.LoadNativeLighting(dataDir_, host, &error, settings.virtualTerrain, settings.stereo)) {
             if (!error.empty())
                 spdlog::warn("[NativeLighting] ready (degraded, snowCover={}): {}", renderer_.NativeSnowCoverCompiled(), error);
             else
@@ -727,6 +746,16 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
         shadowDagPrewarmRequested_.store(true, std::memory_order_release);
         shadowDagBlobsPrewarmed_.store(renderer_.HasSunDagShaders(), std::memory_order_release);
     }
+    if (initialized_) {
+        // Prevent synchronous SW_MASKED and NVAPI 64-bit atomic FXC compilation on the render thread
+        // during live toggles and F8 shader reloads; compile off-thread on shadowDagWorker_ instead.
+        renderer_.SetAllowSyncSwRasterCompile(false);
+        swMaskedAttemptedGen_ = UINT64_MAX;
+        swOpaqueNvapiAttemptedGen_ = UINT64_MAX;
+        if (settings.softwareRaster && (!settings.forceSm5Raster || settings.softwareRasterMasked)) {
+            RequestAsyncSwRasterShaders(!settings.forceSm5Raster, settings.softwareRasterMasked);
+        }
+    }
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
@@ -741,7 +770,11 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
+    spdlog::info("[FeatureState] deviceReady init={} {}", initialized_, DescribeFeatureState(settings).Format());
 } catch (const std::exception& e) {
     OnShutdown();
     spdlog::error("Renderer setup failed, keeping vanilla LOD: {}", e.what());
@@ -901,7 +934,10 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     worldMapFirstGpuFrame_ = 0;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
     photoSources_.Reset();
     sourceCatalog_.reset();
     spins_ = {};
@@ -947,7 +983,10 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
     uploadedWorld_ = 0;
     parents_.reset();
     tileCoverage_.reset();
@@ -1011,6 +1050,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         options.runtimeWorldspace = id;
         options.requireParentCoverage = true; // TrackEnableParents may be hot-reloaded after the scene is uploaded.
         options.diskBackedGeometry = settings.diskBackedStreaming && settings.geometryPoolMB > 0;
+        options.preferSnanV2 = !settings.stereo && settings.snanV2Format;
+        options.keepSnanV2Compressed = !settings.stereo && compressedVramPoolAtStart_;
         std::shared_ptr<const pipeline::ProfileSources> loadedSources;
         std::optional<std::uint64_t> checkedOrder;
         if (suspended) {
@@ -1698,6 +1739,38 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         return;
     }
     if (checkDeviceLost(staged ? "AdoptUpload" : "Prepare")) return;
+    if (bitstreamCompressionAtStart_) {
+        if (renderer_.UsingBitstreamCompression()) {
+            spdlog::info("[NaniteBitstream] active on {:08X} (compactPool={})",
+                         dataset->worldspaceFormId, renderer_.UsingCompactStreamingPool());
+        } else {
+            spdlog::warn("[NaniteBitstream] requested on {:08X} but inactive (fallback={})",
+                         dataset->worldspaceFormId,
+                         renderer_.BitstreamFallbackReason().empty() ? "uncompressed" : renderer_.BitstreamFallbackReason());
+        }
+    }
+    if (compressedVramPoolAtStart_) {
+        if (renderer_.UsingCompressedVramPool()) {
+            const auto& ss = renderer_.StreamingStats();
+            spdlog::info("[CompressedVramPool] active on {:08X} (pinnedVram={:.2f} MiB, poolVram={:.2f} MiB, decodedCache={:.2f} MiB, slots={})",
+                         dataset->worldspaceFormId, ss.compressedPinnedVramMB, ss.compressedPoolVramMB,
+                         ss.decodedCacheVramMB, ss.decodedCacheSlotsTotal);
+            const std::uint32_t totalClusters = renderer_.Summary().clusterCount;
+            if (ss.decodedCacheSlotsTotal < totalClusters) {
+                if (settings.distantSunShadows && ss.decodedCacheSlotsTotal < 19000u) {
+                    spdlog::warn("[CompressedVramPool] DecodedCacheMB~={:.0f} ({} slots) with DistantSunShadows enabled may overflow the 12x12-cell sun caster cut (~17K clusters); recommend DecodedCacheMB=48 or higher.",
+                                 ss.decodedCacheVramMB, ss.decodedCacheSlotsTotal);
+                } else if (ss.decodedCacheSlotsTotal < 16000u) {
+                    spdlog::info("[CompressedVramPool] DecodedCacheMB~={:.0f} ({} slots) fits 1080p Tamriel (~10K clusters/frame); for ultrawide/1440p vistas (~14-15K clusters) or fast 120-deg pans, increase DecodedCacheMB to 40-64.",
+                                 ss.decodedCacheVramMB, ss.decodedCacheSlotsTotal);
+                }
+            }
+        } else {
+            spdlog::warn("[CompressedVramPool] requested on {:08X} but inactive (fallback={})",
+                         dataset->worldspaceFormId,
+                         renderer_.CompressedVramPoolFallbackReason().empty() ? "uncompressed" : renderer_.CompressedVramPoolFallbackReason());
+        }
+    }
     renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
     renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
     renderer_.SetLandSurface(std::move(dataset->land));
@@ -1772,7 +1845,10 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     renderer_.InvalidateHiZHistory();
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
     mainPasses_ = reflectionPasses_ = 0;
     gpuStatsLogged_ = grassFallbackLogged_ = false;
     uploadedWorld_ = dataset->worldspaceFormId;
@@ -1822,12 +1898,15 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     }
     if (settings.gpuBvhCull) {
         if (renderer_.UsingGpuBvhCull()) {
-            spdlog::info("[GpuBvhCull] active=true");
+            spdlog::info("[GpuBvhCull] active=true activeMinClusters={} reqMinClusters={} eligibleAssets={}/{}",
+                         renderer_.GpuBvhMinClusters(), settings.gpuBvhMinClusters,
+                         renderer_.GpuBvhEligibleAssetCount(), s.assetCount);
         } else {
             spdlog::warn("[GpuBvhCull] requested=true active=false fallback=flat reason=\"{}\"",
                          renderer_.GpuBvhFallbackReason());
         }
     }
+    spdlog::info("[FeatureState] datasetReady {}", DescribeFeatureState(settings).Format());
 }
 
 viewer::VideoMemoryUse NaniteRuntimeBackend::MeasureVideoMemory() const {
@@ -1894,6 +1973,9 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         if (renderer_.ReloadShaders(&err)) {
             photoSources_.Reset();
             spdlog::info("[ShaderReload] frame={} Recompiled shaders from disk", frame.frameNumber);
+            if (frame.settings.softwareRaster && (!frame.settings.forceSm5Raster || frame.settings.softwareRasterMasked)) {
+                RequestAsyncSwRasterShaders(!frame.settings.forceSm5Raster, frame.settings.softwareRasterMasked);
+            }
         } else {
             spdlog::warn("[ShaderReload] frame={} Failed (keeping previous shaders): {}", frame.frameNumber, err);
         }
@@ -1935,7 +2017,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         params.animationTimeSeconds = 0.0f;
         hasAnimClock_ = false;
     } else {
-        if (!reflection) {
+        if (!reflection && !frame.eyeIndex) {
             const auto now = std::chrono::steady_clock::now();
             if (hasAnimClock_) {
                 const float dt = std::chrono::duration<float>(now - lastAnimClock_).count();
@@ -1965,6 +2047,12 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     } else {
         params.treeWind = { 0.0f, 0.0f, 0.0f, 0.0f };
     }
+    params.treeSwayDisableDistance = frame.settings.treeSwayDisableDistance;
+    if (!reflection && !frame.isWorldMap) {
+        lastTreeWind_ = params.treeWind;
+        lastCameraWorldPos_ = params.cameraWorldPos;
+        hasLastCameraWorldPos_ = true;
+    }
     // The last engine matrix may refer to the loading camera, an interior, or the opposite
     // exterior <-> 3D World Map mode. Zero motion and reset Hi-Z history across those jumps.
     const bool mapTransition = !reflection && (frame.isWorldMap != lastWasWorldMap_);
@@ -1976,7 +2064,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             worldMapStatsLogged_ = false;
         }
     }
-    if (!reflection && (!mainPasses_ || mapTransition)) {
+    if (!reflection && (mainPasses_ <= frame.eyeIndex || mapTransition)) {
         params.prevViewProj = params.prevViewProjUnjittered = params.viewProjUnjittered;
         params.prevPosAdjust = params.posAdjust;
     }
@@ -2077,6 +2165,9 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                                                  static_cast<unsigned>(lost)));
     }
     PollPendingShadowDag();
+    if (params.softwareRaster && (!params.forceSm5Raster || params.softwareRasterMasked)) {
+        RequestAsyncSwRasterShaders(!params.forceSm5Raster, params.softwareRasterMasked);
+    }
     if (params.naniteShadowLod && !renderer_.HasSunDagShaders()) {
         RequestAsyncShadowShaderPrewarm();
         params.naniteShadowLod = false; // Stay on legacy DistantSun until off-thread shaders are installed (0 render-thread disk scans).
@@ -2215,29 +2306,25 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     if (count == 1 || count == 600) // pass 600 = settled gameplay frame (pass 1 can be the fade-in)
         LogFrameDiagnostic(frame, params, reflection);
     if (!reflection && !privatePass && !params.isWorldMap) {
-        const bool activeSw = renderer_.ActiveRasterBackend() != viewer::RasterBackend::Hardware;
-        const bool activeMasked = renderer_.UsingMaskedSoftwareRaster();
-        const bool activeNvapi = renderer_.UsingNvapiRaster();
-        const bool activeVis = renderer_.UsingUnifiedVisBuffer();
-        const bool activeSm = renderer_.UsingStreamedMaterials();
-        const bool activeBvh = renderer_.RanGpuBvhLastFrame();
-        const bool activeCp = renderer_.UsingCompactStreamingPool();
-        const std::uint32_t mask =
-            (unsigned(params.softwareRaster) << 0) | (unsigned(params.softwareRasterMasked) << 1) |
-            (unsigned(params.unifiedVisBuffer) << 2) | (unsigned(params.streamedMaterials) << 3) |
-            (unsigned(params.gpuBvhCull) << 4) |
-            (unsigned(activeSw) << 8) | (unsigned(activeMasked) << 9) |
-            (unsigned(activeNvapi) << 10) | (unsigned(activeVis) << 11) |
-            (unsigned(activeSm) << 12) | (unsigned(activeBvh) << 13) |
-            (unsigned(activeCp) << 14);
-        if (mask != lastParityMask_) {
-            lastParityMask_ = mask;
-            spdlog::info("[ParityState] pass={} req(sw={},m={},vis={},sm={},bvh={}) "
-                         "active(sw={},m={},nv={},vis={},sm={},bvh={},cp={})",
-                         count, params.softwareRaster, params.softwareRasterMasked,
-                         params.unifiedVisBuffer, params.streamedMaterials, params.gpuBvhCull,
-                         activeSw, activeMasked, activeNvapi, activeVis, activeSm, activeBvh, activeCp);
-            if (auto logger = spdlog::default_logger()) logger->flush();
+        auto snap = DescribeFeatureState(frame.settings, frame.frameNumber);
+        snap.reqSw = params.softwareRaster;
+        snap.reqSwMasked = params.softwareRasterMasked;
+        snap.reqForceSm5 = params.forceSm5Raster;
+        snap.reqUnifiedVis = params.unifiedVisBuffer;
+        snap.reqStreamedMat = params.streamedMaterials;
+        snap.reqGpuBvh = params.gpuBvhCull;
+        snap.reqGpuBvhMinClusters = params.gpuBvhMinClusters;
+        bool shouldLog = !lastParityState_;
+        if (!shouldLog) {
+            shouldLog = ShouldLogParityStateChange(*lastParityState_, snap,
+                                                   shadowSubInactiveStreak_, rasterJitterStreak_);
+        } else {
+            shadowSubInactiveStreak_ = 0u;
+            rasterJitterStreak_ = 0u;
+        }
+        if (shouldLog) {
+            lastParityState_ = snap;
+            spdlog::info("[ParityState] pass={} {}", count, snap.Format());
         }
     }
     if (!reflection && (count == 1 || count == 60 || count == 600)) {
@@ -2413,7 +2500,10 @@ void NaniteRuntimeBackend::OnShutdown() {
     streamedMaterialsMountFailed_ = false;
     smallCard_ = false;
     uploadedKeepWhitelistFull_ = false;
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
     photoSources_.Shutdown();
     sourceCatalog_.reset();
     ShutdownShadowDagWorker();
@@ -2438,10 +2528,15 @@ void NaniteRuntimeBackend::OnShutdown() {
         std::scoped_lock lock(shadowDagLock_);
         pendingShadowShaders_.clear();
         pendingSunDagShaders_.clear();
+        pendingSwRasterShaders_.clear();
         shadowShadersReady_.store(false, std::memory_order_release);
         sunDagShadersReady_.store(false, std::memory_order_release);
+        swRasterShadersReady_.store(false, std::memory_order_release);
+        swMaskedFailedGen_.store(UINT64_MAX, std::memory_order_release);
         shadowDevice_.Reset();
     }
+    swMaskedAttemptedGen_ = UINT64_MAX;
+    swOpaqueNvapiAttemptedGen_ = UINT64_MAX;
     shadowBatcher_.Shutdown();
     shadowInitialized_ = false;
     renderer_.Shutdown();
@@ -2457,7 +2552,10 @@ void NaniteRuntimeBackend::OnShutdown() {
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
-    lastParityMask_ = 0xFFFFFFFFu;
+    lastParityState_.reset();
+    lastTreeWind_ = {0.0f, 0.0f, 0.0f, 0.0f};
+    lastCameraWorldPos_ = {0.0f, 0.0f, 0.0f};
+    hasLastCameraWorldPos_ = false;
     spdlog::info("Nanite renderer shutdown");
     if (auto logger = spdlog::default_logger())
         logger->flush();
@@ -2603,14 +2701,19 @@ void NaniteRuntimeBackend::ShutdownShadowDagWorker() {
         shadowWantVsmShader_ = false;
         shadowWantMvShader_ = false;
         shadowWantSunDagShader_ = false;
+        shadowWantSwOpaqueNvapi_ = false;
+        shadowWantSwMasked_ = false;
         queuedShadowDagJob_.reset();
         pendingShadowDag_.reset();
         pendingShadowShaders_.clear();
         pendingSunDagShaders_.clear();
+        pendingSwRasterShaders_.clear();
         shadowPendingEvictions_.clear();
         shadowDagReady_.store(false, std::memory_order_release);
         shadowShadersReady_.store(false, std::memory_order_release);
         sunDagShadersReady_.store(false, std::memory_order_release);
+        swRasterShadersReady_.store(false, std::memory_order_release);
+        swMaskedFailedGen_.store(UINT64_MAX, std::memory_order_release);
         shadowDagInFlight_.store(false, std::memory_order_release);
     }
     shadowDagCv_.notify_all();
@@ -2627,13 +2730,17 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
         std::unique_ptr<ShadowDagJob> job;
         bool prewarmOnly = false;
         bool wantDag = false, wantSw = false, wantVsm = false, wantMv = false, wantSunDag = false;
+        bool wantSwOpaqueNvapi = false, wantSwMasked = false;
+        viewer::RendererConfig swCfg{};
+        std::filesystem::path swDir;
+        std::uint64_t swGen = 0u;
         Microsoft::WRL::ComPtr<ID3D11Device> dev;
         {
             std::unique_lock lock(shadowDagLock_);
             shadowDagCv_.wait(lock, [&] {
                 return shadowDagStopRequested_ || queuedShadowDagJob_ != nullptr || shadowDagPrewarmOnly_ ||
                        shadowWantDagShader_ || shadowWantSwShader_ || shadowWantVsmShader_ || shadowWantMvShader_ ||
-                       shadowWantSunDagShader_;
+                       shadowWantSunDagShader_ || shadowWantSwOpaqueNvapi_ || shadowWantSwMasked_;
             });
             if (shadowDagStopRequested_) {
                 return;
@@ -2646,6 +2753,11 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
             wantVsm = std::exchange(shadowWantVsmShader_, false);
             wantMv = std::exchange(shadowWantMvShader_, false);
             wantSunDag = std::exchange(shadowWantSunDagShader_, false);
+            wantSwOpaqueNvapi = std::exchange(shadowWantSwOpaqueNvapi_, false);
+            wantSwMasked = std::exchange(shadowWantSwMasked_, false);
+            swCfg = swRasterReqConfig_;
+            swDir = swRasterReqShaderDir_;
+            swGen = swRasterReqGeneration_;
             dev = shadowDevice_;
             shadowDagWorkerBusy_ = true;
         }
@@ -2658,6 +2770,38 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
 
         try {
             const auto shaderDir = dataDir_ / "Shaders";
+            if (wantSwOpaqueNvapi || wantSwMasked) {
+                // Isolate SW raster compilation exceptions so shadow shader jobs in the same wake-up still run (L5).
+                try {
+                    std::string swErr;
+                    const auto& useDir = swDir.empty() ? shaderDir : swDir;
+                    auto swPrepared = viewer::D3D11NaniteRenderer::PrepareSwRasterShadersOffThread(
+                        dev.Get(), useDir, swCfg, wantSwOpaqueNvapi, wantSwMasked, swGen, &swErr);
+                    if (swPrepared) {
+                        std::scoped_lock lock(shadowDagLock_);
+                        if (!shadowDagStopRequested_) {
+                            pendingSwRasterShaders_.push_back(std::move(swPrepared));
+                            swRasterShadersReady_.store(true, std::memory_order_release);
+                        }
+                    } else {
+                        spdlog::warn("[SwRaster] async precompile failed (opaqueNvapi={}, masked={}): {}",
+                                     wantSwOpaqueNvapi, wantSwMasked, swErr);
+                        if (wantSwMasked) {
+                            swMaskedFailedGen_.store(swGen, std::memory_order_release);
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    spdlog::warn("[SwRaster] async precompile exception ({})", e.what());
+                    if (wantSwMasked) {
+                        swMaskedFailedGen_.store(swGen, std::memory_order_release);
+                    }
+                } catch (...) {
+                    spdlog::warn("[SwRaster] async precompile unknown exception");
+                    if (wantSwMasked) {
+                        swMaskedFailedGen_.store(swGen, std::memory_order_release);
+                    }
+                }
+            }
             // Prepare D3D11 shadow shader objects off the render thread (0 disk scans / 0 FXC on render thread).
             if (wantDag || wantSw || wantVsm || wantMv) {
                 std::string prepErr;
@@ -2786,7 +2930,8 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
                     di.worldRow2 = inst.worldRow2;
                     di.worldSphere = inst.worldSphere;
                     di.maxScale = 0.0f;
-                    di.flags = inst.flags & (kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided | kShadowFlagAlphaTest);
+                    di.flags = inst.flags & (kShadowFlagHidden | kShadowFlagNonUniform | kShadowFlagDoubleSided |
+                                             kShadowFlagAlphaTest | kShadowFlagTreeSway);
                     dagInstances.push_back(di);
                 }
 
@@ -2842,6 +2987,45 @@ void NaniteRuntimeBackend::RunShadowDagWorker() {
 }
 
 void NaniteRuntimeBackend::PollPendingShadowDag() {
+    if (initialized_) {
+        const std::uint64_t curGen = renderer_.ShaderReloadGeneration();
+        const std::uint64_t failedGen = swMaskedFailedGen_.exchange(UINT64_MAX, std::memory_order_acq_rel);
+        if (failedGen == curGen) {
+            bool newerQueued = false;
+            {
+                std::scoped_lock lock(shadowDagLock_);
+                newerQueued = shadowWantSwMasked_;
+            }
+            if (!newerQueued) {
+                renderer_.SetSoftwareMaskedPending(false);
+            }
+        }
+    }
+    if (initialized_ && swRasterShadersReady_.load(std::memory_order_acquire)) {
+        std::vector<viewer::PreparedSwRasterShadersPtr> swPrepared;
+        {
+            std::scoped_lock lock(shadowDagLock_);
+            swPrepared = std::move(pendingSwRasterShaders_);
+            pendingSwRasterShaders_.clear();
+            swRasterShadersReady_.store(false, std::memory_order_release);
+        }
+        for (auto& prepared : swPrepared) {
+            if (!prepared)
+                continue;
+            std::string swErr;
+            if (renderer_.InstallPreparedSwRasterShaders(*prepared, &swErr)) {
+                spdlog::info("[SwRaster] async shaders installed (opaqueNvapi={}, masked={}, maskedNvapi={}, gen={})",
+                             renderer_.HasNvapiPackedShaders(false), renderer_.HasSoftwareMaskedShaders(),
+                             renderer_.HasNvapiPackedShaders(true), renderer_.ShaderReloadGeneration());
+            } else {
+                // Only clear pending if install failed for the current generation (never clear a newer F8 job, L3).
+                if (swErr.find("stale shader generation") == std::string::npos) {
+                    spdlog::warn("[SwRaster] async shader install failed: {}", swErr);
+                    renderer_.SetSoftwareMaskedPending(false);
+                }
+            }
+        }
+    }
     if (initialized_ && sunDagShadersReady_.load(std::memory_order_acquire)) {
         std::vector<viewer::PreparedSunDagShadersPtr> sunPrepared;
         {
@@ -2928,11 +3112,62 @@ bool NaniteRuntimeBackend::WaitForPendingShadowDagForTests() {
         shadowDagIdleCv_.wait(lock, [&] {
             return !shadowDagWorkerBusy_ && queuedShadowDagJob_ == nullptr && !shadowDagPrewarmOnly_ &&
                    !shadowWantDagShader_ && !shadowWantSwShader_ && !shadowWantVsmShader_ && !shadowWantMvShader_ &&
-                   !shadowWantSunDagShader_;
+                   !shadowWantSunDagShader_ && !shadowWantSwOpaqueNvapi_ && !shadowWantSwMasked_;
         });
     }
     PollPendingShadowDag();
     return shadowBatcher_.IsDagMode();
+}
+
+bool NaniteRuntimeBackend::WaitForPendingSwRasterForTests() {
+    {
+        std::unique_lock lock(shadowDagLock_);
+        shadowDagIdleCv_.wait(lock, [&] {
+            return !shadowDagWorkerBusy_ && !shadowWantSwOpaqueNvapi_ && !shadowWantSwMasked_;
+        });
+    }
+    PollPendingShadowDag();
+    return renderer_.HasSoftwareMaskedShaders();
+}
+
+void NaniteRuntimeBackend::RequestAsyncSwRasterShaders(bool wantOpaqueNvapi, bool wantMasked) {
+    if (!initialized_)
+        return;
+    const std::uint64_t gen = renderer_.ShaderReloadGeneration();
+    const bool needOpaque = wantOpaqueNvapi && !renderer_.HasNvapiProbeComplete() && swOpaqueNvapiAttemptedGen_ != gen;
+    const bool needMasked = wantMasked && !renderer_.HasSoftwareMaskedShaders() && swMaskedAttemptedGen_ != gen;
+    if (!needOpaque && !needMasked)
+        return;
+    try {
+        std::scoped_lock lock(shadowDagLock_);
+        if (!shadowDagWorker_.joinable()) {
+            shadowDagStopRequested_ = false;
+            shadowDagWorker_ = std::thread([this] { RunShadowDagWorker(); });
+        }
+        swRasterReqConfig_ = renderer_.ActiveConfig();
+        swRasterReqShaderDir_ = renderer_.ShaderDir();
+        swRasterReqGeneration_ = gen;
+        if (needOpaque) {
+            shadowWantSwOpaqueNvapi_ = true;
+            swOpaqueNvapiAttemptedGen_ = gen;
+        }
+        if (needMasked) {
+            shadowWantSwMasked_ = true;
+            swMaskedAttemptedGen_ = gen;
+            renderer_.SetSoftwareMaskedPending(true);
+        }
+    } catch (const std::exception& e) {
+        spdlog::warn("[SwRaster] async precompile thread start failed ({})", e.what());
+        renderer_.SetSoftwareMaskedPending(false);
+        return;
+    } catch (...) {
+        spdlog::warn("[SwRaster] async precompile thread start failed");
+        renderer_.SetSoftwareMaskedPending(false);
+        return;
+    }
+    spdlog::info("[SwRaster] async precompile queued (opaqueNvapi={}, masked={}, gen={})",
+                 needOpaque, needMasked, gen);
+    shadowDagCv_.notify_one();
 }
 
 void NaniteRuntimeBackend::OnShadowModeChanged(bool wantDag, bool wantSw, bool wantVsm, bool wantMv) {
@@ -3101,6 +3336,10 @@ void NaniteRuntimeBackend::OnRenderShadowCascade(const ShadowCascadeSnapshot& ca
     desc.errorTexels = cascade.settings.naniteShadowErrorTexels;
     desc.enableSwRaster = cascade.settings.naniteShadowSwRaster;
     desc.enableVsmPageCache = cascade.settings.naniteVsmPageCache;
+    desc.treeSwayDisableDistance = cascade.settings.treeSwayDisableDistance;
+    desc.treeWind = (cascade.settings.treeSwayDisableDistance > 0.0f) ? lastTreeWind_ : DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f};
+    desc.wpoCameraPos = lastCameraWorldPos_;
+    desc.hasWpoCameraPos = hasLastCameraWorldPos_;
 
     if (!shadowBatcher_.RenderCascade(desc))
         return;
@@ -3170,6 +3409,10 @@ void NaniteRuntimeBackend::OnRenderShadowCascadesMultiView(std::span<const Shado
         desc.errorTexels = cascade.settings.naniteShadowErrorTexels;
         desc.enableSwRaster = cascade.settings.naniteShadowSwRaster;
         desc.enableVsmPageCache = cascade.settings.naniteVsmPageCache;
+        desc.treeSwayDisableDistance = cascade.settings.treeSwayDisableDistance;
+        desc.treeWind = (cascade.settings.treeSwayDisableDistance > 0.0f) ? lastTreeWind_ : DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f};
+        desc.wpoCameraPos = lastCameraWorldPos_;
+        desc.hasWpoCameraPos = hasLastCameraWorldPos_;
         srcIdx[count++] = i;
     }
     if (count == 0u)
@@ -3214,6 +3457,47 @@ std::uint32_t NaniteRuntimeBackend::ResolveShadowDiffuseAtlasSlice(std::string_v
             return it->second;
     }
     return 0;
+}
+
+void NaniteRuntimeBackend::OnConfigReloaded(const Config& settings, std::uint64_t currentFrame) {
+    lastParityState_.reset();
+    shadowSubInactiveStreak_ = 0u;
+    rasterJitterStreak_ = 0u;
+    if (initialized_ && settings.softwareRaster && (!settings.forceSm5Raster || settings.softwareRasterMasked)) {
+        RequestAsyncSwRasterShaders(!settings.forceSm5Raster, settings.softwareRasterMasked);
+    }
+    spdlog::info("[FeatureState] configReload {}", DescribeFeatureState(settings, currentFrame).Format());
+    if (auto logger = spdlog::default_logger()) logger->flush();
+}
+
+FeatureStateSnapshot NaniteRuntimeBackend::DescribeFeatureState(const Config& settings,
+                                                                std::uint64_t currentFrame) const {
+    FeatureStateSnapshot s = IRuntimeNaniteBackend::DescribeFeatureState(settings, currentFrame);
+    if (initialized_) {
+        const auto backend = renderer_.ActiveRasterBackend();
+        s.activeSw = backend != viewer::RasterBackend::Hardware;
+        s.activeRasterBackend = static_cast<std::uint8_t>(backend);
+        s.activeSwMasked = renderer_.UsingMaskedSoftwareRaster();
+        s.pendingSwMasked = renderer_.IsSoftwareMaskedPending();
+        s.activeNvapi = renderer_.UsingNvapiRaster();
+        s.activeUnifiedVis = renderer_.UsingUnifiedVisBuffer();
+        s.activeStreamedMat = renderer_.UsingStreamedMaterials();
+        s.readyGpuBvh = renderer_.UsingGpuBvhCull();
+        s.activeGpuBvh = renderer_.RanGpuBvhLastFrame();
+        s.activeGpuBvhMinClusters = renderer_.GpuBvhMinClusters();
+        s.activeCompactPool = renderer_.UsingCompactStreamingPool();
+        s.activeBitstream = renderer_.UsingBitstreamCompression();
+        s.activeSunDag = renderer_.UsingSunDagActive();
+    }
+    if (shadowInitialized_) {
+        s.activeShadowBatcher = IsShadowBatcherReady();
+        s.activeShadowDag = s.activeShadowBatcher && shadowBatcher_.IsDagMode();
+        const bool fresh = s.activeShadowBatcher && shadowBatcher_.ActivityIsFresh(currentFrame);
+        s.activeShadowSw = fresh && shadowBatcher_.RanSwRasterLastFrame();
+        s.activeShadowVsm = fresh && shadowBatcher_.RanVsmPageCacheLastFrame();
+        s.activeMultiView = fresh && shadowBatcher_.RanMultiViewLastFrame();
+    }
+    return s;
 }
 
 bool NaniteRuntimeBackend::IsShadowBatcherReady() const {

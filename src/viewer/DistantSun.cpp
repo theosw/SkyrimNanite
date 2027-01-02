@@ -616,6 +616,20 @@ namespace snan::viewer
         ctx->CSSetShader(m_csSunDagFinalizeRetry.Get(), nullptr, 0);
         ctx->Dispatch(1, 1, 1);
 
+        if (m_stream.compressedVramPool) {
+            ID3D11UnorderedAccessView* clrUavs[8] = {};
+            ID3D11ShaderResourceView* clrSrvs[14] = {};
+            ctx->CSSetUnorderedAccessViews(0, 8, clrUavs, nullptr);
+            ctx->CSSetShaderResources(0, 14, clrSrvs);
+            ctx->CSSetShader(nullptr, nullptr, 0);
+            m_decodedCache.activePassEpoch = AllocateDecodedCacheEpoch();
+            EnsureActiveClustersDecoded(true, true, 0u, false);
+            // Restore Pass 7 SRVs and constant buffers.
+            ctx->CSSetShaderResources(0, 12, srvs);
+            ctx->CSSetConstantBuffers(0, 1, m_frameCb.GetAddressOf());
+            ctx->CSSetConstantBuffers(4, 1, map.cb.GetAddressOf());
+        }
+
         // Pass 7: CSSunDagEmitIndices: Survivors (t13) -> VisibleIndices (u4 = m_visibleTris).
         // Unbind m_indirectArgs.uav (u1) before DispatchIndirect.
         ID3D11UnorderedAccessView* uavsP7[5] = {
@@ -699,6 +713,7 @@ namespace snan::viewer
         ++m_drawCallsLastFrame;
         ctx->PSSetShaderResources(0, 1, nullSrvs);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        map.drawnWithDag = true;
         map.valid = true;
         ++map.refreshes;
         if (tslot) {
@@ -717,6 +732,9 @@ namespace snan::viewer
             DrawDistantSunDag();
             return;
         }
+        // Keep m_distantSun.dagLod intact as the requested cache key so legacy fallback stays cached
+        // across stationary frames; track actual execution separately in drawnWithDag.
+        m_distantSun.drawnWithDag = false;
         auto* ctx = m_context.Get();
         auto& map = m_distantSun;
         DistantSun::TimingSlot* tslot = nullptr;
@@ -768,6 +786,10 @@ namespace snan::viewer
         ctx->Dispatch(1, 1, 1);
         ++m_dispatchesLastFrame;
         UnbindCompute();
+        if (m_stream.compressedVramPool) {
+            m_decodedCache.activePassEpoch = AllocateDecodedCacheEpoch();
+            EnsureActiveClustersDecoded(true, false, 0u, false);
+        }
         const D3D11_BOX box{16, 0, 0, 24, 1, 1};
         ctx->CopySubresourceRegion(map.counters.Get(), 0, 0, 0, 0, m_indirectArgs.buffer.Get(), 0, &box);
         if (tslot) {
@@ -820,6 +842,7 @@ namespace snan::viewer
         ++m_drawCallsLastFrame;
         ctx->PSSetShaderResources(0, 1, clear);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        map.drawnWithDag = false;
         map.valid = true;
         ++map.refreshes;
         if (tslot) {

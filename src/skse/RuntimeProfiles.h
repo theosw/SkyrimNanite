@@ -32,6 +32,9 @@ enum class Evidence : std::uint8_t {
     // Every ID resolves in this version's Address Library table, but no executable was available to check
     // the code. Calls inside game functions also need to match the expected targets.
     AddressLibrary,
+    // Skyrim VR 1.4.15: direct VR hook sites were established on an earlier VR port, not by
+    // scripts/runtime_audit.py, and current unified-DLL headset validation is still pending.
+    VrPort,
 };
 
 struct Profile {
@@ -68,15 +71,22 @@ inline constexpr std::array kProfiles{
     Profile{{1, 7, 104, 0}, {1, 7, 104, 0}, Store::Steam, Support::Experimental, Evidence::Executable, "Steam 1.7.104"},
 };
 
+// Only a plugin built with SNAN_VR admits this one. SKSEVR reports 1 in the fourth field, which means GOG elsewhere.
+// Uses Evidence::VrPort so CallSitesChecked() preserves the verified VR hook policy while never claiming
+// "tested in game" or scripts/runtime_audit.py offline audit ("executable checked offline") for modern unified builds.
+inline constexpr Profile kVrProfile{{1, 4, 15, 0}, {1, 4, 15, 1}, Store::Steam, Support::Experimental, Evidence::VrPort, "Skyrim VR 1.4.15"};
+
 // By the version SKSE passes to Query and Load. Exact: no field is masked.
-[[nodiscard]] constexpr const Profile* FindSkse(Version version) noexcept {
+[[nodiscard]] constexpr const Profile* FindSkse(Version version, bool vrBuild = false) noexcept {
+    if (vrBuild && kVrProfile.skse == version) return &kVrProfile;
     for (const auto& profile : kProfiles)
         if (profile.skse == version) return &profile;
     return nullptr;
 }
 
 // By the executable's file version (REL::Module::get().version()).
-[[nodiscard]] constexpr const Profile* FindFile(Version version) noexcept {
+[[nodiscard]] constexpr const Profile* FindFile(Version version, bool vrBuild = false) noexcept {
+    if (vrBuild && kVrProfile.file == version) return &kVrProfile;
     for (const auto& profile : kProfiles)
         if (profile.file == version) return &profile;
     return nullptr;
@@ -84,9 +94,9 @@ inline constexpr std::array kProfiles{
 
 // Load admits a game only when SKSE and the executable agree on one profile. A Steam SKSE on a GOG
 // executable (or the other way round) is refused rather than given the other store's sites.
-[[nodiscard]] constexpr const Profile* Admit(Version skse, Version file) noexcept {
-    const auto* profile = FindSkse(skse);
-    return profile && FindFile(file) == profile ? profile : nullptr;
+[[nodiscard]] constexpr const Profile* Admit(Version skse, Version file, bool vrBuild = false) noexcept {
+    const auto* profile = FindSkse(skse, vrBuild);
+    return profile && FindFile(file, vrBuild) == profile ? profile : nullptr;
 }
 
 [[nodiscard]] constexpr std::string_view EvidenceName(Evidence evidence) noexcept {
@@ -94,6 +104,7 @@ inline constexpr std::array kProfiles{
     case Evidence::Played: return "tested in game";
     case Evidence::Executable: return "executable checked offline";
     case Evidence::AddressLibrary: return "Address Library only";
+    case Evidence::VrPort: return "experimental VR port, headset validation pending";
     }
     return "unknown";
 }

@@ -1489,10 +1489,67 @@ namespace
         return t;
     }
 
+    UINT TexelBytesPerPixel32(DXGI_FORMAT format)
+    {
+        switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UINT:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R16G16_SINT:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R32_SINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+            return 4u;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return 8u;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:
+            return 16u;
+        default:
+            FAIL("ReadTexels32: unsupported DXGI_FORMAT " << static_cast<UINT>(format));
+            return 0u;
+        }
+    }
+
     std::vector<std::uint32_t> ReadTexels32(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex)
     {
         D3D11_TEXTURE2D_DESC d{};
         tex->GetDesc(&d);
+        const UINT bpp = TexelBytesPerPixel32(d.Format);
+        REQUIRE(bpp >= 4u);
+        REQUIRE((bpp % 4u) == 0u);
         d.BindFlags = 0;
         d.Usage = D3D11_USAGE_STAGING;
         d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -1501,11 +1558,17 @@ namespace
         ctx->CopyResource(staging.Get(), tex);
         D3D11_MAPPED_SUBRESOURCE m{};
         REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)));
-        const UINT bpp = (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || d.Format == DXGI_FORMAT_R32G8X24_TYPELESS) ? 8u : 4u;
-        std::vector<std::uint32_t> out(static_cast<std::size_t>(d.Width) * d.Height * (bpp / 4u));
+        const std::size_t rowBytes = static_cast<std::size_t>(d.Width) * bpp;
+        const std::size_t rowWords = rowBytes / sizeof(std::uint32_t);
+        if (m.RowPitch < rowBytes) {
+            ctx->Unmap(staging.Get(), 0);
+            FAIL("ReadTexels32: staging RowPitch (" << m.RowPitch << ") < rowBytes (" << rowBytes << ")");
+        }
+        std::vector<std::uint32_t> out(static_cast<std::size_t>(d.Height) * rowWords);
         for (UINT y = 0; y < d.Height; ++y) {
-            std::memcpy(out.data() + static_cast<std::size_t>(y) * d.Width * (bpp / 4u), static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch,
-                static_cast<std::size_t>(d.Width) * bpp);
+            std::memcpy(out.data() + static_cast<std::size_t>(y) * rowWords,
+                        static_cast<const std::uint8_t*>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch,
+                        rowBytes);
         }
         ctx->Unmap(staging.Get(), 0);
         return out;
@@ -2411,6 +2474,216 @@ static void AddGrassAndRocks(D3D11NaniteRenderer& r)
     r.SetDistantGrass(true, 12000.f);
 }
 
+// The atlas keeps the area of a whole sheet at every level. The strips of one mesh can still end up without any.
+struct BladeView {
+    unsigned emptyBelow = 0; // texture levels smaller than this are transparent
+    bool lit = false;
+    float distance = 10000.f;
+    int plants = 16;
+    bool striped = false; // green blades on a brown sheet, which plain averages mix in the small levels
+    bool stacked = false; // the lower half of that sheet holds normals, here solid red
+    bool pureStackedBoundary = false; // upper half pure green (0,255,0,255), lower half pure red (255,0,0,255)
+    float vMin = 0.f;
+    float vMax = 1.f;
+    double* greenToRed = nullptr; // of what was drawn
+    double* maxRedShare = nullptr; // max per-pixel R/(R+G)
+    double* meanRedShare = nullptr; // mean per-pixel R/(R+G)
+};
+static std::size_t CountBladePixels(const BladeView& v)
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    constexpr UINT w = 400, h = 200;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    TempDir host("snan_blades");
+    WriteTestHostShaders(host.path / "Common");
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &data, &native.constants[5])));
+
+    {
+        D3D11NaniteRenderer r;
+        std::string error;
+        REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        pipeline::SnanTextureAtlas atlas;
+        atlas.sliceSize = (v.striped || v.pureStackedBoundary) ? 256 : 64;
+        atlas.kind = pipeline::AtlasKind::Diffuse;
+        atlas.paths = {"", "textures\\blade.dds"};
+        for (int slice = 0; slice < 2; ++slice)
+            for (unsigned size = atlas.sliceSize; size; size /= 2)
+                for (unsigned i = 0; i < size * size; ++i) {
+                    if (v.pureStackedBoundary) {
+                        const bool lowerHalf = (i / size >= std::max(size / 2, 1u));
+                        if (lowerHalf) atlas.pixels.insert(atlas.pixels.end(), {255, 0, 0, 255});
+                        else atlas.pixels.insert(atlas.pixels.end(), {0, 255, 0, 255});
+                        continue;
+                    }
+                    if (!v.striped) {
+                        atlas.pixels.insert(atlas.pixels.end(), {255, 255, 255, std::uint8_t(size < v.emptyBelow ? 0 : 255)});
+                        continue;
+                    }
+                    if (v.stacked && i / size >= std::max(size / 2, 1u)) {
+                        atlas.pixels.insert(atlas.pixels.end(), {255, 0, 0, 255});
+                        continue;
+                    }
+                    // A quarter of each 16 texels is blade. The small levels keep their area, as in a DDS.
+                    const unsigned period = size / 16, x = i % size;
+                    const float blade = period >= 4 ? float(x % period < period / 4) : period == 2 ? (x % 2 ? 0.f : .5f) : .25f;
+                    const auto mix = [&](float green, float brown) { return std::uint8_t(brown + (green - brown) * blade); };
+                    atlas.pixels.insert(atlas.pixels.end(), {mix(60, 120), mix(160, 100), mix(40, 80), std::uint8_t(size >= 64 ? 255 * blade : 160)});
+                }
+        const auto views = atlas.UploadToD3D11TextureArrays(device.Get());
+        r.SetDiffuseAtlas(views[0].Get());
+        const auto scene = BuildSingleHeroFlyInScene();
+        r.AddAsset(scene.assets.front());
+        r.AddInstance(0, Store(XMMatrixTranslation(0, -50000.f, 0)), 20); // behind the camera
+        REQUIRE(r.CommitScene(&error));
+
+        SgrsGrassCache grass;
+        SgrsMeshRecord mesh;
+        mesh.nifPath = "meshes\\landscape\\grass\\blade.nif";
+        mesh.alphaThreshold = .5f;
+        if (v.stacked) mesh.flags = 4u;
+        for (const auto [y, z] : {std::pair{-60.f, 0.f}, {60.f, 0.f}, {60.f, 120.f}, {-60.f, 120.f}}) {
+            SgrsGrassVertex q{};
+            q.pos[1] = y;
+            q.pos[2] = z;
+            const float vt = v.vMin + (v.vMax - v.vMin) * (z / 120.f);
+            q.uvHalf = PackHalf2((y + 60.f) / 120.f, vt);
+            grass.vertices.push_back(q);
+        }
+        grass.indices = {0, 1, 2, 0, 2, 3};
+        mesh.vertexCount = 4;
+        mesh.indexCount = 6;
+        mesh.boundingRadius = std::hypot(60.f, 120.f);
+        grass.meshes.push_back(mesh);
+        SgrsCellRecord cell;
+        cell.cellX = 0;
+        cell.cellY = int(v.distance / 4096.f);
+        cell.instanceCount = std::uint32_t(v.plants);
+        for (int i = 0; i < v.plants; ++i) {
+            SgrsGrassInstance g{};
+            g.pos[0] = 200.f + 3840.f / v.plants * i;
+            g.pos[1] = v.distance;
+            g.packed = PackGrassInstanceMeta(0, 1.5707963f, 1.f, 1.f);
+            grass.instances.push_back(g);
+        }
+        grass.cells.push_back(cell);
+        const std::uint32_t slice = 1;
+        REQUIRE(r.UploadGrassCache(std::move(grass), {&slice, 1}, &error));
+        r.SetDistantGrass(true, 20000.f);
+        r.SetGrassThinning(0.f);
+
+        ExternalRenderParams p;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0, 0, float(w), float(h), 0, 1};
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {2000.f, 0, 60.f};
+        p.mainRTV = color.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.sunColor = {};
+        p.skyAmbient = p.groundAmbient = {.6f, .6f, .6f};
+        p.enableGrass = true;
+        if (v.lit) {
+            const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+            INFO(error);
+            REQUIRE(loaded);
+            p.nativeLighting = &native;
+        }
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved() == v.lit);
+        const auto pixels = ReadTexels32(device.Get(), context.Get(), color.tex.Get());
+        std::size_t drawn = 0;
+        double red = 0, green = 0, maxShare = 0, sumShare = 0;
+        for (UINT i = 0; i < w * h; ++i) {
+            const float pr = HalfAt(pixels, i, 0), pg = HalfAt(pixels, i, 1);
+            if (pg <= .01f && pr <= .01f) continue;
+            ++drawn;
+            red += pr;
+            green += pg;
+            const double share = double(pr) / std::max(double(pr) + double(pg), 1e-9);
+            maxShare = std::max(maxShare, share);
+            sumShare += share;
+        }
+        if (v.greenToRed) *v.greenToRed = green / std::max(red, 1e-9);
+        if (v.maxRedShare) *v.maxRedShare = maxShare;
+        if (v.meanRedShare) *v.meanRedShare = drawn ? sumShare / double(drawn) : 0.0;
+        return drawn;
+    }
+}
+
+TEST_CASE("Distant grass keeps the color of its blades, not of the sheet around them", "[gpu][external][grass]")
+{
+    for (const bool lit : {false, true}) {
+        CAPTURE(lit);
+        double close = 0, distant = 0;
+        CHECK(CountBladePixels({.lit = lit, .distance = 800.f, .plants = 32, .striped = true, .greenToRed = &close}) > 200);
+        CHECK(CountBladePixels({.lit = lit, .plants = 32, .striped = true, .greenToRed = &distant}) > 200);
+        CAPTURE(close, distant);
+        CHECK(close > 1.7); // 1.03 for an even mix of the sheet
+        CHECK(distant > .7 * close);
+        // Half of the sheet is color, so the color stays green only if the samples for it stay in that half.
+        double stacked = 0;
+        CHECK(CountBladePixels({.lit = lit, .plants = 32, .striped = true, .stacked = true, .greenToRed = &stacked}) > 200);
+        CAPTURE(stacked);
+        CHECK(stacked > 1.2);
+    }
+}
+
+TEST_CASE("Distant grass keeps its blades when the last levels of a texture have none", "[gpu][external][grass]")
+{
+    for (const bool lit : {false, true}) {
+        CAPTURE(lit);
+        const auto whole = CountBladePixels({.lit = lit}); // each plant is five pixels tall
+        CHECK(whole > 200);
+        CHECK(CountBladePixels({.emptyBelow = 16, .lit = lit}) == whole);
+        CHECK(CountBladePixels({.emptyBelow = 65, .lit = lit}) == 0); // nothing left to draw at any level
+    }
+}
+
+TEST_CASE("Distant grass stacked sheet fine color taps do not bleed across normal boundary", "[gpu][external][grass][stacked-boundary]")
+{
+    for (const bool lit : {false, true}) {
+        for (const auto [label, v0, v1] : {
+                 std::tuple{"full", 0.f, 1.f},
+                 std::tuple{"top-seam", 0.96f, 1.0f},
+                 std::tuple{"bottom-wrap", 0.0f, 0.04f},
+             }) {
+            double maxRed = 0, meanRed = 0;
+            const auto px = CountBladePixels({
+                .lit = lit,
+                .plants = 32,
+                .stacked = true,
+                .pureStackedBoundary = true,
+                .vMin = v0,
+                .vMax = v1,
+                .maxRedShare = &maxRed,
+                .meanRedShare = &meanRed,
+            });
+            INFO("lit=" << lit << " band=" << label << " px=" << px << " meanRed=" << meanRed << " maxRed=" << maxRed);
+            CHECK(px > 200);
+            // Base 16-texel fallback weight is 0.02 / 4.02 (~0.005); any bleed > 0.015 comes from the 4 fine 64-texel taps.
+            CHECK(maxRed < 0.015);
+        }
+    }
+}
+
 TEST_CASE("Reused grass matches a full draw of a still view and follows visible changes at once", "[gpu][external][grass][reuse]")
 {
     ComPtr<ID3D11Device> device;
@@ -2603,9 +2876,21 @@ TEST_CASE("Rocks below an elevated creek stay out of the pre-water depth copy", 
     };
     const auto proj = XMMatrixPerspectiveFovRH(.9f, float(W) / H, 15.f, 353840.f);
     std::size_t blue = 0, visible = 0, window = 0;
-    struct View { XMFLOAT3 eye, target; float jitter, scale; bool ties; };
+    struct View { XMFLOAT3 eye, target; float jitter, scale; bool ties; bool edge = false; };
+    // Row 213 hits the first wet cell one unit inside its edge. At 10k units
+    // a few codes of raster depth error place the reconstructed sample in the
+    // dry cell in front, even though the ray intersects the known water quad.
+    const float edgeZ = creek(6) + 10001.f * 33.5f / (H / 2.f * XMVectorGetY(proj.r[1]));
+    // The far view uses the normal rasterizer throughout, including the height step at x=8.
+    const float farZ = creek(6) + 20001.4f * 33.5f / (H / 2.f * XMVectorGetY(proj.r[1]));
+    // Model a five-code projection error on the near water tiles only.
+    ComPtr<ID3D11RasterizerState> edgeRaster;
+    rasterDesc.DepthBias = -5;
+    REQUIRE(SUCCEEDED(dev->CreateRasterizerState(&rasterDesc, &edgeRaster)));
     for (const auto& v : {View{{26000, -24500, -2900}, {27500, -13000, -4700}, 0.f, 1.f, true},
                           View{{22000, -26000, -1200}, {27000, -10000, -4700}, .62f, 1.f, false},
+                          View{{26000, -26384, edgeZ}, {26000, -16384, edgeZ}, 0.f, 1.f, false, true},
+                          View{{26000, -36384, farZ}, {26000, -16384, farZ}, 0.f, 1.f, false},
                           View{{35000, -25500, -3300}, {27000, -11000, -4650}, -.41f, .73f, true}}) {
         const auto view = XMMatrixLookToRH(XMVectorZero(), XMVector3Normalize(XMLoadFloat3(&v.target) - XMLoadFloat3(&v.eye)),
                                            XMVectorSet(0, 0, 1, 0));
@@ -2663,6 +2948,7 @@ TEST_CASE("Rocks below an elevated creek stay out of the pre-water depth copy", 
             for (int y = kFirstY; y <= kLastY; ++y)
                 for (int x = kFirstX; x <= kLastX; ++x) {
                     const float x0 = x * 4096.f, y0 = y * 4096.f, z = creek(x);
+                    if (v.edge) ctx->RSSetState(y == kFirstY && x < 8 ? edgeRaster.Get() : raster.Get());
                     draw({x0, y0, z}, {x0 + 4096, y0, z}, {x0, y0 + 4096, z}, {x0 + 4096, y0 + 4096, z});
                 }
             if (withWindow) {
@@ -2692,7 +2978,7 @@ TEST_CASE("Rocks below an elevated creek stay out of the pre-water depth copy", 
         CHECK(after.copy == before.copy);
         CHECK(after.color == before.color);
         CHECK(after.copyColor == before.copyColor);
-        std::size_t left = 0, lost = 0;
+        std::size_t left = 0, lost = 0, edgeSamples = 0;
         for (std::size_t i = 0; i < game.size(); ++i) {
             if (after.main[i] < game[i]) { // our surface is in front, above the water
                 ++visible;
@@ -2702,12 +2988,23 @@ TEST_CASE("Rocks below an elevated creek stay out of the pre-water depth copy", 
                 lost += after.post[i] != before.post[i];
             } else if (water[i] != kClear) {
                 blue += before.post[i] != kClear;
+                edgeSamples += i / W == 213 && before.post[i] != kClear && before.post[i] != game[i];
                 left += after.post[i] != kClear && after.post[i] != game[i]; // equal is the rock's own waterline
             } else {
                 lost += after.post[i] != before.post[i];
             }
         }
-        CAPTURE(v.eye.x, v.jitter, v.scale, blue, visible, window);
+        CAPTURE(v.eye.x, v.eye.y, v.jitter, v.scale, v.edge, edgeSamples, blue, visible, window);
+        if (v.edge) {
+            CHECK(edgeSamples > 100);
+            // A plane just above the river also matches within eight codes,
+            // but intersects the ray outside the wet cell. Keep the overlay.
+            auto outside = table;
+            for (int x = kFirstX; x < 8; ++x) outside[CellGridIndex(x, kFirstY)] += .2f;
+            const auto control = render(outside);
+            CHECK(std::equal(before.post.begin() + 213 * W, before.post.begin() + 214 * W,
+                             control.post.begin() + 213 * W));
+        }
         CHECK(left == 0);
         CHECK(lost == 0);
 
@@ -9055,6 +9352,287 @@ TEST_CASE("Stage1: distant tree sway bends TREE crowns above base while keeping 
     CHECK(stHiZ.VisibleTriangles() == 4u);
 }
 
+TEST_CASE("Stage1: UE 5.8 WPO Disable Distance smoothly fades sway to 100% static past cutoff",
+          "[stage1][gpu][sway][wpo-cutoff]")
+{
+    RendererConfig cfg;
+    cfg.width = 256u;
+    cfg.height = 192u;
+    cfg.unifiedVisBuffer = true;
+    cfg.gpuBvhCull = true;
+    cfg.gpuBvhMinClusters = 0u;
+    cfg.prewarmWpoCutoff = true;
+    auto r = std::make_unique<D3D11NaniteRenderer>();
+    std::string initErr;
+    REQUIRE(r->Initialize(cfg, &initErr));
+
+    // Vertical tree strip: x in [-18, 18], z in [0, 900], base pinned at z = 0.
+    SnanAsset tree;
+    SnanMaterialRecord m;
+    m.flags = kMaterialFlagDoubleSided;
+    m.baseColor[0] = 0.18f;
+    m.baseColor[1] = 0.80f;
+    m.baseColor[2] = 0.22f;
+    m.baseColor[3] = 1.0f;
+    tree.materials.push_back(m);
+
+    const float coords[4][3] = {
+        { -18.f, 0.f,   0.f },
+        {  18.f, 0.f,   0.f },
+        {  18.f, 0.f, 900.f },
+        { -18.f, 0.f, 900.f }
+    };
+    for (int i = 0; i < 4; ++i) {
+        SnanGpuVertex v{};
+        std::memcpy(v.pos, coords[i], sizeof(v.pos));
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+        v.colorRgba8 = 0xFFFFFFFFu;
+        tree.vertices.push_back(v);
+    }
+    tree.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+    SnanGpuGroup g{};
+    g.center[2] = 450.f;
+    g.radius = 460.f;
+    g.error = FLT_MAX;
+    g.clusterCount = 1u;
+    tree.groups.push_back(g);
+
+    SnanGpuCluster c{};
+    c.center[2] = 450.f;
+    c.radius = 460.f;
+    c.aabbMin[0] = -18.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = 0.f;
+    c.aabbMax[0] =  18.f; c.aabbMax[1] =  1.f; c.aabbMax[2] = 900.f;
+    c.refinedGroup = -1;
+    c.packedCounts = PackClusterCounts(4u, 2u);
+    c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+    c.packedCone = 0x7F000000u;
+    tree.clusters.push_back(c);
+
+    SnanSubmeshRecord sub{};
+    sub.groupCount = 1u;
+    sub.clusterCount = 1u;
+    sub.levelCount = 1u;
+    std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    tree.submeshes.push_back(sub);
+    std::memcpy(tree.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(tree.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    tree.boundingSphere[2] = 450.f;
+    tree.boundingSphere[3] = 460.f;
+
+    // Camera at (0, 0, 450) looking +Y.
+    // Cutoff D = 2000 -> fade band [1600, 2000]:
+    //   Tree 0 (left):   origin XY = (-380, 1200) -> dist = 1258.7 < 1600 (100% full sway)
+    //   Tree 1 (center): origin XY = (   0, 1800) -> dist = 1800.0 in (1600, 2000) (50% smooth fade)
+    //   Tree 2 (right):  origin XY = (+680, 2200) -> dist = 2302.7 >= 2000 (0% -> 100% static!)
+    Scene sc;
+    sc.assets.push_back(std::move(tree));
+    auto addTree = [&](float x, float y) {
+        SceneInstance inst{};
+        inst.assetIndex = 0u;
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(x, y, 0.f));
+        inst.treePlacement = true;
+        sc.instances.push_back(inst);
+    };
+    addTree(-380.f, 1200.f);
+    addTree(   0.f, 1800.f);
+    addTree(+680.f, 2200.f);
+
+    std::string err;
+    REQUIRE(UploadScene(*r, sc, &err));
+    const Camera cam = MakeCamera({ 0.f, 0.f, 450.f }, { 0.f, 1.f, 0.f });
+
+    auto render = [&](XMFLOAT4 wind, float disableDist, bool unifiedVis, bool hiZ) {
+        RenderSettings s;
+        s.enableHiZ = hiZ;
+        s.enableBackfaceCone = false;
+        s.unifiedVisBuffer = unifiedVis;
+        s.gpuBvhCull = true;
+        s.treeWind = wind;
+        s.treeSwayDisableDistance = disableDist;
+        const auto st = RenderAndRead(*r, cam, s, 1);
+        REQUIRE(st.valid);
+        REQUIRE(st.VisibleTriangles() == 6u);
+        std::vector<std::uint32_t> rgba;
+        REQUIRE(r->ReadbackColorRgba8(rgba));
+        return rgba;
+    };
+
+    auto diffCols = [](const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, int x0, int x1) {
+        std::size_t n = 0;
+        for (int y = 0; y < 192; ++y)
+            for (int x = x0; x < x1; ++x)
+                if (a[static_cast<std::size_t>(y) * 256u + static_cast<std::size_t>(x)] !=
+                    b[static_cast<std::size_t>(y) * 256u + static_cast<std::size_t>(x)])
+                    ++n;
+        return n;
+    };
+
+    const XMFLOAT4 stillWind{ 0.f, 0.f, 0.f, 0.f };
+    const XMFLOAT4 gustA{ 1.f, 0.f, 100.f, 1.2f };
+    const XMFLOAT4 gustB{ 1.f, 0.f, 100.f, 3.8f };
+
+    const auto imgStill = render(stillWind, 0.f, false, false);
+    const auto imgDefaultA = render(gustA, 0.f, false, false);
+    const auto imgDefaultB = render(gustB, 0.f, false, false);
+    const auto imgCutoffA = render(gustA, 2000.f, false, false);
+    const auto imgCutoffB = render(gustB, 2000.f, false, false);
+
+    // 1. Default (0.0): all three trees sway (near, mid, AND far).
+    CHECK(std::max(diffCols(imgStill, imgDefaultA, 0, 96), diffCols(imgStill, imgDefaultB, 0, 96)) > 30u);
+    CHECK(std::max(diffCols(imgStill, imgDefaultA, 96, 160), diffCols(imgStill, imgDefaultB, 96, 160)) > 20u);
+    CHECK(std::max(diffCols(imgStill, imgDefaultA, 160, 256), diffCols(imgStill, imgDefaultB, 160, 256)) > 15u);
+
+    // 2. With TreeSwayDisableDistance=2000:
+    //    - Near tree (< 1600): bit-exact identical to default full sway!
+    CHECK(diffCols(imgDefaultA, imgCutoffA, 0, 96) == 0u);
+    CHECK(diffCols(imgDefaultB, imgCutoffB, 0, 96) == 0u);
+    //    - Mid-ramp tree (1800 in [1600, 2000]): smooth intermediate fade (differs from BOTH still AND full sway).
+    CHECK(std::max(diffCols(imgStill, imgCutoffA, 96, 160), diffCols(imgStill, imgCutoffB, 96, 160)) > 5u);
+    CHECK(std::max(diffCols(imgDefaultA, imgCutoffA, 96, 160), diffCols(imgDefaultB, imgCutoffB, 96, 160)) > 5u);
+    //    - Far tree (>= 2000): 100% bit-exact static across BOTH wind timestamps!
+    CHECK(diffCols(imgStill, imgCutoffA, 160, 256) == 0u);
+    CHECK(diffCols(imgStill, imgCutoffB, 160, 256) == 0u);
+
+    // 3. UnifiedVisBuffer + Hi-Z + BVH parity under WPO cutoff: far tree stays 100% static and zero trees culled.
+    const auto imgVisStill = render(stillWind, 0.f, true, false);
+    const auto imgVisCutA = render(gustA, 2000.f, true, true);
+    const auto imgVisCutB = render(gustB, 2000.f, true, true);
+    CHECK(diffCols(imgVisStill, imgVisCutA, 160, 256) == 0u);
+    CHECK(diffCols(imgVisStill, imgVisCutB, 160, 256) == 0u);
+    CHECK(diffCols(imgCutoffA, imgVisCutA, 0, 256) == 0u);
+
+    // 4. World map disables WPO cutoff & sway cleanly (matches still image).
+    {
+        RenderSettings wm;
+        wm.enableHiZ = false;
+        wm.enableBackfaceCone = false;
+        wm.gpuBvhCull = true;
+        wm.isWorldMap = true;
+        wm.treeWind = gustA;
+        wm.treeSwayDisableDistance = 2000.f;
+        const auto stWm = RenderAndRead(*r, cam, wm, 1);
+        REQUIRE(stWm.valid);
+        REQUIRE(stWm.VisibleTriangles() == 6u);
+        std::vector<std::uint32_t> imgWm;
+        REQUIRE(r->ReadbackColorRgba8(imgWm));
+        CHECK(diffCols(imgStill, imgWm, 0, 256) == 0u);
+    }
+
+    // 5. Shader hot reload resets WPO cutoff shaders cleanly and recompiles on demand with identical output.
+    {
+        std::string reloadErr;
+        REQUIRE(r->ReloadShaders(&reloadErr));
+        const auto imgAfterReload = render(gustA, 2000.f, false, false);
+        CHECK(diffCols(imgCutoffA, imgAfterReload, 0, 256) == 0u);
+        const auto imgVisAfterReload = render(gustA, 2000.f, true, true);
+        CHECK(diffCols(imgVisCutA, imgVisAfterReload, 0, 256) == 0u);
+    }
+
+    // 6. SM5 Software Raster (depth+payload AND masked SW) with WPO cutoff on small distant trees:
+    //    Route clusters through SW compute rasterizer (swClusters >= 2 opaque / >= 4 masked) and prove
+    //    near SW trees sway while far SW trees stay 100% static.
+    {
+        SnanAsset swOpaqueTree;
+        swOpaqueTree.materials = sc.assets[0].materials;
+        // 24-segment vertical strip (50 verts, 48 tris -> SW area budget 192 px^2) so both near swaying and far static trees route to SW.
+        constexpr int kSegs = 24;
+        for (int s = 0; s <= kSegs; ++s) {
+            const float z = 700.f * (float(s) / float(kSegs));
+            for (int side = 0; side < 2; ++side) {
+                SnanGpuVertex v{};
+                v.pos[0] = side ? 36.f : -36.f;
+                v.pos[1] = 0.f;
+                v.pos[2] = z;
+                v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+                v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+                v.colorRgba8 = 0xFFFFFFFFu;
+                swOpaqueTree.vertices.push_back(v);
+            }
+        }
+        for (int s = 0; s < kSegs; ++s) {
+            const std::uint32_t i0 = static_cast<std::uint32_t>(s * 2);
+            const std::uint32_t i1 = i0 + 1u;
+            const std::uint32_t i2 = i0 + 2u;
+            const std::uint32_t i3 = i0 + 3u;
+            swOpaqueTree.packedTriangles.push_back(i0 | (i1 << 8) | (i3 << 16));
+            swOpaqueTree.packedTriangles.push_back(i0 | (i3 << 8) | (i2 << 16));
+        }
+        SnanGpuGroup sg{};
+        sg.center[2] = 350.f; sg.radius = 360.f; sg.error = FLT_MAX; sg.clusterCount = 1u;
+        swOpaqueTree.groups.push_back(sg);
+        SnanGpuCluster sc0{};
+        sc0.center[2] = 350.f; sc0.radius = 360.f;
+        sc0.aabbMin[0] = -36.f; sc0.aabbMin[1] = -1.f; sc0.aabbMin[2] = 0.f;
+        sc0.aabbMax[0] =  36.f; sc0.aabbMax[1] =  1.f; sc0.aabbMax[2] = 700.f;
+        sc0.refinedGroup = -1;
+        sc0.packedCounts = PackClusterCounts(static_cast<std::uint16_t>(swOpaqueTree.vertices.size()),
+                                             static_cast<std::uint16_t>(swOpaqueTree.packedTriangles.size()));
+        sc0.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        sc0.packedCone = 0x7F000000u;
+        swOpaqueTree.clusters.push_back(sc0);
+        SnanSubmeshRecord ssub{};
+        ssub.groupCount = 1u; ssub.clusterCount = 1u; ssub.levelCount = 1u;
+        std::memcpy(ssub.aabbMin, sc0.aabbMin, sizeof(sc0.aabbMin));
+        std::memcpy(ssub.aabbMax, sc0.aabbMax, sizeof(sc0.aabbMax));
+        swOpaqueTree.submeshes.push_back(ssub);
+        std::memcpy(swOpaqueTree.aabbMin, sc0.aabbMin, sizeof(sc0.aabbMin));
+        std::memcpy(swOpaqueTree.aabbMax, sc0.aabbMax, sizeof(sc0.aabbMax));
+        swOpaqueTree.boundingSphere[2] = 350.f; swOpaqueTree.boundingSphere[3] = 360.f;
+
+        SnanAsset swMaskedTree = swOpaqueTree;
+        swMaskedTree.materials[0].flags |= kMaterialFlagAlphaTest;
+        swMaskedTree.materials[0].alphaThreshold = 0.25f;
+        swMaskedTree.clusters[0].packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided | kClusterFlagAlphaTest);
+
+        Scene swSc;
+        swSc.assets.push_back(std::move(swOpaqueTree));
+        swSc.assets.push_back(std::move(swMaskedTree));
+        auto addSwTree = [&](std::uint32_t assetIdx, float x, float y) {
+            SceneInstance inst{};
+            inst.assetIndex = assetIdx;
+            XMStoreFloat4x4(&inst.world, XMMatrixTranslation(x, y, 100.f));
+            inst.treePlacement = true;
+            swSc.instances.push_back(inst);
+        };
+        // Cutoff = 15500 (fade band [12400, 15500]):
+        //   Left trees at dist <= 12238 (100% full sway, SW-rasterized), right trees at dist >= 16125 (0% static, SW-rasterized).
+        addSwTree(0u, -2400.f, 12000.f);
+        addSwTree(0u, +2000.f, 16000.f);
+        addSwTree(1u, -1200.f, 12000.f);
+        addSwTree(1u, +4000.f, 16000.f);
+
+        REQUIRE(UploadScene(*r, swSc, &err));
+        auto renderSw = [&](XMFLOAT4 wind, float disableDist, bool masked) {
+            RenderSettings s;
+            s.enableHiZ = false;
+            s.enableBackfaceCone = false;
+            s.softwareRaster = true;
+            s.softwareRasterMasked = masked;
+            s.forceSm5Raster = true;
+            s.unifiedVisBuffer = false;
+            s.treeWind = wind;
+            s.treeSwayDisableDistance = disableDist;
+            const auto st = RenderAndRead(*r, cam, s, 1);
+            REQUIRE(st.valid);
+            REQUIRE(st.OverflowFlags() == 0u);
+            CHECK(st.raw[kStatSoftwareClusters] >= (masked ? 4u : 2u));
+            std::vector<std::uint32_t> rgba;
+            REQUIRE(r->ReadbackColorRgba8(rgba));
+            return rgba;
+        };
+        const XMFLOAT4 swGust{ 1.f, 0.f, 180.f, 1.2f };
+        for (bool masked : { false, true }) {
+            const auto swStill = renderSw(stillWind, 0.f, masked);
+            const auto swCut = renderSw(swGust, 15500.f, masked);
+            CHECK(diffCols(swStill, swCut, 0, 128) > 2u);   // Near SW trees swayed
+            CHECK(diffCols(swStill, swCut, 128, 256) == 0u); // Far SW trees 100% static
+        }
+    }
+}
+
 // Upscalers leave the game's targets at display size and draw the scene into their top-left corner. Whatever that
 // view draws must be what targets of its own size would get, texel for texel, with nothing outside it.
 TEST_CASE("A render-scale view inside display-size targets matches targets of its own size exactly", "[stage1][gpu][external][upscaling]")
@@ -9269,6 +9847,339 @@ TEST_CASE("A render-scale view inside display-size targets matches targets of it
         for (const auto& message : s->r.DrainDebugMessages()) FAIL_CHECK(message);
 }
 
+// Skyrim VR draws one call per eye into a side-by-side target. Each half must match a target for that eye alone.
+TEST_CASE("Each eye of a side-by-side target matches a target of its own", "[stage1][gpu][external][stereo]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 610, h = 640; // an eye of 610 pixels ends inside a thread group
+    TempDir host("snan_stereo");
+    WriteTestHostShaders(host.path / "Common");
+    WriteStereoHost(host.path / "Common");
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    ComPtr<ID3D11Buffer> sharedData;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, &data, &sharedData)));
+
+    struct Side {
+        UINT w;
+        D3D11NaniteRenderer r;
+        SimTarget color, hostDepth, surface[7], depth;
+        ComPtr<ID3D11UnorderedAccessView> hostDepthUav;
+        NativeLightingInputs native;
+        ExternalRenderParams last[2];
+    };
+    Side own{w}, both{2 * w};
+    for (auto* s : {&own, &both}) {
+        RendererConfig cfg;
+        cfg.width = s->w;
+        cfg.height = h;
+        cfg.enableTimestamps = false;
+        std::string error;
+        REQUIRE(s->r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        AddGrassAndRocks(s->r);
+        const bool loaded = s->r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error, false, true);
+        INFO(error);
+        REQUIRE(loaded);
+        s->color = MakeColorTarget(dev, s->w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->depth = MakeDepthTarget(dev, s->w, h, true);
+        const CD3D11_TEXTURE2D_DESC d(DXGI_FORMAT_R32_FLOAT, s->w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &s->hostDepth.tex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(s->hostDepth.tex.Get(), nullptr, &s->hostDepth.srv)));
+        REQUIRE(SUCCEEDED(dev->CreateUnorderedAccessView(s->hostDepth.tex.Get(), nullptr, &s->hostDepthUav)));
+        s->native.targets[0] = s->color.rtv.Get();
+        for (int i = 0; i < 7; ++i) {
+            s->surface[i] = MakeColorTarget(dev, s->w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            s->native.targets[i + 1] = s->surface[i].rtv.Get();
+        }
+        s->native.constants[5] = sharedData;
+        s->native.textures[17] = s->hostDepth.srv;
+    }
+    const auto clear = [&](Side& s) {
+        constexpr float marker[]{.375f, .625f, .125f, .25f};
+        ctx->ClearRenderTargetView(s.color.rtv.Get(), marker);
+        for (auto& t : s.surface) ctx->ClearRenderTargetView(t.rtv.Get(), marker);
+        ctx->ClearDepthStencilView(s.depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 7);
+        ctx->ClearUnorderedAccessViewFloat(s.hostDepthUav.Get(), marker);
+    };
+    enum class Mode { Rocks, Software, Grass };
+    float spread = .1f;
+    const auto draw = [&](Side& s, unsigned eye, Mode mode) {
+        ExternalRenderParams p;
+        p.sunDir = {.5f, -.6f, .62f};
+        p.skyAmbient = p.groundAmbient = {.3f, .35f, .4f};
+        p.enableHiZ = p.enableGrass = mode == Mode::Grass;
+        p.softwareRaster = mode == Mode::Software;
+        p.eyeIndex = eye;
+        p.rtWidth = s.w;
+        p.rtHeight = h;
+        p.viewport = {s.w > w ? float(eye * w) : 0.f, 0, float(w), float(h), 0, 1};
+        p.mainRTV = s.color.rtv.Get();
+        p.skyrimDSV = s.depth.dsv.Get();
+        p.skyrimDepthSRV = s.depth.srv.Get();
+        p.nativeLighting = &s.native;
+        const float lean = eye ? spread : -spread;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveOffCenterRH((-.25f + lean) * 353840.f, (.25f + lean) * 353840.f, -.26f * 353840.f,
+                                                         .26f * 353840.f, 353840.f, 15.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {eye ? 60.f : -60.f, 0.f, 0.f};
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        REQUIRE(s.r.RenderIntoExternalTargets(p));
+        REQUIRE(s.r.NativeLightingResolved());
+        s.last[eye] = p;
+    };
+    using Texels = std::vector<std::uint32_t>;
+    const auto read = [&](Side& s) {
+        std::vector<Texels> out;
+        for (auto* t : {&s.color, &s.depth, &s.hostDepth}) out.push_back(ReadTexels32(dev, ctx, t->tex.Get()));
+        for (auto& t : s.surface) out.push_back(ReadTexels32(dev, ctx, t.tex.Get()));
+        return out;
+    };
+    const auto half = [&](const Texels& image, unsigned eye) {
+        const std::size_t row = image.size() / (2 * h);
+        Texels out;
+        for (UINT y = 0; y < h; ++y) out.append_range(std::span(image).subspan((2 * y + eye) * row, row));
+        return out;
+    };
+    // Interpolation at a larger x rounds differently. Anything beyond that is another surface.
+    const auto differs = [&](const Texels& a, const Texels& b, bool depth) {
+        const std::size_t words = a.size() / (std::size_t(w) * h);
+        std::size_t count{};
+        for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+            float error{};
+            if (depth) {
+                const float x = std::bit_cast<float>(a[i * words]), y = std::bit_cast<float>(b[i * words]);
+                if (x != y) error = std::abs(x - y) / std::max(std::abs(x), std::abs(y)) * 20.f;
+            } else {
+                for (int channel = 0; channel < 4; ++channel) error = std::max(error, std::abs(HalfAt(a, i, channel) - HalfAt(b, i, channel)));
+            }
+            count += !(error < .002f);
+        }
+        return count;
+    };
+    for (const auto mode : {Mode::Rocks, Mode::Software, Mode::Grass}) {
+        CAPTURE(int(mode));
+        const int frames = mode == Mode::Grass ? 2 : 1; // the second one culls with the depth of the first
+        std::vector<Texels> alone[2];
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            for (int i = 0; i < frames; ++i) {
+                clear(own);
+                draw(own, eye, mode);
+            }
+            alone[eye] = read(own);
+        }
+        std::vector<Texels> cleared, first;
+        for (int i = 0; i < frames; ++i) {
+            clear(both);
+            cleared = read(both);
+            draw(both, 0, mode);
+            first = read(both);
+            draw(both, 1, mode);
+        }
+        const auto image = read(both);
+        for (std::size_t t = 0; t < image.size(); ++t) {
+            CAPTURE(t);
+            CHECK(half(first[t], 1) == half(cleared[t], 1));
+            CHECK(half(image[t], 0) == half(first[t], 0));
+            for (unsigned eye = 0; eye < 2; ++eye) CHECK(differs(half(image[t], eye), alone[eye][t], t == 1 || t == 2) < 200);
+        }
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            CAPTURE(eye);
+            const auto depth = half(image[1], eye), motion = half(image[3], eye);
+            std::size_t drawn{}, wrong{};
+            for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+                if (!depth[i * 2]) continue;
+                ++drawn;
+                wrong += HalfAt(motion, i, 0) != 1.f + eye || HalfAt(motion, i, 1) != 20.f * (1 + eye);
+            }
+            CHECK(drawn > 20000);
+            CHECK(wrong == 0);
+        }
+        // The eyes look from two cells and share one grass window.
+        if (mode == Mode::Grass) CHECK(both.r.GrassInfo().windowUpdates == 1);
+    }
+
+    // Small cards along the outline of the rocks, half of them behind. Depth from the wrong half hides the wrong cards.
+    spread = .05f;
+    snan::world::FxCatalog fx;
+    fx.worldspaceFormId = 0x3Cu;
+    fx.textureSize = 4u;
+    fx.textures.emplace_back().rgba.assign(4u * 4u * 4u, 255u);
+    fx.materials.emplace_back().flags = snan::world::kFxFlagDoubleSided;
+    fx.materials.back().sourceSlice = 1u;
+    constexpr float size = 60.f;
+    for (const auto [x, z] : {std::pair{-size, -size}, {size, -size}, {size, size}, {-size, size}})
+        fx.vertices.push_back({{x, 0.f, z}, {0.f, -1.f, 0.f}, {.5f, .5f}, 0xFFFFFFFFu});
+    fx.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    fx.indices.resize(3u * 512u, 0u); // only heavy meshes are tested against the depth
+    fx.submeshes.push_back({0u, 0u, 4u, 0u, std::uint32_t(fx.indices.size()), {}, {-size, -1.f, -size}, {size, 1.f, size}});
+    fx.assets.push_back({0u, std::uint32_t(snan::world::DistantFxKind::Waterfall), 0u, 1u, {}, size * 1.5f});
+    for (int i = 0; i < 120; ++i)
+        fx.instances.push_back({0x100u + i, 0u, {-9000.f + 1200.f * (i % 15) + 80.f * (i / 15), i & 1 ? 26000.f : 15000.f, i < 60 ? -3400.f + 500.f * (i / 15) : -100.f + 500.f * (i / 15)},
+                                {}, 1.f, 2, 3, 0u, 0u});
+    std::string error;
+    for (auto* s : {&own, &both}) REQUIRE(s->r.UploadFxCatalog(&fx, nullptr, &error));
+    const auto overlays = [&](Side& s, unsigned eye, bool cull) {
+        auto later = s.last[eye];
+        if (!cull) later.skyrimDepthSRV = nullptr;
+        later.viewport.Height -= 1.f; // the viewport of the surfaces counts
+        REQUIRE(s.r.RenderOverlays(later));
+        CHECK(s.r.FxDrawnInstancesLastFrame() > 60);
+        CHECK_FALSE(s.r.RenderOverlays(later));
+    };
+    Texels expected[2];
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        clear(own);
+        draw(own, eye, Mode::Rocks);
+        const auto bare = ReadTexels32(dev, ctx, own.color.tex.Get());
+        overlays(own, eye, false);
+        expected[eye] = ReadTexels32(dev, ctx, own.color.tex.Get());
+        CHECK(differs(expected[eye], bare, false) > 2000);
+    }
+    for (const bool cull : {false, true}) {
+        CAPTURE(cull);
+        clear(both);
+        for (unsigned eye = 0; eye < 2; ++eye) draw(both, eye, Mode::Rocks);
+        for (unsigned eye = 0; eye < 2; ++eye) overlays(both, eye, cull);
+        const auto after = ReadTexels32(dev, ctx, both.color.tex.Get());
+        for (unsigned eye = 0; eye < 2; ++eye) CHECK(differs(half(after, eye), expected[eye], false) <= 40);
+    }
+    for (auto* s : {&own, &both})
+        for (const auto& message : s->r.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+// Culling may never change a pixel, and each eye must do exactly the work it would do as the only camera.
+TEST_CASE("Each eye remembers what it saw while the head moves", "[stage1][gpu][external][stereo][hiz]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 305, h = 240; // odd, so the last column of each eye folds into the texel before it
+    const auto scene = BuildOcclusionWallScene();
+    struct Side {
+        D3D11NaniteRenderer r;
+        SimTarget color, normal, motion, depth;
+    };
+    // The wall stands in the renderer's own scene, or only in the depth that the game drew before.
+    const bool gameWall = GENERATE(false, true);
+    CAPTURE(gameWall);
+    Side culled, full, alone[2];
+    D3D11NaniteRenderer game;
+    const auto start = [&](D3D11NaniteRenderer& r) {
+        RendererConfig cfg;
+        cfg.width = 2 * w;
+        cfg.height = h;
+        cfg.enableTimestamps = false;
+        std::string error;
+        REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        REQUIRE(UploadScene(r, scene, &error));
+    };
+    for (auto* s : {&culled, &full, &alone[0], &alone[1]}) {
+        start(s->r);
+        s->color = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->normal = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s->motion = MakeColorTarget(dev, 2 * w, h, DXGI_FORMAT_R16G16_FLOAT);
+        s->depth = MakeDepthTarget(dev, 2 * w, h, true);
+        if (gameWall) s->r.SetCellVisible(scene.occluderCell, false);
+    }
+    if (gameWall) {
+        start(game);
+        game.SetCellVisible(scene.occludedFieldCell, false);
+        game.SetCellVisible(scene.rearFieldCell, false);
+    }
+
+    struct Head { float x, y, z, yaw; }; // degrees, clockwise from +Y
+    const auto params = [&](Side& s, const Head& head, unsigned eye, bool hiz) {
+        ExternalRenderParams p;
+        p.sunDir = {.5f, -.6f, .62f};
+        p.skyAmbient = p.groundAmbient = {.3f, .35f, .4f};
+        p.enableHiZ = hiz;
+        p.sceneDepthHiZ = hiz && gameWall;
+        p.enableGrass = false;
+        p.eyeIndex = eye;
+        p.rtWidth = 2 * w;
+        p.rtHeight = h;
+        p.viewport = {float(eye * w), 0, float(w), float(h), 0, 1};
+        p.mainRTV = s.color.rtv.Get();
+        p.normalRTV = s.normal.rtv.Get();
+        p.motionRTV = s.motion.rtv.Get();
+        p.skyrimDSV = s.depth.dsv.Get();
+        p.skyrimDepthSRV = s.depth.srv.Get();
+        const float yaw = XMConvertToRadians(head.yaw), side = eye ? 30.f : -30.f, lean = eye ? .25f : -.25f;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(std::sin(yaw), std::cos(yaw), 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveOffCenterRH((-1.f + lean) * 353840.f, (1.f + lean) * 353840.f, -.8f * 353840.f,
+                                                         .8f * 353840.f, 353840.f, 15.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {head.x + side * std::cos(yaw), head.y - side * std::sin(yaw), head.z};
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        return p;
+    };
+    // Draws the given eyes as calls for one camera at the corner if they are alone.
+    const auto draw = [&](Side& s, const Head& head, bool hiz, std::initializer_list<unsigned> eyes) {
+        constexpr float marker[]{.375f, .625f, .125f, .25f};
+        for (auto* t : {&s.color, &s.normal, &s.motion}) ctx->ClearRenderTargetView(t->rtv.Get(), marker);
+        ctx->ClearDepthStencilView(s.depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.f, 7);
+        std::array<GpuFrameStats, 2> stats{};
+        for (auto* r : {&game, &s.r}) {
+            if (r == &game && !gameWall) continue;
+            for (const auto eye : eyes) {
+                auto p = params(s, head, eye, hiz && r != &game);
+                if (eyes.size() == 1) p.viewport.TopLeftX = 0, p.eyeIndex = 0;
+                REQUIRE(r->RenderIntoExternalTargets(p));
+                if (r == &game) continue;
+                stats[eye] = r->ReadbackLastFrameStats();
+                REQUIRE((stats[eye].valid && !stats[eye].OverflowFlags()));
+            }
+        }
+        return stats;
+    };
+    std::uint32_t rescued{};
+    const auto step = [&](const Head& head) {
+        CAPTURE(head.x, head.y, head.z, head.yaw);
+        const auto a = draw(culled, head, true, {0, 1}), b = draw(full, head, false, {0, 1});
+        for (unsigned eye = 0; eye < 2; ++eye) {
+            CAPTURE(eye);
+            const auto single = draw(alone[eye], head, true, {eye})[eye];
+            CHECK(a[eye].DrawnClusters() == single.DrawnClusters());
+            CHECK(a[eye].HiZCulledInstances() == single.HiZCulledInstances());
+            CHECK(a[eye].Phase2RescuedClusters() == single.Phase2RescuedClusters());
+            rescued += a[eye].Phase2RescuedClusters();
+        }
+        for (const auto target : {&Side::color, &Side::depth}) {
+            const auto x = ReadTexels32(dev, ctx, (culled.*target).tex.Get()), y = ReadTexels32(dev, ctx, (full.*target).tex.Get());
+            const std::size_t words = x.size() / (std::size_t(2 * w) * h);
+            std::size_t wrong{};
+            for (std::size_t i = 0; i < x.size(); i += words) wrong += !std::equal(&x[i], &x[i] + words, &y[i]);
+            // Triangles at the same depth may resolve in another order.
+            CHECK(wrong <= std::size_t(w) * h / 2000);
+        }
+        return std::pair{a, b};
+    };
+    const Head front{0, 0, 200, 0};
+    for (int i = 0; i < 2; ++i) step(front);
+    const auto [a, b] = step(front);
+    for (unsigned eye = 0; eye < 2; ++eye) {
+        CAPTURE(eye);
+        CHECK(a[eye].HiZCulledInstances() > 300u);
+        CHECK(a[eye].DrawnClusters() * 2u < b[eye].DrawnClusters());
+    }
+    for (int i = 1; i <= 6; ++i) step({60.f * i, 25.f * i, 200, 0});
+    for (int i = 1; i <= 8; ++i) step({360, 150, 200, 4.f * i});
+    for (int i = 1; i <= 6; ++i) step({360, 150, 200, i % 2 ? 5.f : 32.f});
+    for (const Head& head : {Head{360, 150, 200, 212}, {9000, 30000, 200, 200}, {0, 1500, 9000, 10}, front}) step(head);
+    CHECK(rescued > 0u);
+    for (auto* r : {&culled.r, &full.r}) for (const auto& message : r->DrainDebugMessages()) FAIL_CHECK(message);
+}
+
 TEST_CASE("Grass drawn after the native pass keeps the view that pass was drawn with", "[stage1][gpu][external][upscaling]")
 {
     ComPtr<ID3D11Device> device;
@@ -9359,6 +10270,28 @@ TEST_CASE("Draw and resolve shaders initialize on a software device", "[stage1][
     CHECK_FALSE(renderer->NativeLightingLoaded());
 }
 
+TEST_CASE("Compile the installed Community Shaders resolve for both eyes", "[.][community-lighting][stereo]")
+{
+    wchar_t host[32768]{};
+    const auto n = GetEnvironmentVariableW(L"SNAN_TEST_HOST_SHADERS", host, 32768);
+    REQUIRE((n > 0 && n < 32768));
+    namespace fs = std::filesystem;
+    std::ifstream frameFile(fs::path(host) / "Common/FrameBuffer.hlsli");
+    if (!std::string{std::istreambuf_iterator<char>(frameFile), {}}.contains("CameraView[2]")) SKIP("This host has no Skyrim VR layout");
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    TempDir dir("snan_community_vr");
+    const auto plugin = dir.path / "SkyrimNanite";
+    fs::create_directories(plugin / "Shaders");
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << "#if !defined(VR) || !defined(SNAN_EYE_ARRAY)\n#error Expected two eyes\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    auto renderer = MakeRenderer(64, 64);
+    std::string error;
+    const bool loaded = renderer->LoadNativeLighting(plugin, host, &error, false, true);
+    INFO(error);
+    CHECK(loaded);
+}
+
 TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-lighting]")
 {
     // Optional integration check. Point at a read-only installed Shaders directory.
@@ -9415,9 +10348,9 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n'
             << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
         std::string warnings;
-        UINT mipBiasRow = 36;
+        UINT mipBiasIndex = 36 * 4 + 3;
         bool snowCompiled = false;
-        const auto compiled = CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings, &snowCompiled);
+        const auto compiled = CompileCommunityLighting(plugin, host, mipBiasIndex, &error, &warnings, &snowCompiled);
         INFO(error);
         INFO(warnings);
         REQUIRE(compiled.has_value());
@@ -10342,9 +11275,13 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         p.fogNear = 50000.f; p.fogFar = 100000.f; p.fogClamp = 0.f;
 
         const float clear[4]{};
+        // Non-passing normal sentinel: encX = 0 (-1), encY = 1 (+1), alpha = 0.
+        // Cleared sky pixels decode to viewZ = +1.0f, so unrendered or mis-indexed texels
+        // can never falsely satisfy viewZ < -0.95f.
+        const float clearNormalSentinel[4]{0.f, 1.f, 0.f, 0.f};
         context->ClearRenderTargetView(color.rtv.Get(), clear);
         context->ClearRenderTargetView(motionTarget.rtv.Get(), clear);
-        context->ClearRenderTargetView(normalTarget.rtv.Get(), clear);
+        context->ClearRenderTargetView(normalTarget.rtv.Get(), clearNormalSentinel);
         context->ClearRenderTargetView(albedoTarget.rtv.Get(), clear);
         context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
         ++p.mainFrameNumber;
@@ -10354,6 +11291,12 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         const auto alb = ReadTexels32(device.Get(), context.Get(), albedoTarget.tex.Get());
         const auto rawNrm = ReadTexels32(device.Get(), context.Get(), normalTarget.tex.Get());
         const auto d = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+        const std::size_t expectedNrmWords = static_cast<std::size_t>(w) * h * 2u;
+        CAPTURE(rawNrm.size(), expectedNrmWords,
+                pxBackCard.first, pxBackCard.second,
+                pxUpperSun.first, pxUpperSun.second,
+                pxStatic.first, pxStatic.second);
+        REQUIRE(rawNrm.size() == expectedNrmWords);
         const auto albGreen = [&](std::pair<UINT, UINT> pt) {
             const std::size_t i = std::size_t(pt.second) * w + pt.first;
             REQUIRE((d[i] & 0xffffffu) < 0xffffffu);
@@ -10375,24 +11318,102 @@ TEST_CASE("Distant tree lighting avoids dark conical treetops, preserves bark an
         }
 
         // Back-facing vertical spire card (authored normal +Y -> viewNormal.z == +1 before flip)
-        // MUST encode gbufViewNormal.z == -1 (encY ~ 0.0), matching the front-facing card in both modes!
-        const auto encodedViewZ = [&](std::pair<UINT, UINT> pt) {
+        // MUST encode gbufViewNormal == (0, 0, -1) (encX ~ 0.5, encY ~ 0.0, alpha ~ 1.0),
+        // matching the front-facing card and static reference in both modes!
+        struct DecodedNormalSample { float viewX; float viewZ; float alpha; };
+        const auto encodedViewNormal = [&](std::pair<UINT, UINT> pt) -> DecodedNormalSample {
             const std::size_t i = std::size_t(pt.second) * w + pt.first;
             REQUIRE((d[i] & 0xffffffu) < 0xffffffu);
-            const std::uint32_t rg = rawNrm[i * 2u];
+            const std::size_t wordIdx = i * 2u;
+            CAPTURE(pt.first, pt.second, i, wordIdx, rawNrm.size());
+            REQUIRE(wordIdx + 1u < rawNrm.size());
+            const std::uint32_t rg = rawNrm.at(wordIdx);
+            const std::uint32_t ba = rawNrm.at(wordIdx + 1u);
+            const float encX = float(rg & 0xffffu) / 65535.f;
             const float encY = float((rg >> 16) & 0xffffu) / 65535.f;
-            return encY * 2.f - 1.f;
+            const float alpha = float((ba >> 16) & 0xffffu) / 65535.f;
+            return {encX * 2.f - 1.f, encY * 2.f - 1.f, alpha};
         };
-        const float backCardViewZ = encodedViewZ(pxBackCard);
-        const float frontCardViewZ = encodedViewZ(pxUpperSun);
-        const float staticViewZ = encodedViewZ(pxStatic);
-        CAPTURE(backCardViewZ, frontCardViewZ, staticViewZ);
+        const auto backCard = encodedViewNormal(pxBackCard);
+        const auto frontCard = encodedViewNormal(pxUpperSun);
+        const auto staticRef = encodedViewNormal(pxStatic);
+        const float backCardViewZ = backCard.viewZ;
+        const float frontCardViewZ = frontCard.viewZ;
+        const float staticViewZ = staticRef.viewZ;
+        CAPTURE(backCard.viewX, backCardViewZ, backCard.alpha,
+                frontCard.viewX, frontCardViewZ, frontCard.alpha,
+                staticRef.viewX, staticViewZ, staticRef.alpha);
+        CHECK(std::abs(backCard.viewX) < 0.05f);
         CHECK(backCardViewZ < -0.95f);
+        CHECK(backCard.alpha > 0.99f);
+        CHECK(std::abs(frontCard.viewX) < 0.05f);
         CHECK(frontCardViewZ < -0.95f);
+        CHECK(frontCard.alpha > 0.99f);
+        CHECK(std::abs(staticRef.viewX) < 0.05f);
         CHECK(staticViewZ < -0.95f);
+        CHECK(staticRef.alpha > 0.99f);
     }
 
     CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("ReadTexels32 preserves full width, stride, and staging row pitch for 32/64/128-bit formats",
+          "[stage1][gpu][readback][tree-lighting]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+
+    // Odd non-power-of-two dimensions exercise staging RowPitch > Width * bpp padding
+    // and ensure right-half (x >= w/2) and bottom-half (y >= h/2) texels never truncate or alias.
+    constexpr UINT w = 65u, h = 37u;
+    struct FormatCase {
+        DXGI_FORMAT format;
+        UINT wordsPerPixel;
+    };
+    constexpr std::array<FormatCase, 7> cases{{
+        {DXGI_FORMAT_R8G8B8A8_UNORM, 1u},
+        {DXGI_FORMAT_R16G16B16A16_UNORM, 2u},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, 2u},
+        {DXGI_FORMAT_R16G16B16A16_SNORM, 2u},
+        {DXGI_FORMAT_R16G16B16A16_UINT, 2u},
+        {DXGI_FORMAT_R32G32_FLOAT, 2u},
+        {DXGI_FORMAT_R32G32B32A32_FLOAT, 4u},
+    }};
+
+    for (const auto& fc : cases) {
+        CAPTURE(static_cast<UINT>(fc.format), fc.wordsPerPixel);
+        const std::size_t totalWords = static_cast<std::size_t>(w) * h * fc.wordsPerPixel;
+        std::vector<std::uint32_t> expected(totalWords);
+        for (UINT y = 0; y < h; ++y) {
+            for (UINT x = 0; x < w; ++x) {
+                const std::size_t base = (static_cast<std::size_t>(y) * w + x) * fc.wordsPerPixel;
+                for (UINT k = 0; k < fc.wordsPerPixel; ++k) {
+                    // Normal finite FP16/FP32 bit patterns so float formats preserve exact bits through staging copy.
+                    const std::uint32_t hi = (((x * 3u + y * 11u + k * 5u + 1u) & 0x03FFu) | 0x3C00u) << 16;
+                    const std::uint32_t lo = ((x * 13u + y * 5u + k * 7u + 1u) & 0x03FFu) | 0x3C00u;
+                    expected[base + k] = hi | lo;
+                }
+            }
+        }
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fc.format;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{expected.data(), w * fc.wordsPerPixel * 4u, 0};
+        ComPtr<ID3D11Texture2D> tex;
+        REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, &init, &tex)));
+
+        const auto actual = ReadTexels32(device.Get(), context.Get(), tex.Get());
+        REQUIRE(actual.size() == expected.size());
+        CHECK(actual == expected);
+    }
 }
 
 // Community Shaders' TerrainBlending pushes active-cell terrain vertices back in SceneDepth while
@@ -12595,6 +13616,270 @@ TEST_CASE("Masked SW raster covers single-sided, overflow slice, varying alpha, 
             CHECK(maxDiff < 0.025f);
             CHECK(meanDiff < 0.003f);
         }
+        ctx->ClearState();
+    }
+}
+
+TEST_CASE("Track 8 M1: SW_MASKED dual-queue parity, overflow safety, off-thread shader prep, and hybrid BVH with D3D11 Debug Layer",
+          "[stage1][gpu][sw-masked][gpu-bvh][debug-layer][track8-m1]")
+{
+    constexpr UINT w = 128, h = 128;
+
+    // Build a mixed scene with BOTH small opaque micro-clusters (lower half of SwSurvivors) AND
+    // small alpha-tested masked foliage micro-clusters (upper half of SwSurvivors) + a checkerboard diffuse atlas.
+    auto makeMicroGrid = [&](std::uint32_t matFlags, float r, float g, float b, float xOff, float yDist, float zOff) {
+        SnanAsset a;
+        a.flags = kAssetFlagHasTangents | kAssetFlagHasVertexColors;
+        SnanMaterialRecord m;
+        m.flags = matFlags | kMaterialFlagVertexColor;
+        m.baseColor[0] = r; m.baseColor[1] = g; m.baseColor[2] = b; m.baseColor[3] = 1.0f;
+        m.alphaThreshold = (matFlags & kMaterialFlagAlphaTest) ? 0.5f : 0.0f;
+        a.materials.push_back(m);
+
+        constexpr int cells = 4; // 25 verts, 32 tris (fits <= 64 verts, <= 128 tris -> SW raster eligible)
+        const float halfW = 3.2f;
+        for (int j = 0; j <= cells; ++j) {
+            for (int i = 0; i <= cells; ++i) {
+                const float u = float(i) / float(cells);
+                const float v = float(j) / float(cells);
+                SnanGpuVertex vert{};
+                vert.pos[0] = (u - 0.5f) * 2.0f * halfW;
+                vert.pos[1] = 0.0f;
+                vert.pos[2] = (v - 0.5f) * 2.0f * halfW;
+                vert.octNormal = EncodeOctahedralSnorm16(0.0f, -1.0f, 0.0f);
+                vert.octTangent = EncodeOctahedralSnorm16(1.0f, 0.0f, 0.0f);
+                vert.uvHalf = PackHalf2(u, v);
+                vert.colorRgba8 = 0xFFFFFFFFu;
+                a.vertices.push_back(vert);
+            }
+        }
+        for (int j = 0; j < cells; ++j) {
+            for (int i = 0; i < cells; ++i) {
+                const std::uint32_t v0 = static_cast<std::uint32_t>(j * (cells + 1) + i);
+                const std::uint32_t v1 = v0 + 1u;
+                const std::uint32_t v2 = v0 + static_cast<std::uint32_t>(cells + 1);
+                const std::uint32_t v3 = v2 + 1u;
+                a.packedTriangles.push_back(v0 | (v1 << 8) | (v2 << 16));
+                a.packedTriangles.push_back(v1 | (v3 << 8) | (v2 << 16));
+            }
+        }
+        SnanGpuCluster c{};
+        c.radius = halfW * 1.5f;
+        c.aabbMin[0] = -halfW; c.aabbMin[1] = -0.5f; c.aabbMin[2] = -halfW;
+        c.aabbMax[0] = halfW; c.aabbMax[1] = 0.5f; c.aabbMax[2] = halfW;
+        c.refinedGroup = -1; c.parentGroup = 0;
+        c.packedCounts = PackClusterCounts(static_cast<std::uint16_t>(a.vertices.size()),
+                                           static_cast<std::uint16_t>(a.packedTriangles.size()));
+        c.packedMeta = PackClusterMeta(0u, 0u, (matFlags & kMaterialFlagDoubleSided) ? kClusterFlagDoubleSided : 0u);
+        c.packedCone = 0x7F000000u;
+        a.clusters.push_back(c);
+        SnanGpuGroup grp{};
+        grp.radius = c.radius; grp.error = 1.0e20f; grp.clusterCount = 1u;
+        a.groups.push_back(grp);
+        SnanSubmeshRecord sm{};
+        sm.groupCount = 1u; sm.clusterCount = 1u; sm.levelCount = 1u;
+        std::copy_n(c.aabbMin, 3, sm.aabbMin);
+        std::copy_n(c.aabbMax, 3, sm.aabbMax);
+        a.submeshes.push_back(sm);
+        std::copy_n(c.aabbMin, 3, a.aabbMin);
+        std::copy_n(c.aabbMax, 3, a.aabbMax);
+        a.boundingSphere[3] = c.radius;
+        (void)xOff; (void)yDist; (void)zOff;
+        return a;
+    };
+
+    const auto opaqueMicro = makeMicroGrid(kMaterialFlagDoubleSided, 0.85f, 0.25f, 0.20f, 0.f, 0.f, 0.f);
+    const auto maskedMicro = makeMicroGrid(kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage,
+                                           0.20f, 0.85f, 0.30f, 0.f, 0.f, 0.f);
+
+    // 1. D3D11 Debug Layer check on dual-queue SW_MASKED (opaque + masked) AND off-thread shader prep + stale gen rejection.
+    {
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        test::MakeDevice(dev, ctx, D3D11_CREATE_DEVICE_DEBUG);
+
+        // 2-slice RGBA8 diffuse atlas: slice 0 white, slice 1 crisp 2x2 alpha cutout checkerboard.
+        constexpr UINT texSide = 16u;
+        std::vector<std::uint32_t> slice0(texSide * texSide, 0xFFFFFFFFu);
+        std::vector<std::uint32_t> slice1(texSide * texSide, 0x00000000u);
+        for (UINT y = 0; y < texSide; ++y) {
+            for (UINT x = 0; x < texSide; ++x) {
+                const bool keep = ((x / 8u) + (y / 8u)) % 2u == 0u;
+                slice1[y * texSide + x] = keep ? 0xFFFFFFFFu : 0x00FFFFFFu;
+            }
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = td.Height = texSide;
+        td.MipLevels = 1u; td.ArraySize = 2u; td.SampleDesc.Count = 1u;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA initData[2]{
+            { slice0.data(), texSide * 4u, 0u },
+            { slice1.data(), texSide * 4u, 0u }
+        };
+        ComPtr<ID3D11Texture2D> atlasTex;
+        ComPtr<ID3D11ShaderResourceView> atlasSrv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, initData, &atlasTex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(atlasTex.Get(), nullptr, &atlasSrv)));
+
+        D3D11_TEXTURE2D_DESC rtDesc{};
+        rtDesc.Width = w; rtDesc.Height = h; rtDesc.MipLevels = 1u; rtDesc.ArraySize = 1u; rtDesc.SampleDesc.Count = 1u;
+        rtDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> colorTex, stagingTex, depthTex;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&rtDesc, nullptr, &colorTex)));
+        REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(colorTex.Get(), nullptr, &rtv)));
+        rtDesc.BindFlags = 0u; rtDesc.Usage = D3D11_USAGE_STAGING; rtDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&rtDesc, nullptr, &stagingTex)));
+        D3D11_TEXTURE2D_DESC dsDesc{};
+        dsDesc.Width = w; dsDesc.Height = h; dsDesc.MipLevels = 1u; dsDesc.ArraySize = 1u; dsDesc.SampleDesc.Count = 1u;
+        dsDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&dsDesc, nullptr, &depthTex)));
+        REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(depthTex.Get(), nullptr, &dsv)));
+
+        D3D11NaniteRenderer r;
+        RendererConfig cfg;
+        cfg.width = w; cfg.height = h;
+        cfg.visibilityOnly = true;
+        cfg.gpuBvhCull = true;
+        cfg.gpuBvhMinClusters = 64u;
+        std::string err;
+        REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+        r.SetAllowSyncSwRasterCompile(false);
+        r.SetDiffuseAtlas(atlasSrv.Get(), nullptr);
+
+        const std::array<std::uint32_t, 1> sliceOne{ 1u };
+        const auto aOp = r.AddAsset(opaqueMicro);
+        const auto aMk = r.AddAsset(maskedMicro, sliceOne);
+        for (int i = 0; i < 4; ++i) {
+            XMFLOAT4X4 mOp{}, mMk{};
+            XMStoreFloat4x4(&mOp, XMMatrixTranslation(-10.0f + float(i) * 4.0f, 180.0f, 5.0f));
+            XMStoreFloat4x4(&mMk, XMMatrixTranslation(-10.0f + float(i) * 4.0f, 180.0f, -5.0f));
+            r.AddInstance(aOp, mOp);
+            r.AddInstance(aMk, mMk);
+        }
+        REQUIRE(r.CommitScene(&err));
+
+        ExternalRenderParams ep{};
+        ep.viewport = { 0.f, 0.f, float(w), float(h), 0.f, 1.f };
+        ep.rtWidth = w; ep.rtHeight = h;
+        ep.mainRTV = rtv.Get(); ep.skyrimDSV = dsv.Get();
+        ep.zNear = 10.f; ep.zFar = 2000.f; ep.projY = 1.73205f;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        XMStoreFloat4x4(&ep.viewProj, view * XMMatrixPerspectiveFovRH(XM_PI / 3.0f, 1.0f, ep.zNear, ep.zFar));
+        ep.viewProjUnjittered = ep.prevViewProj = ep.prevViewProjUnjittered = ep.viewProj;
+        ep.enableHiZ = false; ep.enableBackfaceCone = false;
+        ep.gpuBvhCull = true; ep.gpuBvhMinClusters = 64u;
+        ep.sunDir = { 0.f, -0.7f, 0.7f }; ep.sunColor = { 1.f, 1.f, 1.f };
+        ep.skyAmbient = ep.groundAmbient = { 0.35f, 0.35f, 0.35f };
+
+        auto drawRead = [&](bool sw, bool masked, std::vector<std::uint32_t>& outPx) {
+            const float bg[4] = { 0.f, 0.f, 0.f, 1.f };
+            ctx->ClearRenderTargetView(rtv.Get(), bg);
+            ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0u);
+            ep.softwareRaster = sw;
+            ep.softwareRasterMasked = masked;
+            ep.forceSm5Raster = true;
+            ++ep.mainFrameNumber;
+            REQUIRE(r.RenderIntoExternalTargets(ep));
+            ctx->CopyResource(stagingTex.Get(), colorTex.Get());
+            D3D11_MAPPED_SUBRESOURCE map{};
+            REQUIRE(SUCCEEDED(ctx->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &map)));
+            outPx.resize(std::size_t(w) * h);
+            for (UINT y = 0; y < h; ++y) {
+                std::memcpy(&outPx[std::size_t(y) * w], static_cast<const char*>(map.pData) + y * map.RowPitch, w * 4u);
+            }
+            ctx->Unmap(stagingTex.Get(), 0);
+            return r.ReadbackLastFrameStats();
+        };
+
+        // While sync compile is disabled and off-thread shaders aren't installed yet, SW_MASKED stays cleanly inactive.
+        std::vector<std::uint32_t> hwPx, pendingPx, swMaskedPx;
+        const auto hwSt = drawRead(false, false, hwPx);
+        CHECK(hwSt.DrawnClusters() == 8u);
+        const auto pendSt = drawRead(true, true, pendingPx);
+        CHECK_FALSE(r.UsingMaskedSoftwareRaster());
+        CHECK(pendSt.raw[kStatSoftwareClusters] == 4u); // only 4 opaque micro-clusters ran SW
+
+        // Off-thread preparation + stale generation rejection + real install.
+        auto stalePrep = D3D11NaniteRenderer::PrepareSwRasterShadersOffThread(
+            dev.Get(), r.ShaderDir(), r.ActiveConfig(), true, true, r.ShaderReloadGeneration() + 99u, &err);
+        REQUIRE(stalePrep != nullptr);
+        CHECK_FALSE(r.InstallPreparedSwRasterShaders(*stalePrep, &err));
+        CHECK_FALSE(r.HasSoftwareMaskedShaders());
+
+        auto goodPrep = D3D11NaniteRenderer::PrepareSwRasterShadersOffThread(
+            dev.Get(), r.ShaderDir(), r.ActiveConfig(), true, true, r.ShaderReloadGeneration(), &err);
+        REQUIRE(goodPrep != nullptr);
+        REQUIRE(r.InstallPreparedSwRasterShaders(*goodPrep, &err));
+        CHECK(r.HasSoftwareMaskedShaders());
+        CHECK(r.HasNvapiProbeComplete());
+
+        // Now BOTH 4 opaque (lower half) AND 4 masked (upper half) micro-clusters run SW with 0 debug messages!
+        const auto swSt = drawRead(true, true, swMaskedPx);
+        CHECK(r.UsingMaskedSoftwareRaster());
+        CHECK(swSt.OverflowFlags() == 0u);
+        CHECK(swSt.raw[kStatSoftwareClusters] == 8u);
+        std::size_t diffPx = 0u;
+        for (std::size_t i = 0; i < hwPx.size(); ++i) {
+            int maxC = 0;
+            for (int c = 0; c < 3; ++c) {
+                maxC = std::max(maxC, std::abs(int((hwPx[i] >> (c * 8)) & 0xFFu) - int((swMaskedPx[i] >> (c * 8)) & 0xFFu)));
+            }
+            if (maxC > 2) ++diffPx;
+        }
+        CHECK(diffPx == 0u);
+        for (const auto& message : r.DrainDebugMessages()) FAIL_CHECK(message);
+
+        // Single-threaded D3D11 device bytecode fallback check for PrepareSwRasterShadersOffThread.
+        {
+            ComPtr<ID3D11Device> stDev;
+            ComPtr<ID3D11DeviceContext> stCtx;
+            REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                                D3D11_CREATE_DEVICE_SINGLETHREADED, nullptr, 0,
+                                                D3D11_SDK_VERSION, &stDev, nullptr, &stCtx)));
+            D3D11NaniteRenderer stR;
+            REQUIRE(stR.InitializeExternal(stDev.Get(), stCtx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+            stR.SetAllowSyncSwRasterCompile(false);
+            auto stPrep = D3D11NaniteRenderer::PrepareSwRasterShadersOffThread(
+                stDev.Get(), stR.ShaderDir(), stR.ActiveConfig(), true, true, stR.ShaderReloadGeneration(), &err);
+            REQUIRE(stPrep != nullptr);
+            REQUIRE(stR.InstallPreparedSwRasterShaders(*stPrep, &err));
+            CHECK(stR.HasSoftwareMaskedShaders());
+        }
+
+        // Per-queue SW_MASKED survivor overflow guard (Opus M5): survivorCapacity=2 with 4 opaque + 4 masked clusters
+        // must set OVERFLOW_SURVIVORS cleanly with zero cross-half corruption and zero D3D11 Debug Layer messages.
+        {
+            D3D11NaniteRenderer ovR;
+            RendererConfig ovCfg = cfg;
+            ovCfg.survivorCapacity = 2u;
+            REQUIRE(ovR.InitializeExternal(dev.Get(), ctx.Get(), ovCfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+            ovR.SetDiffuseAtlas(atlasSrv.Get(), nullptr);
+            const auto oOp = ovR.AddAsset(opaqueMicro);
+            const auto oMk = ovR.AddAsset(maskedMicro, sliceOne);
+            for (int i = 0; i < 4; ++i) {
+                XMFLOAT4X4 mOp{}, mMk{};
+                XMStoreFloat4x4(&mOp, XMMatrixTranslation(-10.0f + float(i) * 4.0f, 180.0f, 5.0f));
+                XMStoreFloat4x4(&mMk, XMMatrixTranslation(-10.0f + float(i) * 4.0f, 180.0f, -5.0f));
+                ovR.AddInstance(oOp, mOp);
+                ovR.AddInstance(oMk, mMk);
+            }
+            REQUIRE(ovR.CommitScene(&err));
+            ep.softwareRaster = true;
+            ep.softwareRasterMasked = true;
+            ep.forceSm5Raster = true;
+            ++ep.mainFrameNumber;
+            REQUIRE(ovR.RenderIntoExternalTargets(ep));
+            const auto ovSt = ovR.ReadbackLastFrameStats();
+            REQUIRE(ovSt.valid);
+            CHECK((ovSt.OverflowFlags() & 4u) != 0u); // OVERFLOW_SURVIVORS set fail-closed!
+            for (const auto& message : ovR.DrainDebugMessages()) FAIL_CHECK(message);
+        }
+
         ctx->ClearState();
     }
 }

@@ -1,4 +1,5 @@
 #include "pipeline/GrassCacheBuilder.h"
+#include "core/RestPoseRecipe.h"
 #include "core/NifLoader.h"
 #include "core/Quantization.h"
 #include "world/CgidGrassLoader.h"
@@ -572,7 +573,7 @@ void BuildDistantGrassCache(const fs::path &grassDir, std::string_view worldspac
 namespace
 {
 constexpr uint32_t grassIndexMagic = 0x58495247; // GRIX
-constexpr uint32_t grassRecipe = 2;              // Raise when the same input would give another cache.
+constexpr uint32_t grassRecipe = 2;              // Grass layout and instance selection.
 constexpr size_t grassIndexLimit = 64u << 20;
 
 class IndexWriter
@@ -620,6 +621,8 @@ std::string grassSettings(std::string_view worldspace, const GrassCookOptions &o
 {
     auto key = std::format("{}|{}|{}|{}|{}|{}", grassRecipe, world::NormalizeVirtualPath(worldspace), opts.thinningStride,
                            std::bit_cast<uint32_t>(opts.scaleBoost), opts.maxCells, opts.season);
+    // A skipped NIF can now contribute a whole plant, even with identical file identities.
+    key += std::format("|rest-{}", kRestPoseRecipe);
     if (opts.ground && opts.ground->Active()) key += std::format("|ground-2|{}", opts.ground->inputs);
     return key;
 }

@@ -41,6 +41,10 @@ bool RetirePreviousCache(const fs::path& previous, const fs::path& folder);
 // so a transient RAM/disk failure is retried at the next foreground launch.
 void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted,
                       bool keepFailed = false);
+// Publish <build>.tmp, retaining the last good record if publication fails.
+// A recipe-only upgrade must cover the worlds and seasons still selected from upgradeFrom.
+void PublishReplacement(const BakeRequest& request, const Record& record,
+                        std::span<const std::string> worlds, const fs::path& upgradeFrom);
 
 // The tools print "Building: <step>" and "Progress: <0 to 1>". Turns those into one fraction of a whole cook.
 class CookSteps {

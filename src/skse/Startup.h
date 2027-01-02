@@ -10,6 +10,13 @@
 #include <memory>
 
 namespace snan::skse {
+// The profile can still need an upgrade while startup builds are disabled.
+inline std::string_view BuilderDisabledReason(const autocook::Plan& plan, bool rendering) {
+    if (!plan.automatic) return "AutoBuild is off. To rebuild, set AutoBuild=true in [Cache] and restart Skyrim.";
+    if (!rendering) return "Building is turned off.";
+    return {};
+}
+
 struct BuilderLog {
     std::uint64_t size{}, written{};
     bool operator==(const BuilderLog&) const = default;

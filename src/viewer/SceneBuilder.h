@@ -190,6 +190,8 @@ namespace snan::viewer
         // Archived offline replays can opt into the old unconditional fallback.
         bool requireParentCoverage = true;
         bool replayLegacyParentFlags = false;
+        bool preferSnanV2 = false;         // Opt-in: prefer a matching sibling in meshes_v2 when present.
+        bool keepSnanV2Compressed = false; // True when CompressedVramPool=true: keep .snan v2 pinned SNBC words without CPU decode
         std::shared_ptr<const ExclusionRules> exclusions;
     };
     bool BuildRealTamrielScene(const std::filesystem::path& swldPath, const std::filesystem::path& manifestPath,
@@ -215,7 +217,8 @@ namespace snan::viewer
     // outAsset is PARTIAL (see SnanDiskSource): root clusters address the compacted outAsset.vertices / packedTriangles,
     // every other cluster keeps its file-local offsets. Structural invariants are validated against the header counts.
     bool LoadSnanMetadataAndRoots(const std::filesystem::path& path, std::uint32_t fileIndex, bool filterAlphaBlendFx,
-        SnanAsset& outAsset, SnanDiskSource& outDisk, SnanPartialLoadStats* outStats = nullptr, std::string* outError = nullptr);
+        SnanAsset& outAsset, SnanDiskSource& outDisk, SnanPartialLoadStats* outStats = nullptr, std::string* outError = nullptr,
+        bool keepSnanV2Compressed = false);
     // Removes pure alpha-blend FX submeshes (alpha-blend without alpha-test) with their groups, clusters and BVH nodes.
     // Returns the number of removed submeshes (0 if the DAG ranges are not separable per submesh).
     std::uint32_t FilterAlphaBlendFxSubmeshes(SnanAsset& asset, bool* outFullyFiltered = nullptr);

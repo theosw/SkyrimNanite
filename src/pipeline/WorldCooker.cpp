@@ -3,6 +3,7 @@
 #include "pipeline/CityHouse.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "core/NifLoader.h"
+#include "core/RestPoseRecipe.h"
 #include "pipeline/BinaryFile.h"
 #include "core/Parallel.h"
 #include <algorithm>
@@ -110,7 +111,8 @@ bool allowsSkinned(const world::WorldMesh &mesh)
 uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned)
 {
     // v9 distinguishes projected vertex masks from ordinary color and tree wind.
-    std::array<uint32_t, 9> fields{9, allowSkinned,
+    // v10 recovers partition-only faces. Retry cached skips and partial rest poses.
+    std::array<uint32_t, 9> fields{allowSkinned ? kRestPoseRecipe : 9u, allowSkinned,
                                    cfg.maxVertices,
                                    cfg.maxTriangles,
                                    cfg.partitionSize,

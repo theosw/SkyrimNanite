@@ -1,4 +1,6 @@
 #include "NativeLodTileCoverage.h"
+#include "NativeLodBorder.h"
+#include "TestDevice.h"
 #include "PhotoControls.h"
 #include "WorldMapPolicy.h"
 #include "viewer/SceneBuilder.h"
@@ -375,6 +377,11 @@ TEST_CASE("Fail-closed guarantees and zero false preservations on a densely popu
         }
         tamriel.Finalize();
 
+        // Even scattered placements inside the cooked extent grant no
+        // exception for geometry in the intervening empty cells.
+        CHECK_FALSE(tamriel.BorderExtent({4, 0, 0}));
+        CHECK_FALSE(tamriel.BorderExtent({16, -16, -16}));
+        CHECK_FALSE(tamriel.BorderExtent({32, 0, 0}));
         std::uint32_t falsePreservations = 0u;
         for (std::uint32_t level : {4u, 8u, 16u}) {
             const auto step = static_cast<int>(level);
@@ -542,4 +549,156 @@ TEST_CASE("Depth prepass (0x0C), kNormal (0x00), reflection, world map, and regi
         CHECK(tamSync.preservedForWorld == 0u);
         CHECK_FALSE(registry.HasPreservedTiles());
     }
+}
+
+TEST_CASE("BSHeartland mixed border draws retain the island without drawing the northern replacements",
+          "[native-lod-coverage][bruma][border]") {
+    // The first placement row is 34. A cliff from that row reaches into 33.
+    // The island at 32 and the northern objects share a BTO and a single draw,
+    // even on the larger, single-segment parent shapes.
+    auto coverage = std::make_shared<NativeLodTileCoverage>(0x220A764Bu, "BSHeartland");
+    constexpr float cell = 4096.f;
+    coverage->MarkWorldBoundsXY(16 * cell, 33.5091f * cell, 48 * cell, 64 * cell);
+    coverage->Finalize();
+    REQUIRE(coverage->IsCellOccupied(26, 33));
+    REQUIRE_FALSE(coverage->IsCellOccupied(26, 32));
+
+    NativeLodTileRegistry registry;
+    registry.SetCoverage(coverage, false);
+    const std::array<std::uintptr_t, 2> chain{123, 456};
+    for (const auto tile : {NativeLodTileFootprint{4, 24, 32}, {8, 24, 32}, {16, 16, 32}}) {
+        CAPTURE(tile.level);
+        registry.OnBlockAttached(chain.back(), coverage->WorldspaceFormId(), tile);
+        std::shared_ptr<NativeLodBorder> border;
+        REQUIRE(registry.HasDrawCandidates());
+        CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+        REQUIRE(border);
+        CHECK(border->tile == tile);
+        const auto point = [&](float x, float y) {
+            return std::array<float, 3>{(x - tile.cellX) * cell / tile.level, (y - tile.cellY) * cell / tile.level, 0};
+        };
+        // The fort extends across cell 32 into 33. The cliff shares no indices
+        // with it and is covered. A tree card is wholly beyond the cliff.
+        const std::array vertices{
+            point(26, 31.83f), point(26, 33.3f), point(27, 32), point(27, 33.3f),
+            point(26, 34), point(27, 34.8f), point(26, 34.7f),
+            point(27, 33.2f), point(27, 33.3f), point(27.1f, 33.3f)};
+        std::array<std::uint16_t, 12> indices{0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        CHECK(FilterNativeLodBorder(*border, std::as_bytes(std::span(vertices)), sizeof(vertices[0]), indices) == 3);
+        CHECK(indices == std::array<std::uint16_t, 12>{0, 1, 2, 1, 2, 3, 0, 0, 0, 7, 8, 9});
+
+        // A bridge connecting two otherwise separate components must suppress
+        // the entire connected surface, including triangles fully on one side.
+        std::array<std::uint16_t, 9> bridge{0, 1, 2, 4, 5, 6, 1, 2, 4};
+        CHECK(FilterNativeLodBorder(*border, std::as_bytes(std::span(vertices)), sizeof(vertices[0]), bridge) == 0);
+        registry.OnBlockDetached(chain.back());
+        CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+        CHECK_FALSE(border);
+        CHECK_FALSE(registry.HasDrawCandidates());
+    }
+}
+
+TEST_CASE("Mixed border ownership needs a matching attached root and never opens interior holes",
+          "[native-lod-coverage][border]") {
+    NativeLodTileRegistry registry;
+    auto cov = std::make_shared<NativeLodTileCoverage>(kBrumaWorldId, "BSHeartland");
+    cov->MarkCell(-8, -7);
+    cov->MarkCell(0, 0);
+    cov->MarkCell(10, 10);
+    cov->Finalize();
+    const std::array<std::uintptr_t, 2> chain{1, 2};
+    std::shared_ptr<NativeLodBorder> border;
+    registry.OnBlockAttached(1, kBrumaWorldId, NativeLodTileFootprint{4, -8, -8});
+    registry.OnBlockAttached(2, kBrumaWorldId, NativeLodTileFootprint{4, 0, 0});
+    CHECK(registry.SetCoverage(cov, false).bordersForWorld == 1);
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+    CHECK_FALSE(border); // Higher, interior root takes precedence.
+    registry.OnBlockDetached(2);
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+    REQUIRE(border);
+    const auto first = border;
+    CHECK_FALSE(registry.SetCoverage(cov, false).changed);
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+    CHECK(border == first);
+    registry.SetCoverage(cov, true);
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+    CHECK_FALSE(border);
+    registry.SetCoverage(cov, false);
+    registry.OnBlockAttached(1, kTamrielWorldId, NativeLodTileFootprint{4, -8, -8});
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, {}, false, &border));
+    CHECK_FALSE(border);
+    registry.OnBlockDetached(1);
+    const std::array<std::string_view, 1> name{"BSHeartland.4.-8.-8.bto"};
+    CHECK_FALSE(registry.ShouldPreserveAncestors(chain, name, true, &border));
+    CHECK_FALSE(border);
+}
+
+TEST_CASE("Border culling rejects corrupt geometry and components straddling different sides",
+          "[native-lod-coverage][border]") {
+    const NativeLodBorder border{{4, -4, -4}, {-8192, -8192, 4096, 4096}, {}};
+    // Both points west of the edge and points south of it. A single triangle
+    // spans the corner, with no vertex inside the cooked rectangle.
+    float vertices[][3]{{0, 4096, 0}, {4096, 0, 0}, {4096, 2047, 0}};
+    auto retained = [&](std::array<std::uint16_t, 3> indices) {
+        return FilterNativeLodBorder(border, std::as_bytes(std::span(vertices)), sizeof(vertices[0]), indices);
+    };
+    CHECK(retained({0, 1, 2}) == 0);
+    vertices[0][1] = 10;
+    CHECK(retained({0, 1, 2}) == 1);
+    CHECK(retained({0, 1, 3}) == 0);
+    vertices[0][1] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(retained({0, 1, 2}) == 0);
+}
+
+TEST_CASE("Native border index buffer preserves segment offsets and the original WARP geometry",
+          "[native-lod-coverage][border][warp]") {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    snan::test::MakeDevice(device, ctx, 0);
+    const NativeLodBorder border{{4, 24, 32}, {16 * 4096., 33.5091 * 4096., 48 * 4096., 64 * 4096.}, {}};
+    const float vertices[][3]{{1, 2000, 0}, {2, 2000, 0}, {3, 2100, 0},
+                               {1, 10, 0}, {2, 10, 0}, {3, 100, 0}};
+    const std::array<std::uint16_t, 6> indices{0, 1, 2, 3, 4, 5};
+    auto makeBuffer = [&](UINT bind, UINT bytes, const void* data) {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = bytes;
+        desc.BindFlags = bind;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        D3D11_SUBRESOURCE_DATA init{data, 0, 0};
+        ComPtr<ID3D11Buffer> result;
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &init, &result)));
+        return result;
+    };
+    const auto vb = makeBuffer(D3D11_BIND_VERTEX_BUFFER, sizeof(vertices), vertices);
+    const auto ib = makeBuffer(D3D11_BIND_INDEX_BUFFER, sizeof(indices), indices.data());
+    D3D11_BUFFER_DESC desc{};
+    desc.ByteWidth = sizeof(indices);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Buffer> staging;
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, nullptr, &staging)));
+    auto read = [&](ID3D11Buffer* src) {
+        ctx->CopyResource(staging.Get(), src);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        std::array<std::uint16_t, 6> result;
+        std::memcpy(result.data(), mapped.pData, sizeof(result));
+        ctx->Unmap(staging.Get(), 0);
+        return result;
+    };
+    NativeLodBorderCache cache;
+    auto resolve = [&](unsigned frame) {
+        return cache.Resolve(border, device.Get(), ctx.Get(), frame, vb.Get(), ib.Get(), 12, 6, 2);
+    };
+    CHECK_FALSE(resolve(1));
+    CHECK(read(ib.Get()) == indices); // Also completes the pending staging copy.
+    CHECK_FALSE(resolve(1)); // Don't change between passes in a frame.
+    auto* filtered = resolve(2);
+    REQUIRE(filtered);
+    CHECK(read(filtered) == std::array<std::uint16_t, 6>{0, 0, 0, 3, 4, 5});
+    CHECK(resolve(2) == filtered);
+    CHECK(resolve(3) == filtered);
+    CHECK(read(ib.Get()) == indices);
+    CHECK_FALSE(cache.Resolve(border, device.Get(), ctx.Get(), 4, vb.Get(), ib.Get(), 16, 6, 2));
 }

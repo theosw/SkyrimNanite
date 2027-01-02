@@ -56,9 +56,14 @@ struct Options {
     bool distantFx{true};
     float snowStrength{1.f}, canopyFadeDistance{};
     bool shadowOverlap{}, staticLights{}, surfaceMasks{}, compactWorkBuffers{}, doubleTriangleCapacity{};
-    bool softwareRaster{}, forceSm5{}, swMasked{}, gpuBvh{}, compactPool{}, unifiedVis{}, streamedMaterials{}, dumpPng{};
+    bool softwareRaster{}, forceSm5{}, swMasked{}, gpuBvh{}, compactPool{}, bitstreamCompression{}, snanV2{}, compressedVramPool{}, unifiedVis{}, streamedMaterials{}, dumpPng{};
+    UINT gpuBvhMinClusters{64u};
+    UINT decodedCacheMB{32};
+    bool clearNativeDepth{}, printFrameTimes{};
     bool shadowBench{}, naniteShadowLod{}, naniteShadowSwRaster{}, naniteVsmPageCache{}, multiViewCull{};
     float shadowErrorTexels{1.f}, swShadowMaxPx{12.f};
+    float treeWind{0.f};
+    float treeSwayDisableDistance{0.f};
     UINT matPoolMB{256}, matBudgetMB{4};
     bool warp{};
     bool terrain{}, nativeDetail{}, wideDetail{}, predictiveStreaming{}, distantSunShadows{}, groundShadows{}, landSurface{};
@@ -84,7 +89,7 @@ struct Options {
 
 Options Parse(int argc, wchar_t** argv) {
     Options o;
-    bool warmupSet{}, framesSet{}, streamLimit{}, matLimitSet{};
+    bool warmupSet{}, framesSet{}, streamLimit{}, matLimitSet{}, decodedCacheSet{};
     for (int i = 1; i < argc; ++i) {
         const std::wstring a = argv[i];
         auto value = [&]() {
@@ -181,7 +186,29 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a == L"--force-sm5") o.forceSm5 = true;
         else if (a == L"--sw-masked") o.softwareRaster = o.swMasked = true;
         else if (a == L"--gpu-bvh") o.gpuBvh = true;
+        else if (a == L"--gpu-bvh-min-clusters") {
+            const auto arg = value();
+            std::size_t end{};
+            const auto n = std::stoul(arg, &end);
+            if (n > 4096u || end != arg.size() || std::to_wstring(n) != arg)
+                throw std::runtime_error("--gpu-bvh-min-clusters must be in 0..4096");
+            o.gpuBvhMinClusters = n;
+        }
         else if (a == L"--compact-pool") o.compactPool = true;
+        else if (a == L"--bitstream-compression") o.bitstreamCompression = true;
+        else if (a == L"--snan-v2") o.snanV2 = true;
+        else if (a == L"--compressed-vram-pool") o.compressedVramPool = true;
+        else if (a == L"--decoded-cache-mb") {
+            decodedCacheSet = true;
+            const auto arg = value();
+            std::size_t end{};
+            const auto n = std::stoul(arg, &end);
+            if (n < 8u || n > 256u || end != arg.size() || std::to_wstring(n) != arg)
+                throw std::runtime_error("--decoded-cache-mb must be an integer in 8..256");
+            o.decodedCacheMB = n;
+        }
+        else if (a == L"--clear-native-depth") o.clearNativeDepth = true;
+        else if (a == L"--print-frame-times") o.printFrameTimes = true;
         else if (a == L"--unified-vis") o.unifiedVis = true;
         else if (a == L"--streamed-materials") o.streamedMaterials = true;
         else if (a == L"--dump-png") o.dumpPng = true;
@@ -203,6 +230,20 @@ Options Parse(int argc, wchar_t** argv) {
             o.shadowErrorTexels = std::stof(text, &n);
             if (n != text.size() || !std::isfinite(o.shadowErrorTexels) || o.shadowErrorTexels < 0.25f || o.shadowErrorTexels > 8.f)
                 throw std::runtime_error("--shadow-error-texels must be in [0.25, 8.0]");
+        }
+        else if (a == L"--tree-wind") {
+            const auto text = value();
+            std::size_t n{};
+            o.treeWind = std::stof(text, &n);
+            if (n != text.size() || !std::isfinite(o.treeWind) || o.treeWind < 0.f || o.treeWind > 200.f)
+                throw std::runtime_error("--tree-wind must be in [0.0, 200.0]");
+        }
+        else if (a == L"--tree-sway-disable-distance") {
+            const auto text = value();
+            std::size_t n{};
+            o.treeSwayDisableDistance = std::stof(text, &n);
+            if (n != text.size() || !std::isfinite(o.treeSwayDisableDistance) || o.treeSwayDisableDistance < 0.f || o.treeSwayDisableDistance > 200000.f)
+                throw std::runtime_error("--tree-sway-disable-distance must be in [0.0, 200000.0]");
         }
         else if (a == L"--mat-pool-mb" || a == L"--mat-budget-mb") {
             matLimitSet = true;
@@ -322,6 +363,8 @@ Options Parse(int argc, wchar_t** argv) {
         throw std::runtime_error("--force-sm5 requires --software-raster or --sw-masked");
     if (matLimitSet && !o.streamedMaterials)
         throw std::runtime_error("--mat-pool-mb and --mat-budget-mb require --streamed-materials");
+    if (decodedCacheSet && !o.compressedVramPool)
+        throw std::runtime_error("--decoded-cache-mb requires --compressed-vram-pool");
     if (o.activeForm) {
         if (o.views.size() != 1 || !o.scene || o.motionFrames || o.turnFrames || o.preColor || o.preNormal ||
             o.ignoreParents || o.spotParents || o.legacyParentFlags || o.questBit || !o.hideForms.empty() ||
@@ -387,7 +430,7 @@ Options Parse(int argc, wchar_t** argv) {
     if (o.cache.empty() || o.views.empty() || o.frames < 1 || o.frames > 100000 || o.warmup > 10000 || o.opaqueDetail > 2)
         throw std::runtime_error("Usage: snan_replay --cache <world cache> [--frames N] [--warmup N] [--out <dir>] "
                                  "[--no-scene] [--no-fx] [--no-grass] [--no-grass-lod] [--no-grass-stats] [--terrain-shadows] [--native-detail] [--distant-sun-shadows] [--shadow-overlap] [--static-lights] [--surface-masks] [--compact-work-buffers] [--land-surface] [--no-snow] [--no-normals] [--no-copies] "
-                                 "[--snow-strength N] [--tree-canopy-fade-distance N] [--screen-shadow N] [--screen-occlusion N] "
+                                 "[--snow-strength N] [--tree-canopy-fade-distance N] [--tree-wind N] [--tree-sway-disable-distance N] [--screen-shadow N] [--screen-occlusion N] "
                                  "[--reuse] [--motion-frames N [--capture-at I ...]] "
                                  "[--all-parents | --quest-stage dead|alive|sapling|growth2|growth3|growth4] [--legacy-parent-flags] "
                                  "[--wide-detail] [--native-grass-limit N] [--grass-brightness N] [--static | --pool-mb N --stream-mb N --predictive-streaming "
@@ -396,7 +439,7 @@ Options Parse(int argc, wchar_t** argv) {
                                  "[--hide-form XXXXXXXX] [--active-cell-static-nanite XXXXXXXX] [--probe-post-z] [--lod-water-height Z] "
                                  "[--warp] [--double-triangle-capacity] [--opaque-detail 0|1|2] [--error-px N] [--no-cone] [--still adaptive|finest | --photo] "
                                  "[--source-mo2 DIR --source-profile NAME [--source-mib N] [--source-all-mips]] "
-                                 "[--software-raster] [--force-sm5] [--sw-masked] [--gpu-bvh] [--compact-pool] [--unified-vis] "
+                                 "[--software-raster] [--force-sm5] [--sw-masked] [--gpu-bvh [--gpu-bvh-min-clusters N]] [--compact-pool] [--bitstream-compression] [--snan-v2] [--compressed-vram-pool [--decoded-cache-mb N]] [--unified-vis] "
                                  "[--streamed-materials [--mat-pool-mb N] [--mat-budget-mb N]] [--dump-png] "
                                  "[--finer-needles] [--spot-parents] <view.snview> ...");
     return o;
@@ -574,6 +617,8 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& vi
     load.diskBackedGeometry = !opt.full;
     load.requireParentCoverage = opt.photo || opt.spotParents || opt.still != Options::Still::Off;
     load.replayLegacyParentFlags = opt.legacyParentFlags;
+    load.preferSnanV2 = opt.snanV2;
+    load.keepSnanV2Compressed = opt.compressedVramPool;
     Scene scene;
     pipeline::SnanTextureAtlas atlas;
     std::string err;
@@ -995,6 +1040,7 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
             di.worldRow0 = {M._11, M._21, M._31, M._41};
             di.worldRow1 = {M._12, M._22, M._32, M._42};
             di.worldRow2 = {M._13, M._23, M._33, M._43};
+            di.flags = inst->treePlacement ? kShadowFlagTreeSway : 0u;
             di.maxScale = 0.0f; // derived
             dagInstances.push_back(di);
             totalLod0Tris += dagAssetLeafTris[it->second];
@@ -1159,7 +1205,7 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
     Require(SUCCEEDED(dev->CreateDepthStencilView(atlasTex.Get(), &adsv, &atlasDsv)), "Cannot create shadow atlas DSV");
 
     constexpr std::array<float, 4> kCascadeWidths{1024.0f, 3072.0f, 8192.0f, 20480.0f};
-    auto makeCascadeDesc = [&](std::uint32_t ci, XMFLOAT3 cam, XMFLOAT3 towardSun) {
+    auto makeCascadeDesc = [&](std::uint32_t ci, XMFLOAT3 cam, XMFLOAT3 towardSun, float animTime) {
         // Light travels opposite towardSun.
         const XMVECTOR lightDir = XMVector3Normalize(XMVectorSet(-towardSun.x, -towardSun.y, -towardSun.z, 0.0f));
         const XMVECTOR up = std::abs(towardSun.z) > 0.98f ? XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f)
@@ -1201,6 +1247,10 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
         d.enableSwRaster = opt.naniteShadowSwRaster;
         d.swMaxClusterExtentPx = opt.swShadowMaxPx;
         d.enableVsmPageCache = opt.naniteVsmPageCache;
+        d.treeWind = opt.treeWind > 0.0f ? XMFLOAT4{1.0f, 0.0f, opt.treeWind, animTime} : XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f};
+        d.wpoCameraPos = cam;
+        d.hasWpoCameraPos = true;
+        d.treeSwayDisableDistance = opt.treeSwayDisableDistance;
         return d;
     };
 
@@ -1212,18 +1262,19 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
         for (UINT i = 0; i < warmup + samples; ++i) {
             const XMFLOAT3 cam = panCam ? XMFLOAT3{baseCam.x + float(i) * 32.0f, baseCam.y, baseCam.z} : baseCam;
             const XMFLOAT3 sun = rotateSun ? rotateSunAzimuth(baseSun, float(i) * 0.006f) : baseSun;
+            const float animTime = float(i) * (1.0f / 60.0f);
             ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
             std::array<ShadowCascadeStats, 4> mvSt{};
             ShadowCascadeStats st3{};
             if (opt.multiViewCull) {
                 std::array<ShadowCascadeDesc, 4> descs{};
                 for (std::uint32_t ci = 0; ci < 4u; ++ci)
-                    descs[ci] = makeCascadeDesc(ci, cam, sun);
+                    descs[ci] = makeCascadeDesc(ci, cam, sun, animTime);
                 Require(batcher.RenderCascadesMultiView(descs, mvSt),
                         "ShadowCascadeBatcher::RenderCascadesMultiView failed");
             } else {
                 for (std::uint32_t ci = 0; ci < 4u; ++ci) {
-                    const auto desc = makeCascadeDesc(ci, cam, sun);
+                    const auto desc = makeCascadeDesc(ci, cam, sun, animTime);
                     // Submit cascades 0..3 back-to-back without inter-cascade GPU stalls; sync once on cascade 3.
                     Require(batcher.RenderCascade(desc, ci == 3u ? &st3 : nullptr), "ShadowCascadeBatcher::RenderCascade failed");
                 }
@@ -1253,16 +1304,17 @@ void RunShadowBench(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Opti
         const UINT pipeStep = warmup + samples;
         const XMFLOAT3 pipeCam = panCam ? XMFLOAT3{baseCam.x + float(pipeStep) * 32.0f, baseCam.y, baseCam.z} : baseCam;
         const XMFLOAT3 pipeSun = rotateSun ? rotateSunAzimuth(baseSun, float(pipeStep) * 0.006f) : baseSun;
+        const float pipeTime = float(pipeStep) * (1.0f / 60.0f);
         ctx->ClearDepthStencilView(atlasDsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
         ctx->Begin(pipeQ.Get());
         if (opt.multiViewCull) {
             std::array<ShadowCascadeDesc, 4> descs{};
             for (std::uint32_t ci = 0; ci < 4u; ++ci)
-                descs[ci] = makeCascadeDesc(ci, pipeCam, pipeSun);
+                descs[ci] = makeCascadeDesc(ci, pipeCam, pipeSun, pipeTime);
             Require(batcher.RenderCascadesMultiView(descs), "ShadowCascadeBatcher MV pipe pass failed");
         } else {
             for (std::uint32_t ci = 0; ci < 4u; ++ci) {
-                const auto desc = makeCascadeDesc(ci, pipeCam, pipeSun);
+                const auto desc = makeCascadeDesc(ci, pipeCam, pipeSun, pipeTime);
                 Require(batcher.RenderCascade(desc, nullptr), "ShadowCascadeBatcher pipe pass failed");
             }
         }
@@ -1425,8 +1477,13 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     p.forceSm5Raster = opt.forceSm5;
     p.softwareRasterMasked = opt.swMasked;
     p.unifiedVisBuffer = opt.unifiedVis;
+    if (opt.treeWind > 0.f) {
+        p.treeWind = {1.f, 0.f, opt.treeWind, p.animationTimeSeconds};
+    }
+    p.treeSwayDisableDistance = opt.treeSwayDisableDistance;
     p.streamedMaterials = opt.streamedMaterials;
     p.gpuBvhCull = opt.gpuBvh;
+    p.gpuBvhMinClusters = opt.gpuBvhMinClusters;
     std::printf("GEOMETRY full=%u thresholdPx=%.3f cone=%u\n", opt.photo, p.errorThresholdPx,
                 p.enableBackfaceCone && !opt.photo);
     if (opt.photo) {
@@ -1467,7 +1524,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
         if (index % 30 == 0) peakLocal = std::max(peakLocal, r.QueryProcessVideoMemoryBytes());
     };
     auto prepare = [&](bool synthetic = false) {
-        synthetic |= opt.activeForm != 0; // The input depth already contains the native shape.
+        synthetic |= opt.activeForm != 0 || opt.clearNativeDepth; // The input depth already contains the native shape.
         // The captured DSV/color only match the recorded rays. In synthetic
         // directions draw the distant scene alone against the host's sky value.
         if (synthetic) {
@@ -1583,6 +1640,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     }
     for (UINT i = 0; i < opt.warmup; ++i) {
         advance(i);
+        if (opt.treeWind > 0.f) p.treeWind.w = p.animationTimeSeconds + float(i) * (1.f / 60.f);
         prepare();
         Require(r.RenderIntoExternalTargets(p), "Warmup render failed");
         observe(i);
@@ -1719,6 +1777,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     for (UINT i = 0; i < opt.frames; ++i) {
         const auto index = r.NextFrameIndex();
         advance(opt.warmup + i);
+        if (opt.treeWind > 0.f) p.treeWind.w = p.animationTimeSeconds + float(opt.warmup + i) * (1.f / 60.f);
         if (opt.turnFrames) StartTurnFrame(p, f.params, 0.f);
         prepare();
         const auto now = std::chrono::steady_clock::now();
@@ -1796,13 +1855,26 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
                 Median(draw), Median(hiz), Median(grass), Median(submit), st.VisibleTriangles(), st.VisibleInstances(),
                 g.Visible(), g.HiZCulled(), g.Chunks(), g.ActiveCellCulled(), r.IndirectDrawCallsLastFrame(),
                 Median(geometry), Median(composite), g.valid, opt.frames - total.size(), disjointFrames);
+    const std::vector<double> rawTotal = total;
     std::sort(total.begin(), total.end());
     const auto rank = [&](std::size_t percent) { return total[(percent * total.size() - 1) / 100]; };
     std::printf("TIMINGS file=%s p95=%.4f p99=%.4f max=%.4f under1=%zu screenShadow=%.3f screenOcclusion=%.3f\n",
                 file.filename().string().c_str(), rank(95), rank(99), total.back(),
                 static_cast<std::size_t>(std::lower_bound(total.begin(), total.end(), 1.) - total.begin()),
                 p.screenShadow, p.screenOcclusion);
+    if (opt.printFrameTimes) {
+        std::printf("FRAME_TIMES file=%s n=%zu samples=", file.filename().string().c_str(), rawTotal.size());
+        for (std::size_t fi = 0; fi < rawTotal.size(); ++fi) {
+            std::printf("%s%.4f", fi ? "," : "", rawTotal[fi]);
+        }
+        std::printf("\n");
+    }
+    if (r.UsingCompressedVramPool()) {
+        r.FlushDecodedCacheStatsForTests();
+    }
     const auto& stream = r.StreamingStats();
+    const auto memUse = r.MeasureVideoMemory();
+    const auto vramBudget = r.QueryVideoMemory();
     peakLocal = std::max(peakLocal, r.QueryProcessVideoMemoryBytes());
     std::printf("STREAM file=%s disk=%d poolMiB=%.2f peakPoolMiB=%.3f pinnedMiB=%.3f peakLocalMiB=%.2f "
                 "streamed=%llu evicted=%llu pending=%u peakPending=%u reads=%llu readErrors=%llu "
@@ -1812,10 +1884,77 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
                 stream.totalEvicted - before.totalEvicted, stream.pendingRequests, queuePeak,
                 stream.diskReadsTotal - before.diskReadsTotal, stream.diskReadErrors,
                 stream.feedbackDropped - before.feedbackDropped, stallPeak, uploadPeak, st.OverflowFlags());
-    std::printf("PARITY file=%s sw=%d swMasked=%d nvapi=%d unified=%d streamMat=%d bvh=%d compactPool=%d\n",
+    std::printf("VRAM_USE file=%s geomMiB=%.2f sceneMiB=%.2f workMiB=%.2f targetsMiB=%.2f totalMiB=%.2f dxgiUsageMiB=%.2f dxgiBudgetMiB=%.2f\n",
+                file.filename().string().c_str(),
+                memUse.geometry / 1048576., memUse.scene / 1048576., memUse.work / 1048576.,
+                memUse.targets / 1048576., memUse.Total() / 1048576.,
+                vramBudget.usage / 1048576., vramBudget.budget / 1048576.);
+    std::printf("PARITY file=%s sw=%d swMasked=%d nvapi=%d unified=%d streamMat=%d bvh=%d bvhMin=%u compactPool=%d bitstream=%d compressedVram=%d\n",
                 file.filename().string().c_str(), opt.softwareRaster, r.UsingMaskedSoftwareRaster(),
                 r.UsingNvapiRaster(), r.UsingUnifiedVisBuffer(), r.UsingStreamedMaterials(),
-                r.RanGpuBvhLastFrame(), r.UsingCompactStreamingPool());
+                r.RanGpuBvhLastFrame(), r.GpuBvhMinClusters(), r.UsingCompactStreamingPool(), r.UsingBitstreamCompression(),
+                r.UsingCompressedVramPool());
+    if (opt.compressedVramPool && !r.UsingCompressedVramPool()) {
+        const std::string& reason = r.CompressedVramPoolFallbackReason();
+        std::printf("[CompressedVramPool] requested=1 active=0 fallback=uncompressed (reason=%s)\n",
+                    !reason.empty() ? reason.c_str() : "inactive");
+    }
+    if (stream.compressedVramPool) {
+        const std::uint64_t totalLookups = stream.decodedCacheHits + stream.decodedCacheMisses;
+        const double hitRate = totalLookups ? (100.0 * double(stream.decodedCacheHits) / double(totalLookups)) : 0.0;
+        std::printf("COMPRESSED_VRAM file=%s active=1 pinnedVramMiB=%.3f poolVramMiB=%.3f decodedCacheMiB=%.3f "
+                    "slots=%u/%u hits=%llu misses=%llu hitRate=%.2f%% evictions=%llu overflows=%llu "
+                    "decodeGpuMsLast=%.4f decodeGpuMsPeak=%.4f dxgiUsageMiB=%.2f measuredGeomMiB=%.2f measuredTotalMiB=%.2f\n",
+                    file.filename().string().c_str(),
+                    stream.compressedPinnedVramMB, stream.compressedPoolVramMB, stream.decodedCacheVramMB,
+                    stream.decodedCacheSlotsUsed, stream.decodedCacheSlotsTotal,
+                    static_cast<unsigned long long>(stream.decodedCacheHits),
+                    static_cast<unsigned long long>(stream.decodedCacheMisses),
+                    hitRate,
+                    static_cast<unsigned long long>(stream.decodedCacheEvictions),
+                    static_cast<unsigned long long>(stream.decodedCacheOverflows),
+                    stream.decodedCacheDecodeGpuMsLastFrame, stream.decodedCacheDecodeGpuMsPeak,
+                    vramBudget.usage / 1048576., memUse.geometry / 1048576., memUse.Total() / 1048576.);
+    }
+    if (opt.bitstreamCompression && !r.UsingBitstreamCompression()) {
+        const std::string& reason = r.BitstreamFallbackReason();
+        std::printf("[BitstreamCompression] requested=1 active=0 fallback=uncompressed (reason=%s)\n",
+                    !reason.empty() ? reason.c_str() : (opt.full ? "static-upload" : "inactive"));
+    }
+    if (stream.bitstreamCompression) {
+        const double pcieRatio = stream.bitstreamCompressedUploadBytes
+            ? double(stream.bitstreamUncompressedUploadBytes) / double(stream.bitstreamCompressedUploadBytes) : 0.0;
+        const std::uint64_t viewCompBytes = stream.bitstreamCompressedUploadBytes >= before.bitstreamCompressedUploadBytes
+            ? (stream.bitstreamCompressedUploadBytes - before.bitstreamCompressedUploadBytes) : 0ull;
+        const std::uint64_t viewRawBytes = stream.bitstreamUncompressedUploadBytes >= before.bitstreamUncompressedUploadBytes
+            ? (stream.bitstreamUncompressedUploadBytes - before.bitstreamUncompressedUploadBytes) : 0ull;
+        const double viewRatio = viewCompBytes ? double(viewRawBytes) / double(viewCompBytes) : 0.0;
+        const std::uint64_t viewClusters = stream.bitstreamTranscodedClusters >= before.bitstreamTranscodedClusters
+            ? (stream.bitstreamTranscodedClusters - before.bitstreamTranscodedClusters) : 0ull;
+        const double viewGpuMs = stream.bitstreamTranscodeGpuMsTotal >= before.bitstreamTranscodeGpuMsTotal
+            ? (stream.bitstreamTranscodeGpuMsTotal - before.bitstreamTranscodeGpuMsTotal) : 0.0;
+        std::printf("BITSTREAM file=%s active=1 compUploadMiB=%.3f rawUploadMiB=%.3f pcieRatio=%.3f "
+                    "clusters=%llu tris=%llu fallback=%llu encodeErrors=%llu transcodeGpuMsTotal=%.4f "
+                    "transcodeGpuMsLast=%.4f transcodeGpuMsPeak=%.4f transcodeDropped=%llu "
+                    "viewCompMiB=%.3f viewRawMiB=%.3f viewRatio=%.3f viewClusters=%llu viewGpuMs=%.4f\n",
+                    file.filename().string().c_str(),
+                    stream.bitstreamCompressedUploadBytes / 1048576.,
+                    stream.bitstreamUncompressedUploadBytes / 1048576.,
+                    pcieRatio,
+                    static_cast<unsigned long long>(stream.bitstreamTranscodedClusters),
+                    static_cast<unsigned long long>(stream.bitstreamTranscodedTriangles),
+                    static_cast<unsigned long long>(stream.bitstreamFallbackClusters),
+                    static_cast<unsigned long long>(stream.bitstreamEncodeErrors),
+                    stream.bitstreamTranscodeGpuMsTotal,
+                    stream.bitstreamTranscodeGpuMsLastFrame,
+                    stream.bitstreamTranscodeGpuMsPeak,
+                    static_cast<unsigned long long>(stream.bitstreamTranscodeDroppedSamples),
+                    viewCompBytes / 1048576.,
+                    viewRawBytes / 1048576.,
+                    viewRatio,
+                    static_cast<unsigned long long>(viewClusters),
+                    viewGpuMs);
+    }
     if (r.RanGpuBvhLastFrame()) {
         const auto bs = r.ReadbackBvhCullStats();
         std::printf("BVH file=%s roots=%u nodes=%u prunedErr=%u prunedFrust=%u leaves=%u cands=%u\n",
@@ -1991,7 +2130,11 @@ int wmain(int argc, wchar_t** argv) try {
             cfg.rebuildFinalHiZ = opt.rebuildHiZ;
             cfg.reuseGrass = opt.reuse;
             cfg.gpuBvhCull = opt.gpuBvh;
+            cfg.gpuBvhMinClusters = opt.gpuBvhMinClusters;
             cfg.compactStreamingPool = opt.compactPool;
+            cfg.naniteBitstreamCompression = opt.bitstreamCompression;
+            cfg.compressedVramPool = opt.compressedVramPool;
+            cfg.decodedCacheMB = opt.decodedCacheMB;
             cfg.unifiedVisBuffer = opt.unifiedVis;
             cfg.streamedMaterials = opt.streamedMaterials;
             cfg.materialStreamPoolMB = opt.matPoolMB;

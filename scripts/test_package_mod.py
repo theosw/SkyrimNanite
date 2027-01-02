@@ -7,6 +7,7 @@ import unittest
 from zipfile import ZipFile
 
 import package_mod
+import package_preview
 
 
 class PackageModTests(unittest.TestCase):
@@ -32,22 +33,27 @@ class PackageModTests(unittest.TestCase):
 
     def test_layout(self):
         with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
-            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.4.5.zip")
+            self.assertEqual(Path(archive.filename).name, "SkyrimNanite-0.5.0.zip")
             names = archive.namelist()
             ini = archive.read("SKSE/Plugins/SkyrimNanite.ini").decode()
             for option in ("SoftwareRaster", "SoftwareRasterMasked", "UnifiedVisBuffer", "GpuBvhCull",
-                           "CompactStreamingPool", "StreamedMaterials", "LandSurface", "ActiveCellWhitelist",
+                           "CompactStreamingPool", "NaniteBitstreamCompression", "SnanV2Format", "CompressedVramPool",
+                           "StreamedMaterials", "LandSurface", "ActiveCellWhitelist",
+                           "ActiveCellEarlySuppress", "ActiveCellNearShadows",
                            "ActiveCellWhitelistAllowTwoSided", "ActiveCellWhitelistCensus",
                            "EnableShadowCascadeBatching", "EnablePointSpotShadowBatching",
                            "ShadowBatchIncludeAlphaTest", "NaniteShadowLod", "NaniteShadowSwRaster",
                            "NaniteVsmPageCache", "MultiViewCull", "TightCityExteriorFootprint"):
                 settings = [line for line in ini.splitlines() if line.startswith(option + "=")]
                 self.assertEqual(settings, [option + "=false"])
+            self.assertIn("DecodedCacheMB=32", ini.splitlines())
             self.assertIn("ActiveCellStaticNanite=false", ini.splitlines())
+            self.assertIn("GpuBvhMinClusters=64", ini.splitlines())
             self.assertIn("VirtualTerrain=false", ini.splitlines())
             self.assertIn("PreserveTerrainLOD=true", ini.splitlines())
             self.assertIn("ShadowRangeHandoff=false", ini.splitlines())
             self.assertIn("TreeSway=true", ini.splitlines())
+            self.assertIn("TreeSwayDisableDistance=0", ini.splitlines())
             self.assertIn("CSSnowCover=true", ini.splitlines())
             self.assertIn("TreeBrightness=1.0", ini.splitlines())
             self.assertIn("TreeSaturation=1.0", ini.splitlines())
@@ -68,7 +74,8 @@ class PackageModTests(unittest.TestCase):
                      "SkyrimNanite/Shaders/NaniteDraw.hlsl", "SkyrimNanite/Shaders/CommunityLighting.hlsl",
                      "SkyrimNanite/Shaders/NaniteShadowMultiViewCS.hlsl",
                      "SkyrimNanite/Shaders/VirtualTerrain.hlsl", "SkyrimNanite/Shaders/VirtualTerrainMaterial.hlsli",
-                     "SkyrimNanite/Shaders/NativeSurface.hlsli", "SkyrimNanite/Licenses/THIRD_PARTY.md",
+                     "SkyrimNanite/Shaders/NativeSurface.hlsli", "SkyrimNanite/Shaders/NaniteDecodedCacheCS.hlsl",
+                     "SkyrimNanite/Licenses/THIRD_PARTY.md", "SkyrimNanite/RUNTIME_SUPPORT.md",
                      "SkyrimNanite/LICENSE", "SkyrimNanite/SOURCE.txt"):
             self.assertIn("SKSE/Plugins/" + name, names)
         for retired in ("snan_grass_lod.exe", "snan_add_season.exe"):
@@ -76,6 +83,49 @@ class PackageModTests(unittest.TestCase):
         # No scripts, bakes or game data.
         self.assertFalse([n for n in names if n.endswith((".py", ".cmd", ".cso", ".snan", ".satl", ".ssrc",
                                                         ".svt", ".svm", ".dds"))])
+
+    def test_vr_cache_and_preview_guard(self):
+        for value in ("On", "1", "true", "YeS", "Y", "2", "-1", "+0.5", ".25", "1e-3", "0x10"):
+            with self.subTest(value=value):
+                (self.build / "CMakeCache.txt").write_text(f"SNAN_VR:BOOL={value}\n")
+                self.assertTrue(package_mod.is_vr_build(self.build))
+                with self.assertRaisesRegex(ValueError, "SNAN_VR=OFF"):
+                    package_preview.files(self.build)
+        (self.build / "CMakeCache.txt").write_text("SNAN_VR:BOOL=OFF\n")
+        self.assertFalse(package_mod.is_vr_build(self.build))
+
+    def test_zero_and_invalid_vr_values(self):
+        for value in ("0", "-0.0", "0e2", "0x0", "NO", "FALSE", "2junk", ""):
+            with self.subTest(value=value):
+                (self.build / "CMakeCache.txt").write_text(f"SNAN_VR:BOOL={value}\n")
+                self.assertFalse(package_mod.is_vr_build(self.build))
+
+    def test_universal_all_runtime_package(self):
+        (self.build / "CMakeCache.txt").write_text("SNAN_VR:BOOL=ON\n")
+        name = package_mod.NAME
+        with ZipFile(package_mod.package(self.build, self.root / "out")) as archive:
+            self.assertEqual(Path(archive.filename).name, name + ".zip")
+            names = archive.namelist()
+            folder = "SKSE/Plugins/SkyrimNanite/"
+            dlls = [n for n in names if n.lower().endswith(".dll")]
+            self.assertEqual(dlls, ["SKSE/Plugins/SkyrimNanite.dll"])
+            self.assertFalse([n for n in names if "fomod" in n.lower()])
+            note = archive.read(folder + "SOURCE.txt").decode()
+            self.assertIn(name, note)
+            self.assertIn("experimental and has not yet been validated on a VR headset", note)
+            self.assertEqual(archive.read(folder + "SKYRIM_VR.md"), (package_mod.ROOT / "docs/SKYRIM_VR.md").read_bytes())
+            self.assertEqual(archive.read(folder + "RUNTIME_SUPPORT.md"),
+                             (package_mod.ROOT / "docs/RUNTIME_SUPPORT.md").read_bytes())
+            self.assertIn(folder + "Shaders/StereoCommon.hlsli", names)
+            self.assertIn(folder + "Shaders/NaniteDecodedCacheCS.hlsl", names)
+            # Single shared desktop-default INI (stereo safety is enforced at runtime via RestrictToStereoSurfaces).
+            expected_ini = (package_mod.ROOT / "package/SKSE/Plugins/SkyrimNanite.ini").read_bytes()
+            self.assertEqual(archive.read("SKSE/Plugins/SkyrimNanite.ini"), expected_ini)
+            ini = expected_ini.decode().splitlines()
+            self.assertIn("DoubleTriangleCapacity=auto", ini)
+            self.assertIn("WorldMap=auto", ini)
+        custom = package_mod.package(self.build, self.root / "out2", name="SkyrimNanite-0.5.0-Universal-Proof")
+        self.assertEqual(custom.name, "SkyrimNanite-0.5.0-Universal-Proof.zip")
 
     def test_two_sided_canopy_snow(self):
         shaders = package_mod.ROOT / "src/viewer/Shaders"

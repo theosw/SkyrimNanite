@@ -424,10 +424,18 @@ void RasterTriangle(uint slot, uint lane, uint2 key, SnanGpuCluster c, bool twoS
 [numthreads(64, 1, 1)]
 void SwRasterCS(uint3 gid : SV_GroupID, uint thread : SV_GroupIndex)
 {
+#ifdef SW_MASKED
+    const uint localSlot = LinearGroupIndex(gid);
+    const uint count = min(WorkState.Load(WS_SW_MASKED_TOTAL), SurvivorCapacity);
+    const uint slot = SurvivorCapacity + min(localSlot, max(count, 1u) - 1u);
+    // The padded tail of a 2D dispatch still participates in the sync.
+    uint2 key = SwSurvivors[slot];
+#else
     const uint slot = LinearGroupIndex(gid);
     const uint count = min(WorkState.Load(WS_SW_TOTAL), SurvivorCapacity * 2u);
     // The padded tail of a 2D dispatch still participates in the sync.
     uint2 key = SwSurvivors[min(slot, count - 1u)];
+#endif
     const bool twoSided = (key.y & 0x80000000u) != 0;
     key.y &= NANITE_CLUSTER_INDEX_MASK;
     const SnanGpuCluster c = Clusters[key.y];
@@ -462,7 +470,7 @@ void SwRasterCS(uint3 gid : SV_GroupID, uint thread : SV_GroupIndex)
         VertWorldXY[thread] = wp.xy;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (slot >= count || (missingDiffuse && (isAlphaTest || isFoliage))) return;
+    if (localSlot >= count || (missingDiffuse && (isAlphaTest || isFoliage))) return;
     // The cluster can have twice as many triangles as vertices.
     [loop] for (uint tri = thread; tri < ClusterTriangleCount(c); tri += 64u)
         RasterTriangle(slot, tri, key, c, twoSided, isAlphaTest, isTreeLeaf,

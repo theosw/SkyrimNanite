@@ -30,6 +30,7 @@ fs::path failureLog; // The log of this run, once the settings are read.
 struct Options {
     fs::path game, ini, lists, prefs, location, tools;
     std::optional<Store> store;
+    std::optional<bool> vr;
     std::string reason;
     DWORD parent{};
     bool headless{};
@@ -48,6 +49,8 @@ Options parse(int argc, wchar_t** argv) {
         const std::wstring_view key = argv[i];
         if (key == L"--headless") { o.headless = true; continue; }
         if (key == L"--background") { o.background = true; o.headless = true; continue; }
+        if (key == L"--vr") { o.vr = true; continue; }
+        if (key == L"--desktop") { o.vr = false; continue; }
         if (++i == argc) throw std::invalid_argument("Missing value for " + Utf8(fs::path(key)));
         const fs::path value = argv[i];
         if (key == L"--store") {
@@ -97,14 +100,15 @@ struct Setup {
 Setup prepare(const Options& o) {
     Setup s;
     auto& r = s.request;
-    r.game = FindGame(o.game, o.store);
+    r.game = FindGame(o.game, o.store, o.vr);
     if (!o.lists.empty()) r.game.pluginLists = o.lists;
     if (!o.prefs.empty()) r.game.prefs = o.prefs;
     if (r.game.pluginLists.empty())
         throw std::runtime_error("Skyrim has no plugin list yet. Start the game once without SkyrimNanite.");
     r.mo2 = FindModOrganizer(r.game);
     s.id = ProfileId(r.game, r.mo2);
-    const auto settings = Settings::Load(o.ini, OwnSettings(s.id));
+    auto settings = Settings::Load(o.ini, OwnSettings(s.id));
+    if (r.game.vrOrder) settings.virtualTerrain = false;
     r.plan = MakePlan(r.game, settings);
     s.location = o.location.empty() ? ChooseLocation(settings, o.game, s.id) : o.location;
     if (s.location.empty()) throw std::runtime_error("No drive to keep the distance on. Set CachePath in SkyrimNanite_Custom.ini, next to SkyrimNanite.ini.");
@@ -394,7 +398,7 @@ public:
         const bool again = LoadRecord(setup_.request.previous).has_value();
         child(L"STATIC", again ? L"Updating the distance for your mods" : L"Building the distance for your mods", SS_NOPREFIX,
               24, 18, 532, 28, 0, large_);
-        child(L"STATIC", BuilderIntroduction(setup_.request.plan, again, setup_.request.rebuiltFor == visitReason),
+        child(L"STATIC", BuilderIntroduction(setup_.request.plan, again, setup_.request.rebuiltFor),
               SS_NOPREFIX, 24, 52, 532, 50); // Room for a third line in a wider font.
         step_ = child(L"STATIC", L"Starting", SS_NOPREFIX | SS_ENDELLIPSIS, 24, 104, 440, 20);
         percent_ = child(L"STATIC", L"", SS_RIGHT, 476, 104, 80, 20);
@@ -432,6 +436,9 @@ int run(int argc, wchar_t** argv) {
     std::error_code ec;
     fs::create_directories(UserFolder() / L"Logs", ec);
     auto setup = prepare(options);
+    // Recheck the player's choice in case it changed after startup inspected the profile.
+    // Direct, manual invocations are still allowed.
+    if (!setup.request.plan.automatic && (options.parent || options.background)) return Skipped;
     // LogPath can name another folder. A failure after this point is written there too.
     fs::create_directories(setup.request.log.parent_path(), ec);
     failureLog = setup.request.log;

@@ -348,6 +348,9 @@ TEST_CASE("Milestone 3 options default OFF in configs and shipped INI", "[stage1
     const RendererConfig cfg{};
     CHECK_FALSE(cfg.gpuBvhCull);
     CHECK_FALSE(cfg.compactStreamingPool);
+    CHECK_FALSE(cfg.naniteBitstreamCompression);
+    CHECK_FALSE(cfg.compressedVramPool);
+    CHECK(cfg.decodedCacheMB == 32u);
 
     const fs::path iniPath = fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini";
     std::ifstream in(iniPath);
@@ -355,6 +358,84 @@ TEST_CASE("Milestone 3 options default OFF in configs and shipped INI", "[stage1
     const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(content.find("GpuBvhCull=false") != std::string::npos);
     CHECK(content.find("CompactStreamingPool=false") != std::string::npos);
+    CHECK(content.find("NaniteBitstreamCompression=false") != std::string::npos);
+    CHECK(content.find("SnanV2Format=false") != std::string::npos);
+    CHECK(content.find("CompressedVramPool=false") != std::string::npos);
+    CHECK(content.find("DecodedCacheMB=32") != std::string::npos);
+}
+
+TEST_CASE("CompressedVramPool staged fallback reason survives background AdoptUpload", "[stage1][default-off][compressed-vram]")
+{
+    D3D11NaniteRenderer live;
+    RendererConfig cfg{};
+    cfg.width = 64u;
+    cfg.height = 64u;
+    cfg.compressedVramPool = true;
+    cfg.decodedCacheMB = 16u;
+    std::string err;
+    test::CheckInitialized(live.Initialize(cfg, &err), err);
+
+    auto upload = live.NewUploadTarget();
+    REQUIRE(upload != nullptr);
+    SnanAsset wall;
+    {
+        SnanMaterialRecord m;
+        m.flags = kMaterialFlagDoubleSided;
+        wall.materials.push_back(m);
+        for (int k = 0; k < 3; ++k) {
+            SnanGpuVertex v{};
+            v.pos[0] = k == 1 ? 10.f : 0.f;
+            v.pos[1] = k == 2 ? 10.f : 0.f;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, 0.f, 1.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.colorRgba8 = 0xFFFFFFFFu;
+            v.aux = 0x0000FF00u;
+            wall.vertices.push_back(v);
+        }
+        wall.packedTriangles.push_back(PackTriangle(0, 1, 2));
+        SnanGpuGroup g{};
+        g.radius = 15.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        wall.groups.push_back(g);
+        SnanGpuCluster c{};
+        c.radius = 15.f;
+        c.aabbMax[0] = c.aabbMax[1] = 10.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(3, 1);
+        c.packedMeta = PackClusterMeta(0, 0, kClusterFlagDoubleSided | kClusterFlagTerminalRoot);
+        c.packedCone = PackConeSnorm8(0, 0, 0, 127);
+        wall.clusters.push_back(c);
+        SnanSubmeshRecord sm{};
+        sm.groupCount = sm.clusterCount = sm.levelCount = 1u;
+        sm.aabbMax[0] = sm.aabbMax[1] = 10.f;
+        wall.submeshes.push_back(sm);
+        wall.aabbMax[0] = wall.aabbMax[1] = 10.f;
+        wall.boundingSphere[3] = 15.f;
+    }
+    const std::uint32_t assetIdx = upload->AddAsset(wall);
+    DirectX::XMFLOAT4X4 id{};
+    DirectX::XMStoreFloat4x4(&id, DirectX::XMMatrixIdentity());
+    upload->AddInstance(assetIdx, id);
+    REQUIRE(upload->CommitScene(&err));
+    CHECK(upload->UsingCompressedVramPool());
+    CHECK(upload->CompressedVramPoolFallbackReason().empty());
+    REQUIRE(live.AdoptUpload(*upload));
+    CHECK(live.UsingCompressedVramPool());
+    CHECK(live.CompressedVramPoolFallbackReason().empty());
+    CHECK(live.StreamingStats().compressedVramPool);
+    CHECK(live.StreamingStats().decodedCacheSlotsTotal >= 1u);
+
+    // Also verify fallback reason survives background AdoptUpload when an empty scene falls back.
+    live.ReleaseSceneBuffers();
+    auto emptyUpload = live.NewUploadTarget();
+    REQUIRE(emptyUpload != nullptr);
+    REQUIRE(emptyUpload->CommitScene(&err));
+    CHECK_FALSE(emptyUpload->UsingCompressedVramPool());
+    CHECK_FALSE(emptyUpload->CompressedVramPoolFallbackReason().empty());
+    REQUIRE(live.AdoptUpload(*emptyUpload));
+    CHECK_FALSE(live.UsingCompressedVramPool());
+    CHECK(live.CompressedVramPoolFallbackReason().find("empty scene") != std::string::npos);
 }
 
 SnanAsset MakeOccluderWall(float halfW, float halfH)
@@ -415,6 +496,7 @@ TEST_CASE("GpuBvhCull matches flat SelectLevels across 4-ary DagBuilder, 8-ary M
         RendererConfig cfg;
         cfg.width = w; cfg.height = h;
         cfg.gpuBvhCull = useBvh;
+        cfg.gpuBvhMinClusters = 0u; // Always-on BVH parity across small synthetic assets.
         if (stream) {
             cfg.geometryPoolMB = 1u;
             cfg.streamBudgetMBPerFrame = 1u;
@@ -518,7 +600,7 @@ TEST_CASE("GpuBvhCull matches flat SelectLevels across 4-ary DagBuilder, 8-ary M
         const auto fineSphere = MakeDagSphere(40.0f, 64, 96, kMaterialFlagNone, 0.7f, 0.6f, 0.5f);
         auto runPure4Ary = [&](bool useBvh) {
             D3D11NaniteRenderer r;
-            RendererConfig cfg; cfg.width = w; cfg.height = h; cfg.gpuBvhCull = useBvh;
+            RendererConfig cfg; cfg.width = w; cfg.height = h; cfg.gpuBvhCull = useBvh; cfg.gpuBvhMinClusters = 0u;
             std::string err; test::CheckInitialized(r.Initialize(cfg, &err), err);
             r.AddInstance(r.AddAsset(fineSphere), StoreM(XMMatrixTranslation(0.0f, 110.0f, 0.0f)));
             REQUIRE(r.CommitScene(&err));
@@ -556,6 +638,7 @@ TEST_CASE("GpuBvhCull matches flat SelectLevels across 4-ary DagBuilder, 8-ary M
             RendererConfig cfg;
             cfg.width = w; cfg.height = h;
             cfg.gpuBvhCull = useBvh;
+            cfg.gpuBvhMinClusters = 0u;
             cfg.geometryPoolMB = 1u;
             cfg.streamBudgetMBPerFrame = 1u;
             std::string err; test::CheckInitialized(r.Initialize(cfg, &err), err);
@@ -648,7 +731,7 @@ TEST_CASE("GpuBvhCull matches flat SelectLevels across 4-ary DagBuilder, 8-ary M
 TEST_CASE("Negative controls: malformed bvhNodes fall back safely to flat culling (M3-M5/L3) and errPrune sensitivity", "[stage1][gpu][gpu-bvh][neg-ctrl]")
 {
     auto expectFallback = [](SnanAsset bad, const char* expectedSubstr, const char* label) {
-        D3D11NaniteRenderer r; RendererConfig cfg; cfg.width = 128; cfg.height = 128; cfg.gpuBvhCull = true;
+        D3D11NaniteRenderer r; RendererConfig cfg; cfg.width = 128; cfg.height = 128; cfg.gpuBvhCull = true; cfg.gpuBvhMinClusters = 0u;
         std::string err; test::CheckInitialized(r.Initialize(cfg, &err), err);
         r.AddInstance(r.AddAsset(std::move(bad)), StoreM(XMMatrixTranslation(0, 200, 0)));
         INFO("case=" << label);
@@ -712,7 +795,7 @@ TEST_CASE("Negative controls: malformed bvhNodes fall back safely to flat cullin
     {
         auto asset = MakeMiniDag8AryAsset();
         auto runAtThresh = [&](float thresh) {
-            D3D11NaniteRenderer r; RendererConfig cfg; cfg.width = 320; cfg.height = 240; cfg.gpuBvhCull = true;
+            D3D11NaniteRenderer r; RendererConfig cfg; cfg.width = 320; cfg.height = 240; cfg.gpuBvhCull = true; cfg.gpuBvhMinClusters = 0u;
             std::string err; test::CheckInitialized(r.Initialize(cfg, &err), err);
             r.AddInstance(r.AddAsset(asset), StoreM(XMMatrixTranslation(0, 180, 0)));
             REQUIRE(r.CommitScene(&err));
@@ -849,6 +932,83 @@ TEST_CASE("CompactPoolAllocator randomized fuzz, overlap check, cap=64/cap=1, bo
     REQUIRE(alloc.Allocate(0u, hZero));
     alloc.Free(hZero);
     CHECK(alloc.Validate().empty());
+}
+
+static void CheckStereoPressure(bool dropRight)
+{
+    for (bool compact : {false, true}) {
+        for (bool stereo : {false, true}) {
+            if (dropRight && !stereo) continue;
+            CAPTURE(compact, stereo);
+            D3D11NaniteRenderer r;
+            RendererConfig cfg;
+            cfg.width = cfg.height = 256;
+            cfg.geometryPoolMB = cfg.streamBudgetMBPerFrame = 1;
+            cfg.compactStreamingPool = compact;
+            cfg.stereoFeedback = stereo;
+            std::string err;
+            test::CheckInitialized(r.Initialize(cfg, &err), err);
+            // Disjoint views exaggerate eye separation. Each fits alone, both exceed 1 MiB.
+            for (float z : {165.f, -165.f}) {
+                const auto asset = r.AddAsset(MakeMixedClusterAsset(250, 64u, 128u, 0.f));
+                r.AddInstance(asset, StoreM(XMMatrixTranslation(-60.f, 180.f, z)));
+            }
+            REQUIRE(r.CommitScene(&err));
+            REQUIRE(r.UsingCompactStreamingPool() == compact);
+            Camera cam;
+            cam.forward = {0.f, 1.f, 0.f};
+            cam.zNear = 10.f;
+            cam.zFar = 5000.f;
+            RenderSettings rs;
+            rs.enableHiZ = false;
+            rs.errorThresholdPx = 1.5f;
+            auto submit = [&](float z, bool rightEye = false, bool drop = false) {
+                cam.position = {0.f, 0.f, z};
+                r.RenderFrame(cam, rs);
+                REQUIRE(r.SetFeedbackForTests(rightEye, drop));
+                r.FlushStreamingSync();
+                REQUIRE(r.ValidateStreamingInvariants().empty());
+                return r.StreamingStats();
+            };
+            if (dropRight) {
+                submit(100.f);
+                const auto warm = submit(100.f, true);
+                REQUIRE(warm.residentGroups >= 250u);
+                const auto pressure = submit(-100.f);
+                REQUIRE(pressure.totalStreamedIn > warm.totalStreamedIn);
+                REQUIRE(pressure.totalEvicted == warm.totalEvicted);
+                const auto dropped = submit(100.f, true, true);
+                REQUIRE(dropped.feedbackDropped == pressure.feedbackDropped + 1);
+                const auto nextLeft = submit(-100.f);
+                REQUIRE(nextLeft.feedbackFrame == warm.feedbackFrame + 3);
+                REQUIRE(nextLeft.totalEvicted == warm.totalEvicted);
+                CHECK(submit(-100.f, true).totalEvicted > nextLeft.totalEvicted);
+                continue;
+            }
+            submit(100.f, true); // warm up
+            const auto left = submit(100.f);
+            REQUIRE(left.residentGroups >= 250u);
+            const auto right = submit(-100.f, true);
+            REQUIRE(right.feedbackFrame == left.feedbackFrame + 1);
+            REQUIRE(right.totalStreamedIn > left.totalStreamedIn);
+            if (stereo) {
+                CHECK(right.totalEvicted == left.totalEvicted);
+                CHECK(submit(-100.f).totalEvicted > right.totalEvicted);
+            } else {
+                CHECK(right.totalEvicted > left.totalEvicted);
+            }
+        }
+    }
+}
+
+TEST_CASE("Stereo streaming keeps left-only geometry through right-eye pool pressure", "[stage1][gpu][vr][stereo-pool]")
+{
+    CheckStereoPressure(false);
+}
+
+TEST_CASE("Dropped right-eye feedback keeps right-only groups resident under pool pressure", "[stage1][gpu][vr][stereo-pool]")
+{
+    CheckStereoPressure(true);
 }
 
 TEST_CASE("CompactStreamingPool increases resident cluster density inside tight VRAM pool and survives eviction stress", "[stage1][gpu][compact-pool]")
@@ -1028,5 +1188,366 @@ TEST_CASE("CompactStreamingPool increases resident cluster density inside tight 
         CHECK(st.totalStreamedIn > 0ull);
         CHECK(st.totalEvicted > 0ull);
         CHECK(r.ReadbackLastFrameStats().DrawnClusters() > 0u);
+    }
+}
+
+TEST_CASE("Track 8 M1: Hybrid GpuBvhMinClusters routing, >16-leaf BVH spill, bidirectional ClusterScratch overlap, and deep cold compact eviction",
+          "[stage1][gpu][gpu-bvh][compact-pool][track8-m1]")
+{
+    constexpr UINT w = 256, h = 256;
+
+    // 1. Hybrid GpuBvhMinClusters=64 routes small assets (<64 clusters) to flat GroupCullCS and large assets (>=64 clusters)
+    //    to BvhTraverseCS with 0.0 MAE / 0.0 depthDiff, and honors live runtime threshold increases.
+    {
+        const auto smallAsset = MakeMiniDag8AryAsset();                           // 20 clusters (< 64)
+        const auto largeAsset = MakeDagSphere(40.0f, 56, 72, kMaterialFlagNone);  // >= 64 clusters
+        REQUIRE(smallAsset.clusters.size() < 64u);
+        REQUIRE(largeAsset.clusters.size() >= 64u);
+
+        auto renderHybrid = [&](bool useBvh, std::uint32_t cfgMin, std::uint32_t rtMin) {
+            D3D11NaniteRenderer r;
+            RendererConfig cfg;
+            cfg.width = w; cfg.height = h;
+            cfg.gpuBvhCull = useBvh;
+            cfg.gpuBvhMinClusters = cfgMin;
+            std::string err;
+            test::CheckInitialized(r.Initialize(cfg, &err), err);
+            const auto aSmall = r.AddAsset(smallAsset);
+            const auto aLarge = r.AddAsset(largeAsset);
+            r.AddInstance(aSmall, StoreM(XMMatrixTranslation(-110.0f, 220.0f, 0.0f)));
+            r.AddInstance(aLarge, StoreM(XMMatrixTranslation(70.0f, 180.0f, 0.0f)));
+            REQUIRE(r.CommitScene(&err));
+            if (useBvh) {
+                CHECK(r.UsingGpuBvhCull());
+                CHECK(r.GpuBvhEligibleAssetCount() == (cfgMin == 0u ? 2u : 1u));
+            }
+            Camera cam;
+            cam.position = { 0.0f, 0.0f, 0.0f };
+            cam.forward = { 0.0f, 1.0f, 0.0f };
+            cam.zNear = 10.0f; cam.zFar = 5000.0f;
+            RenderSettings rs;
+            rs.reverseZ = true; rs.enableHiZ = false; rs.errorThresholdPx = 1.0f;
+            rs.gpuBvhCull = useBvh;
+            rs.gpuBvhMinClusters = rtMin;
+            r.RenderFrame(cam, rs);
+            std::vector<std::uint32_t> color;
+            std::vector<float> depth;
+            REQUIRE(r.ReadbackColorRgba8(color));
+            REQUIRE(r.ReadbackDepth(depth));
+            return std::tuple{ std::move(color), std::move(depth), r.ReadbackLastFrameStats(),
+                               r.ReadbackBvhCullStats(), r.GpuBvhMinClusters() };
+        };
+
+        auto [cFlat, dFlat, sFlat, bFlat, minFlat] = renderHybrid(false, 64u, 64u);
+        auto [cAll,  dAll,  sAll,  bAll,  minAll]  = renderHybrid(true,  0u,  0u);
+        auto [cHyb,  dHyb,  sHyb,  bHyb,  minHyb]  = renderHybrid(true,  64u, 64u);
+        auto [cLive, dLive, sLive, bLive, minLive] = renderHybrid(true,  64u, 4096u);
+        (void)bFlat; (void)minFlat;
+
+        CHECK(minAll == 0u);
+        CHECK(minHyb == 64u);
+        CHECK(minLive == 4096u);
+        CHECK(bHyb.active);
+        CHECK(bHyb.rootsEmitted > 0u);
+        CHECK(bHyb.rootsEmitted < bAll.rootsEmitted); // small asset skipped BVH root emission!
+        CHECK(bLive.rootsEmitted == 0u);              // live raise routed even large asset to flat!
+        CHECK(sHyb.DrawnClusters() == sFlat.DrawnClusters());
+        CHECK(sHyb.VisibleTriangles() == sFlat.VisibleTriangles());
+        CHECK(sLive.DrawnClusters() == sFlat.DrawnClusters());
+        CHECK(ColorMae(cFlat, cHyb) == 0.0);
+        CHECK(MaxDepthDiff(dFlat, dHyb) == 0.0f);
+        CHECK(ColorMae(cFlat, cLive) == 0.0);
+        CHECK(MaxDepthDiff(dFlat, dLive) == 0.0f);
+
+        // C1 regression test: BackgroundUpload path (NewUploadTarget -> CommitScene -> AdoptUpload -> RenderFrame)
+        // must transfer m_bvhIndirectArgs cleanly so >=64-cluster assets render bit-exact via GPU BVH.
+        {
+            D3D11NaniteRenderer liveR;
+            RendererConfig cfg;
+            cfg.width = w; cfg.height = h;
+            cfg.gpuBvhCull = true;
+            cfg.gpuBvhMinClusters = 64u;
+            std::string err;
+            test::CheckInitialized(liveR.Initialize(cfg, &err), err);
+            auto uploadR = liveR.NewUploadTarget();
+            REQUIRE(uploadR != nullptr);
+            const auto aS = uploadR->AddAsset(smallAsset);
+            const auto aL = uploadR->AddAsset(largeAsset);
+            uploadR->AddInstance(aS, StoreM(XMMatrixTranslation(-110.0f, 220.0f, 0.0f)));
+            uploadR->AddInstance(aL, StoreM(XMMatrixTranslation(70.0f, 180.0f, 0.0f)));
+            REQUIRE(uploadR->CommitScene(&err));
+            REQUIRE(liveR.AdoptUpload(*uploadR));
+            uploadR.reset(); // Destroy temporary upload renderer before rendering!
+            CHECK(liveR.UsingGpuBvhCull());
+            CHECK(liveR.GpuBvhEligibleAssetCount() == 1u);
+            CHECK(liveR.GpuBvhMinClusters() == 64u);
+
+            Camera cam;
+            cam.position = { 0.0f, 0.0f, 0.0f };
+            cam.forward = { 0.0f, 1.0f, 0.0f };
+            cam.zNear = 10.0f; cam.zFar = 5000.0f;
+            RenderSettings rs;
+            rs.reverseZ = true; rs.enableHiZ = false; rs.errorThresholdPx = 1.0f;
+            rs.gpuBvhCull = true;
+            liveR.RenderFrame(cam, rs);
+            std::vector<std::uint32_t> cAdopt;
+            std::vector<float> dAdopt;
+            REQUIRE(liveR.ReadbackColorRgba8(cAdopt));
+            REQUIRE(liveR.ReadbackDepth(dAdopt));
+            const auto sAdopt = liveR.ReadbackLastFrameStats();
+            const auto bAdopt = liveR.ReadbackBvhCullStats();
+            CHECK(bAdopt.active);
+            CHECK(bAdopt.rootsEmitted > 0u);
+            CHECK(sAdopt.OverflowFlags() == 0u);
+            CHECK(sAdopt.DrawnClusters() == sFlat.DrawnClusters());
+            CHECK(sAdopt.VisibleTriangles() == sFlat.VisibleTriangles());
+            CHECK(ColorMae(cFlat, cAdopt) == 0.0);
+            CHECK(MaxDepthDiff(dFlat, dAdopt) == 0.0f);
+        }
+    }
+
+    // 2. Single-root >16-leaf BVH spill test (Opus M6): 20 visible leaf groups under ONE BVH root
+    //    forces BvhTraverseCS's uint2 localLeaf[8] buffer to spill twice in-loop + once post-loop.
+    {
+        SnanAsset spillAsset;
+        spillAsset.flags = kAssetFlagHasTangents | kAssetFlagHasVertexColors;
+        SnanMaterialRecord mat;
+        mat.flags = kMaterialFlagDoubleSided | kMaterialFlagVertexColor;
+        mat.baseColor[0] = 0.65f; mat.baseColor[1] = 0.50f; mat.baseColor[2] = 0.80f; mat.baseColor[3] = 1.0f;
+        spillAsset.materials.push_back(mat);
+
+        constexpr int kLeaves = 20;
+        for (int i = 0; i < kLeaves; ++i) {
+            const float cx = (float(i % 5) - 2.0f) * 26.0f;
+            const float cz = (float(i / 5) - 1.5f) * 26.0f;
+            const std::uint32_t vBase = static_cast<std::uint32_t>(spillAsset.vertices.size());
+            const std::uint32_t tBase = static_cast<std::uint32_t>(spillAsset.packedTriangles.size());
+            const std::uint32_t cBase = static_cast<std::uint32_t>(spillAsset.clusters.size());
+            const std::uint32_t gIdx = static_cast<std::uint32_t>(spillAsset.groups.size());
+            const float hw = 9.0f;
+            const std::array<std::array<float, 3>, 4> pts{{
+                { cx - hw, 0.0f, cz - hw }, { cx + hw, 0.0f, cz - hw },
+                { cx + hw, 0.0f, cz + hw }, { cx - hw, 0.0f, cz + hw }
+            }};
+            for (int k = 0; k < 4; ++k) {
+                SnanGpuVertex v{};
+                v.pos[0] = pts[k][0]; v.pos[1] = pts[k][1]; v.pos[2] = pts[k][2];
+                v.octNormal = EncodeOctahedralSnorm16(0.0f, -1.0f, 0.0f);
+                v.octTangent = EncodeOctahedralSnorm16(1.0f, 0.0f, 0.0f);
+                v.uvHalf = PackHalf2(float(k & 1), float(k >> 1));
+                v.colorRgba8 = 0xFFFFFFFFu;
+                spillAsset.vertices.push_back(v);
+            }
+            spillAsset.packedTriangles.push_back(0u | (1u << 8) | (2u << 16));
+            spillAsset.packedTriangles.push_back(0u | (2u << 8) | (3u << 16));
+            SnanGpuCluster c{};
+            c.center[0] = cx; c.center[2] = cz; c.radius = 15.0f;
+            c.aabbMin[0] = cx - hw; c.aabbMin[1] = -1.0f; c.aabbMin[2] = cz - hw;
+            c.aabbMax[0] = cx + hw; c.aabbMax[1] = 1.0f; c.aabbMax[2] = cz + hw;
+            c.vertexOffset = vBase; c.triangleOffset = tBase;
+            c.refinedGroup = -1; c.parentGroup = static_cast<std::int32_t>(gIdx);
+            c.packedCounts = PackClusterCounts(4u, 2u);
+            c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+            c.packedCone = 0x7F000000u;
+            spillAsset.clusters.push_back(c);
+            SnanGpuGroup g{};
+            g.center[0] = cx; g.center[2] = cz; g.radius = 15.0f; g.error = 1.0e20f;
+            g.clusterOffset = cBase; g.clusterCount = 1u; g.depth = 0u;
+            spillAsset.groups.push_back(g);
+        }
+        // Single level-0 root -> 3 internal nodes (8 + 8 + 4 leaves = 20 leaves under 1 root!).
+        spillAsset.bvhNodes.resize(1u);
+        const std::uint32_t leafBase = static_cast<std::uint32_t>(spillAsset.bvhNodes.size());
+        for (int i = 0; i < kLeaves; ++i) {
+            const auto& g = spillAsset.groups[static_cast<std::size_t>(i)];
+            SnanGpuBvhNode leaf{};
+            std::copy_n(g.center, 3, leaf.center);
+            leaf.radius = g.radius; leaf.error = g.error; leaf.groupIndex = i;
+            spillAsset.bvhNodes.push_back(leaf);
+        }
+        const std::uint32_t intBase = static_cast<std::uint32_t>(spillAsset.bvhNodes.size());
+        auto pushInt = [&](std::uint32_t off, std::uint32_t cnt) {
+            SnanGpuBvhNode n{}; n.radius = 120.0f; n.error = 1.0e20f; n.groupIndex = -1;
+            n.childOffset = off; n.childCount = cnt;
+            spillAsset.bvhNodes.push_back(n);
+        };
+        pushInt(leafBase, 8u);
+        pushInt(leafBase + 8u, 8u);
+        pushInt(leafBase + 16u, 4u);
+        spillAsset.bvhNodes[0] = { { 0.0f, 0.0f, 0.0f }, 150.0f, 1.0e20f, -1, intBase, 3u };
+        SnanSubmeshRecord sm{};
+        sm.groupCount = kLeaves; sm.clusterCount = kLeaves; sm.levelCount = 1u;
+        sm.bvhNodeOffset = 0u; sm.bvhNodeCount = static_cast<std::uint32_t>(spillAsset.bvhNodes.size());
+        sm.aabbMin[0] = -80.0f; sm.aabbMin[1] = -2.0f; sm.aabbMin[2] = -60.0f;
+        sm.aabbMax[0] = 80.0f; sm.aabbMax[1] = 2.0f; sm.aabbMax[2] = 60.0f;
+        spillAsset.submeshes.push_back(sm);
+        std::copy_n(sm.aabbMin, 3, spillAsset.aabbMin);
+        std::copy_n(sm.aabbMax, 3, spillAsset.aabbMax);
+        spillAsset.boundingSphere[3] = 150.0f;
+
+        auto runSpill = [&](bool useBvh) {
+            D3D11NaniteRenderer r;
+            RendererConfig cfg; cfg.width = w; cfg.height = h; cfg.gpuBvhCull = useBvh; cfg.gpuBvhMinClusters = 0u;
+            std::string err; test::CheckInitialized(r.Initialize(cfg, &err), err);
+            r.AddInstance(r.AddAsset(spillAsset), StoreM(XMMatrixTranslation(0.0f, 180.0f, 0.0f)));
+            REQUIRE(r.CommitScene(&err));
+            Camera cam; cam.position = { 0, 0, 0 }; cam.forward = { 0, 1, 0 }; cam.zNear = 10.0f; cam.zFar = 5000.0f;
+            RenderSettings rs; rs.reverseZ = true; rs.enableHiZ = false;
+            r.RenderFrame(cam, rs);
+            std::vector<std::uint32_t> color; std::vector<float> depth;
+            REQUIRE(r.ReadbackColorRgba8(color)); REQUIRE(r.ReadbackDepth(depth));
+            return std::tuple{ std::move(color), std::move(depth), r.ReadbackLastFrameStats(), r.ReadbackBvhCullStats() };
+        };
+        auto [cF, dF, sF, bF] = runSpill(false);
+        auto [cB, dB, sB, bB] = runSpill(true);
+        (void)bF;
+        CHECK(bB.active);
+        CHECK(bB.rootsEmitted == 1u);
+        CHECK(bB.leavesVisited == static_cast<std::uint32_t>(kLeaves));
+        CHECK(bB.candidatesEmitted == static_cast<std::uint32_t>(kLeaves));
+        CHECK(sB.DrawnClusters() == static_cast<std::uint32_t>(kLeaves));
+        CHECK(sB.DrawnClusters() == sF.DrawnClusters());
+        CHECK(ColorMae(cF, cB) == 0.0);
+        CHECK(MaxDepthDiff(dF, dB) == 0.0f);
+    }
+
+    // 3. Fail-closed bidirectional ClusterScratch overlap test (Opus N5): flat chunks + BVH roots > ChunkCapacity.
+    {
+        const auto smallAsset = MakeMiniDag8AryAsset();                           // 20 clusters (< 64)
+        const auto largeAsset = MakeDagSphere(40.0f, 56, 72, kMaterialFlagNone);  // >= 64 clusters
+        D3D11NaniteRenderer r;
+        RendererConfig cfg;
+        cfg.width = 128; cfg.height = 128;
+        cfg.gpuBvhCull = true;
+        cfg.gpuBvhMinClusters = 64u;
+        cfg.chunkCapacity = 2u; // Intentionally tiny so flat + BVH overlap!
+        std::string err;
+        test::CheckInitialized(r.Initialize(cfg, &err), err);
+        const auto aS = r.AddAsset(smallAsset);
+        const auto aL = r.AddAsset(largeAsset);
+        r.AddInstance(aS, StoreM(XMMatrixTranslation(-60.0f, 200.0f, 0.0f)));
+        r.AddInstance(aS, StoreM(XMMatrixTranslation(-20.0f, 200.0f, 0.0f)));
+        r.AddInstance(aL, StoreM(XMMatrixTranslation(50.0f, 200.0f, 0.0f)));
+        REQUIRE(r.CommitScene(&err));
+        Camera cam; cam.position = { 0, 0, 0 }; cam.forward = { 0, 1, 0 }; cam.zNear = 10.0f; cam.zFar = 5000.0f;
+        RenderSettings rs; rs.reverseZ = true; rs.enableHiZ = false;
+        r.RenderFrame(cam, rs);
+        const auto st = r.ReadbackLastFrameStats();
+        REQUIRE(st.valid);
+        CHECK((st.OverflowFlags() & 1u) != 0u); // OVERFLOW_CHUNKS set fail-closed!
+        CHECK(st.DrawnClusters() == 0u);        // Both flat & BVH zero-dispatched so neither decoded opposite record type!
+    }
+
+    // 4. Deep depth-5 cold DAG eviction (>2 sweeps) in CompactStreamingPool: verifies EvictForClosure
+    //    reclaims an entire 5-level cold chain instead of stranding ancestors after 2 sweeps.
+    {
+        auto makeDeepChainAsset = [&](int depthLevels, int clustersPerGroup) {
+            SnanAsset a;
+            a.flags = kAssetFlagHasTangents | kAssetFlagHasVertexColors;
+            SnanMaterialRecord m;
+            m.flags = kMaterialFlagDoubleSided | kMaterialFlagVertexColor;
+            m.baseColor[0] = 0.6f; m.baseColor[1] = 0.65f; m.baseColor[2] = 0.5f; m.baseColor[3] = 1.0f;
+            a.materials.push_back(m);
+            // Build groups 0 (coarsest root, depth = depthLevels-1) down to depthLevels-1 (finest leaf, depth = 0).
+            for (int lv = 0; lv < depthLevels; ++lv) {
+                const std::uint32_t gIdx = static_cast<std::uint32_t>(lv);
+                const std::uint32_t cBase = static_cast<std::uint32_t>(a.clusters.size());
+                const std::int32_t childGroup = (lv + 1 < depthLevels) ? (lv + 1) : -1;
+                const int nCl = (lv == 0) ? 1 : clustersPerGroup;
+                for (int c = 0; c < nCl; ++c) {
+                    const std::uint32_t vBase = static_cast<std::uint32_t>(a.vertices.size());
+                    const std::uint32_t tBase = static_cast<std::uint32_t>(a.packedTriangles.size());
+                    const std::uint16_t vc = (lv == 0) ? 4u : 64u;
+                    const std::uint16_t tc = (lv == 0) ? 2u : 128u;
+                    for (std::uint16_t vi = 0; vi < vc; ++vi) {
+                        const float ang = float(vi) * XM_2PI / float(vc);
+                        SnanGpuVertex v{};
+                        v.pos[0] = std::cos(ang) * 12.0f; v.pos[1] = 0.0f; v.pos[2] = std::sin(ang) * 12.0f;
+                        v.octNormal = EncodeOctahedralSnorm16(0.0f, -1.0f, 0.0f);
+                        v.octTangent = EncodeOctahedralSnorm16(1.0f, 0.0f, 0.0f);
+                        v.uvHalf = PackHalf2(0.0f, 0.0f);
+                        v.colorRgba8 = 0xFFFFFFFFu;
+                        a.vertices.push_back(v);
+                    }
+                    for (std::uint16_t ti = 0; ti < tc; ++ti) {
+                        const std::uint32_t i1 = 1u + (ti % (vc - 2u));
+                        const std::uint32_t i2 = 1u + ((ti + 1u) % (vc - 2u));
+                        a.packedTriangles.push_back(0u | (i1 << 8) | (i2 << 16));
+                    }
+                    SnanGpuCluster cl{};
+                    cl.radius = 16.0f;
+                    cl.aabbMin[0] = -14.0f; cl.aabbMin[1] = -2.0f; cl.aabbMin[2] = -14.0f;
+                    cl.aabbMax[0] = 14.0f; cl.aabbMax[1] = 2.0f; cl.aabbMax[2] = 14.0f;
+                    cl.vertexOffset = vBase; cl.triangleOffset = tBase;
+                    cl.parentGroup = static_cast<std::int32_t>(gIdx);
+                    cl.refinedGroup = childGroup;
+                    cl.packedCounts = PackClusterCounts(vc, tc);
+                    cl.packedMeta = PackClusterMeta(0u, static_cast<std::uint8_t>(depthLevels - 1 - lv), kClusterFlagDoubleSided);
+                    cl.packedCone = 0x7F000000u;
+                    a.clusters.push_back(cl);
+                }
+                SnanGpuGroup g{};
+                g.radius = 16.0f;
+                // Root gets 1e20 (pinned), non-root levels get descending error <= 90 so all 5 levels are streamable.
+                g.error = (lv == 0) ? 1.0e20f : (90.0f - float(lv) * 10.0f);
+                g.clusterOffset = cBase; g.clusterCount = static_cast<std::uint32_t>(nCl);
+                g.depth = static_cast<std::uint32_t>(depthLevels - 1 - lv);
+                a.groups.push_back(g);
+            }
+            SnanSubmeshRecord sm{};
+            sm.groupCount = static_cast<std::uint32_t>(a.groups.size());
+            sm.clusterCount = static_cast<std::uint32_t>(a.clusters.size());
+            sm.levelCount = static_cast<std::uint32_t>(depthLevels);
+            sm.aabbMin[0] = -16.0f; sm.aabbMin[1] = -2.0f; sm.aabbMin[2] = -16.0f;
+            sm.aabbMax[0] = 16.0f; sm.aabbMax[1] = 2.0f; sm.aabbMax[2] = 16.0f;
+            a.submeshes.push_back(sm);
+            std::copy_n(sm.aabbMin, 3, a.aabbMin);
+            std::copy_n(sm.aabbMax, 3, a.aabbMax);
+            a.boundingSphere[3] = 20.0f;
+            return a;
+        };
+
+        // 5-level cold chain (4 non-root levels * 75 clusters = 300 clusters) vs hot challenger (350 clusters)
+        // in a tight 1 MiB compact pool (~409 slots): evicting 3 levels frees 225 (300 - 225 + 350 = 425 > 409),
+        // requiring ALL 4 sweeps to reclaim the full depth-5 chain cleanly!
+        const auto coldChain = makeDeepChainAsset(5, 75);
+        const auto hotChallenger = MakeMixedClusterAsset(350, 64u, 128u, 0.0f);
+
+        D3D11NaniteRenderer r;
+        RendererConfig cfg;
+        cfg.width = 128; cfg.height = 128;
+        cfg.compactStreamingPool = true;
+        cfg.geometryPoolMB = 1u;
+        cfg.streamBudgetMBPerFrame = 2u;
+        std::string err;
+        test::CheckInitialized(r.Initialize(cfg, &err), err);
+        r.AddInstance(r.AddAsset(coldChain), StoreM(XMMatrixTranslation(-600.0f, 150.0f, 0.0f)));
+        r.AddInstance(r.AddAsset(hotChallenger), StoreM(XMMatrixTranslation(600.0f, 150.0f, 0.0f)));
+        REQUIRE(r.CommitScene(&err));
+        REQUIRE(r.UsingCompactStreamingPool());
+
+        Camera cam; cam.forward = { 0, 1, 0 }; cam.zNear = 10.0f; cam.zFar = 5000.0f;
+        RenderSettings rs; rs.reverseZ = true; rs.enableHiZ = false; rs.errorThresholdPx = 0.25f;
+
+        // Stream all 5 levels of coldChain while looking at x=-600.
+        cam.position = { -600.0f, 0.0f, 0.0f };
+        for (int f = 0; f < 8; ++f) {
+            r.RenderFrame(cam, rs);
+            r.FlushStreamingSync();
+            REQUIRE(r.ValidateStreamingInvariants().empty());
+        }
+        const auto afterCold = r.StreamingStats();
+        REQUIRE(afterCold.residentGroups >= 6u); // 2 pinned roots + 4 non-root chain levels
+
+        // Pan to x=+600 so coldChain goes completely off-screen (cold) and hotChallenger demands all pool space.
+        cam.position = { 600.0f, 0.0f, 0.0f };
+        for (int f = 0; f < 6; ++f) {
+            r.RenderFrame(cam, rs);
+            r.FlushStreamingSync();
+            REQUIRE(r.ValidateStreamingInvariants().empty());
+        }
+        const auto afterHot = r.StreamingStats();
+        CHECK(afterHot.totalEvicted >= 4ull); // All 4 non-root levels of the depth-5 chain evicted (previously stranded at 2)!
+        CHECK(afterHot.residentGroups >= 280u);
     }
 }

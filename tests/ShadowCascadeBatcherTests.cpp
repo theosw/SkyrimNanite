@@ -3553,6 +3553,62 @@ TEST_CASE("ShadowCascadeBatcher M3 Multi-View Single-Pass Culling matches sequen
             CHECK(stBatcher.HasMultiViewShaders());
             stBatcher.Shutdown();
         }
+
+        // ---- 10. Track 8 M0 (N2): per-frame OR-accumulated shadow activity & freshness ----
+        {
+            const XMFLOAT3 lightPos{ 0.0f, 0.0f, 500.0f };
+            const XMMATRIX pbView = XMMatrixLookAtLH(
+                XMVectorZero(), XMVectorSet(0.0f, 0.0f, -1.0f, 0.0f), XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
+            XMFLOAT4X4 pbViewF{};
+            XMStoreFloat4x4(&pbViewF, pbView);
+            ShadowCascadeDesc pb{};
+            pb.cascadeIndex = 4u;
+            pb.viewProjRel = pbViewF;
+            pb.posAdjust = lightPos;
+            pb.hasClipPlanes = false;
+            pb.clampedPancake = false;
+            pb.isParabolic = true;
+            pb.parabolaParam = { 1.0f / 1800.0f, 1.0f };
+            pb.viewport = QuadrantViewport(1u);
+            pb.scissorRect = QuadrantRect(1u);
+            pb.shadowDSV = mvAtlas.dsv.Get();
+            pb.errorTexels = 1.0f;
+            pb.sourceFrame = 100u;
+
+            mvAtlas.Clear(ctx);
+            std::array<ShadowCascadeDesc, 2> mvFrame100{
+                makeSnappedDesc(0u, widths[0], cam0, sunDir, mvAtlas.dsv.Get()),
+                makeSnappedDesc(1u, widths[1], cam0, sunDir, mvAtlas.dsv.Get())
+            };
+            mvFrame100[0].enableVsmPageCache = true;
+            mvFrame100[1].enableVsmPageCache = true;
+            mvFrame100[0].sourceFrame = 100u;
+            mvFrame100[1].sourceFrame = 100u;
+            REQUIRE(mvBatcher.RenderCascadesMultiView(mvFrame100));
+            CHECK(mvBatcher.RanMultiViewLastFrame());
+            CHECK(mvBatcher.RanVsmPageCacheLastFrame());
+            CHECK_FALSE(mvBatcher.RanSwRasterLastFrame());
+            // A subsequent single-view parabolic light in the SAME frame must NOT wipe MV/VSM flags!
+            REQUIRE(mvBatcher.RenderCascade(pb));
+            CHECK(mvBatcher.RanMultiViewLastFrame());
+            CHECK(mvBatcher.RanVsmPageCacheLastFrame());
+            CHECK_FALSE(mvBatcher.RanSwRasterLastFrame());
+            CHECK(mvBatcher.ActivityIsFresh(100u));
+            CHECK(mvBatcher.ActivityIsFresh(101u));
+            CHECK_FALSE(mvBatcher.ActivityIsFresh(102u)); // stale once idle > 1 frame
+
+            // Frame 101 runs SW micro-tri raster only: resets frame-100 MV/VSM and reports SW=true.
+            auto swFrame101 = makeSnappedDesc(0u, widths[0], cam0, sunDir, mvAtlas.dsv.Get());
+            swFrame101.enableVsmPageCache = false;
+            swFrame101.enableSwRaster = true;
+            swFrame101.sourceFrame = 101u;
+            REQUIRE(mvBatcher.RenderCascade(swFrame101));
+            CHECK(mvBatcher.RanSwRasterLastFrame());
+            CHECK_FALSE(mvBatcher.RanVsmPageCacheLastFrame());
+            CHECK_FALSE(mvBatcher.RanMultiViewLastFrame());
+            CHECK(mvBatcher.ActivityIsFresh(101u));
+            CHECK_FALSE(mvBatcher.ActivityIsFresh(103u));
+        }
     }
 
     RequireCleanDebugLayer(g, "m3-multiview");
@@ -4148,4 +4204,385 @@ TEST_CASE("ShadowCascadeBatcher 2048x2048 VSM-Lite single-view & 4-cascade multi
     }
 
     RequireCleanDebugLayer(g, "vsm-2048");
+}
+
+TEST_CASE("Track 2 M0: UE 5.8 WPO Disable Distance keeps VSM-Lite shadow pages 100% clean past cutoff",
+          "[stage3a][shadows][vsm][wpo-cutoff]")
+{
+    Gpu g = MakeGpu(true);
+    ID3D11Device* dev = g.device.Get();
+    ID3D11DeviceContext* ctx = g.ctx.Get();
+
+    // Tall vertical tree mesh: x/y in [-25, 25], z in [0, 900] (base pinned at z = 0, crown at z = 900).
+    ShadowMeshData treeMesh;
+    const float w = 25.0f, h = 900.0f;
+    treeMesh.vertices = {
+        { -w, -w, 0.f, 0.f, 0.f }, {  w, -w, 0.f, 1.f, 0.f }, {  w,  w, 0.f, 1.f, 1.f }, { -w,  w, 0.f, 0.f, 1.f },
+        { -w, -w, h,   0.f, 0.f }, {  w, -w, h,   1.f, 0.f }, {  w,  w, h,   1.f, 1.f }, { -w,  w, h,   0.f, 1.f }
+    };
+    treeMesh.indices = {
+        0,1,5, 0,5,4,  1,2,6, 1,6,5,  2,3,7, 2,7,6,  3,0,4, 3,4,7,  4,5,6, 4,6,7,  0,3,2, 0,2,1
+    };
+    treeMesh.localSphere = { 0.f, 0.f, 450.f, 460.f };
+    treeMesh.isDoubleSided = true;
+
+    ShadowMeshData rockMesh = MakeSphereShadowMesh(16, 12);
+    std::vector<ShadowMeshData> meshes{ treeMesh, rockMesh };
+
+    // Two swaying trees + one static rock:
+    //   Tree 0 at (-1200, 0, 0): near camera (0, 0) -> dist 1200
+    //   Tree 1 at (+3200, 0, 0): far from camera (0, 0) -> dist 3200
+    //   Static rock at (0, +1600, 120)
+    std::vector<ShadowInstanceData> instances;
+    auto addTreeInst = [&](float x, float y) {
+        Xform xf{};
+        xf.tx = x; xf.ty = y; xf.tz = 0.0;
+        auto inst = MakeInstance(0u, meshes[0], xf);
+        inst.flags |= kShadowFlagDoubleSided | kShadowFlagTreeSway;
+        instances.push_back(inst);
+    };
+    addTreeInst(-1200.f, 0.f);
+    addTreeInst(+3200.f, 0.f);
+    {
+        Xform xr{};
+        xr.tx = 0.0; xr.ty = 1600.0; xr.tz = 120.0;
+        xr.sx = xr.sy = xr.sz = 120.0f;
+        instances.push_back(MakeInstance(1u, meshes[1], xr));
+    }
+
+    ShadowCascadeBatcher refBatcher, vsmBatcher, mvBatcher;
+    InitBatcherOrFail(g, refBatcher);
+    InitBatcherOrFail(g, vsmBatcher);
+    InitBatcherOrFail(g, mvBatcher);
+    std::string err;
+    REQUIRE(refBatcher.UploadSceneWithDag(meshes, instances, &err));
+    REQUIRE(vsmBatcher.UploadSceneWithDag(meshes, instances, &err));
+    REQUIRE(mvBatcher.UploadSceneWithDag(meshes, instances, &err));
+
+    Atlas refAtlas, vsmAtlas, mvAtlas;
+    refAtlas.Create(dev);
+    vsmAtlas.Create(dev);
+    mvAtlas.Create(dev);
+
+    const XMFLOAT3 sunDir{ -0.25f, 0.15f, -0.95f };
+    auto makeCascade = [&](std::uint32_t ci, float width, XMFLOAT3 cam, XMFLOAT3 wpoCam,
+                           XMFLOAT4 wind, float disableDist, ID3D11DepthStencilView* dsv, bool vsm) {
+        const XMVECTOR lightDir = XMVector3Normalize(XMLoadFloat3(&sunDir));
+        const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+        const float texel = width / static_cast<float>(kQuadSize);
+        const XMMATRIX lightBasis = XMMatrixLookAtLH(XMVectorScale(lightDir, -2048.0f), XMVectorZero(), up);
+        const XMVECTOR camLS = XMVector3TransformCoord(XMLoadFloat3(&cam), lightBasis);
+        const float snapX = XMVectorGetX(camLS) - std::floor(XMVectorGetX(camLS) / texel) * texel;
+        const float snapY = XMVectorGetY(camLS) - std::floor(XMVectorGetY(camLS) / texel) * texel;
+        const float snapZ = XMVectorGetZ(XMVector3TransformNormal(XMLoadFloat3(&cam), lightBasis));
+        const XMMATRIX viewRel = XMMatrixLookAtLH(XMVectorScale(lightDir, -4096.0f), XMVectorZero(), up);
+        const XMMATRIX proj = XMMatrixOrthographicOffCenterLH(
+            -0.5f * width - snapX, 0.5f * width - snapX,
+            -0.5f * width - snapY, 0.5f * width - snapY,
+            1.0f - snapZ, 12000.0f - snapZ);
+        ShadowCascadeDesc d{};
+        d.cascadeIndex = ci;
+        XMStoreFloat4x4(&d.viewProjRel, XMMatrixMultiply(viewRel, proj));
+        d.posAdjust = cam;
+        d.hasClipPlanes = false;
+        d.clampedPancake = true;
+        d.viewport = QuadrantViewport(ci);
+        d.scissorRect = QuadrantRect(ci);
+        d.shadowDSV = dsv;
+        d.errorTexels = 1.0f;
+        d.enableVsmPageCache = vsm;
+        d.treeWind = wind;
+        d.wpoCameraPos = wpoCam;
+        d.hasWpoCameraPos = true;
+        d.treeSwayDisableDistance = disableDist;
+        return d;
+    };
+
+    auto diffQuad = [&](const std::vector<float>& a, const std::vector<float>& b, std::uint32_t q, float tol = 1e-4f) {
+        const UINT ox = (q & 1u) * kQuadSize;
+        const UINT oy = (q >> 1u) * kQuadSize;
+        std::size_t diffs = 0u;
+        for (UINT y = 0u; y < kQuadSize; ++y)
+            for (UINT x = 0u; x < kQuadSize; ++x)
+                if (std::fabs(At(a, ox + x, oy + y) - At(b, ox + x, oy + y)) > tol)
+                    ++diffs;
+        return diffs;
+    };
+
+    const XMFLOAT3 camCenter{ 0.f, 0.f, 200.f };
+    const XMFLOAT4 stillWind{ 0.f, 0.f, 0.f, 0.f };
+    const XMFLOAT4 windT1{ 1.f, 0.f, 90.f, 1.2f };
+    const XMFLOAT4 windT2{ 1.f, 0.f, 90.f, 3.8f };
+
+    // 1. Cutoff = 500 -> BOTH trees (dist 1200 & 3200) are beyond cutoff -> 100% static + 0 dirty VSM pages!
+    refAtlas.Clear(ctx);
+    vsmAtlas.Clear(ctx);
+    REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, stillWind, 0.f, refAtlas.dsv.Get(), false), nullptr));
+    const auto stillRef = refAtlas.Read(ctx);
+
+    ShadowCascadeStats stCold{}, stHit1{}, stHit2{};
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 500.f, vsmAtlas.dsv.Get(), true), &stCold));
+    CHECK(stCold.vsmDirtyPages == 256u);
+    CHECK(diffQuad(stillRef, vsmAtlas.Read(ctx), 0u) == 0u); // Matches still reference bit-for-bit!
+
+    vsmAtlas.Clear(ctx);
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 500.f, vsmAtlas.dsv.Get(), true), &stHit1));
+    CHECK(stHit1.vsmDirtyPages == 0u);
+    CHECK(stHit1.vsmCachedPages == 256u);
+    CHECK(stHit1.vsmCacheHit);
+    CHECK(stHit1.indirectDraws == 1u);
+    CHECK(diffQuad(stillRef, vsmAtlas.Read(ctx), 0u) == 0u);
+
+    vsmAtlas.Clear(ctx);
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, { 0.f, 1.f, 90.f, 6.4f }, 500.f, vsmAtlas.dsv.Get(), true), &stHit2));
+    CHECK(stHit2.vsmDirtyPages == 0u);
+    CHECK(stHit2.vsmCacheHit);
+
+    // 2. Cutoff = 2000 -> Tree 0 (dist 1200) actively sways, Tree 1 (dist 3200) stays static!
+    //    VSM dirties ONLY localized pages around Tree 0 (< 48 of 256) and matches non-VSM reference bit-for-bit.
+    refAtlas.Clear(ctx);
+    vsmAtlas.Clear(ctx);
+    ShadowCascadeStats stNear1{}, stNear2{};
+    REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, refAtlas.dsv.Get(), false), nullptr));
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, vsmAtlas.dsv.Get(), true), &stNear1));
+    CHECK(stNear1.vsmDirtyPages > 0u);
+    CHECK(stNear1.vsmDirtyPages < 48u); // strictly localized to Tree 0!
+    CHECK(stNear1.vsmCachedPages > 208u);
+    const auto swayedRef1 = refAtlas.Read(ctx);
+    CHECK(diffQuad(stillRef, swayedRef1, 0u) > 20u); // Tree 0 shadow genuinely moved!
+    CHECK(diffQuad(swayedRef1, vsmAtlas.Read(ctx), 0u) == 0u);
+
+    refAtlas.Clear(ctx);
+    vsmAtlas.Clear(ctx);
+    REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, refAtlas.dsv.Get(), false), nullptr));
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, vsmAtlas.dsv.Get(), true), &stNear2));
+    CHECK(stNear2.vsmDirtyPages > 0u);
+    CHECK(stNear2.vsmDirtyPages < 48u);
+    CHECK(diffQuad(refAtlas.Read(ctx), vsmAtlas.Read(ctx), 0u) == 0u);
+
+    // 3. Swaying -> static transition (Tree 0 crosses past cutoff=500):
+    //    Invalidates ONCE to bake exact static rest pose (0 stale deflected pixels!), then 0 dirty pages next frame!
+    vsmAtlas.Clear(ctx);
+    ShadowCascadeStats stTrans{}, stPost{};
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 500.f, vsmAtlas.dsv.Get(), true), &stTrans));
+    CHECK(stTrans.vsmDirtyPages > 0u);
+    CHECK(stTrans.vsmDirtyPages < 48u);
+    CHECK(diffQuad(stillRef, vsmAtlas.Read(ctx), 0u) == 0u); // Zero stale deflected pixels!
+
+    vsmAtlas.Clear(ctx);
+    REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, { 1.f, 0.f, 90.f, 9.1f }, 500.f, vsmAtlas.dsv.Get(), true), &stPost));
+    CHECK(stPost.vsmDirtyPages == 0u);
+    CHECK(stPost.vsmCachedPages == 256u);
+    CHECK(stPost.vsmCacheHit);
+    CHECK(diffQuad(stillRef, vsmAtlas.Read(ctx), 0u) == 0u);
+
+    // 4. Multi-View VSM parity: Cascade 0 (near cutoff=2000, Tree 0 sways) + Cascade 1 (far cutoff=500, 0 dirty pages!)
+    mvAtlas.Clear(ctx);
+    std::array<ShadowCascadeDesc, 2> mvCold{
+        makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, mvAtlas.dsv.Get(), true),
+        makeCascade(1u, 10000.f, camCenter, camCenter, windT1, 500.f, mvAtlas.dsv.Get(), true)
+    };
+    std::array<ShadowCascadeStats, 2> mvSt0{}, mvSt1{};
+    REQUIRE(mvBatcher.RenderCascadesMultiView(mvCold, mvSt0));
+    CHECK(mvSt0[0].vsmDirtyPages == 256u);
+    CHECK(mvSt0[1].vsmDirtyPages == 256u);
+
+    refAtlas.Clear(ctx);
+    mvAtlas.Clear(ctx);
+    REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, refAtlas.dsv.Get(), false), nullptr));
+    REQUIRE(refBatcher.RenderCascade(makeCascade(1u, 10000.f, camCenter, camCenter, stillWind, 0.f, refAtlas.dsv.Get(), false), nullptr));
+    std::array<ShadowCascadeDesc, 2> mvWarm{
+        makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, mvAtlas.dsv.Get(), true),
+        makeCascade(1u, 10000.f, camCenter, camCenter, windT2, 500.f, mvAtlas.dsv.Get(), true)
+    };
+    REQUIRE(mvBatcher.RenderCascadesMultiView(mvWarm, mvSt1));
+    CHECK(mvSt1[0].vsmDirtyPages > 0u);
+    CHECK(mvSt1[0].vsmDirtyPages < 48u);
+    CHECK(mvSt1[1].vsmDirtyPages == 0u);
+    CHECK(mvSt1[1].vsmCachedPages == 256u);
+    CHECK(mvSt1[1].vsmCacheHit);
+    const auto mvRef = refAtlas.Read(ctx);
+    const auto mvRes = mvAtlas.Read(ctx);
+    CHECK(diffQuad(mvRef, mvRes, 0u) == 0u);
+    CHECK(diffQuad(mvRef, mvRes, 1u) == 0u);
+
+    // 5. Fade band (0.8*D .. D): Tree 0 at dist 1200 with cutoff = 1333.3f sits at 0.9*D (half smoothstep fade).
+    //    Verify shadow differs from BOTH stillRef AND full-sway (cutoff = 5000.f) and matches VSM bit-for-bit.
+    {
+        refAtlas.Clear(ctx);
+        REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 5000.f, refAtlas.dsv.Get(), false), nullptr));
+        const auto fullSwayRef = refAtlas.Read(ctx);
+        refAtlas.Clear(ctx);
+        vsmAtlas.Clear(ctx);
+        vsmBatcher.InvalidateVsmCache();
+        REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 1333.3f, refAtlas.dsv.Get(), false), nullptr));
+        const auto midFadeRef = refAtlas.Read(ctx);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 1333.3f, vsmAtlas.dsv.Get(), true), nullptr));
+        CHECK(diffQuad(stillRef, midFadeRef, 0u) > 5u);
+        CHECK(diffQuad(fullSwayRef, midFadeRef, 0u) > 5u);
+        CHECK(diffQuad(midFadeRef, vsmAtlas.Read(ctx), 0u) == 0u);
+    }
+
+    // 6. Combined camera pan + localized tree sway (Tree 0 sways, Tree 1 static beyond cutoff = 2000).
+    {
+        vsmBatcher.InvalidateVsmCache();
+        vsmAtlas.Clear(ctx);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, vsmAtlas.dsv.Get(), true), nullptr));
+
+        const XMFLOAT3 pannedCam{ 160.f, 0.f, 200.f };
+        refAtlas.Clear(ctx);
+        vsmAtlas.Clear(ctx);
+        ShadowCascadeStats stPan{};
+        REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, pannedCam, pannedCam, windT2, 2000.f, refAtlas.dsv.Get(), false), nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, pannedCam, pannedCam, windT2, 2000.f, vsmAtlas.dsv.Get(), true), &stPan));
+        CHECK(stPan.vsmDirtyPages > 0u);
+        CHECK(stPan.vsmDirtyPages < 128u);
+        CHECK(diffQuad(refAtlas.Read(ctx), vsmAtlas.Read(ctx), 0u) == 0u);
+    }
+
+    // 7. SetInstanceHidden on an actively swaying tree evicts its sway-padded footprint (0 stale deflected pixels).
+    {
+        vsmBatcher.InvalidateVsmCache();
+        vsmAtlas.Clear(ctx);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, vsmAtlas.dsv.Get(), true), nullptr));
+
+        REQUIRE(refBatcher.SetInstanceHidden(0u, true));
+        REQUIRE(vsmBatcher.SetInstanceHidden(0u, true));
+        refAtlas.Clear(ctx);
+        vsmAtlas.Clear(ctx);
+        ShadowCascadeStats stHide{};
+        REQUIRE(refBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, refAtlas.dsv.Get(), false), nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT2, 2000.f, vsmAtlas.dsv.Get(), true), &stHide));
+        CHECK(stHide.vsmDirtyPages > 0u);
+        CHECK(stHide.vsmDirtyPages < 48u);
+        CHECK(diffQuad(refAtlas.Read(ctx), vsmAtlas.Read(ctx), 0u) == 0u);
+
+        // Next frame with hidden swaying tree stays 100% cached (0 dirty pages).
+        vsmAtlas.Clear(ctx);
+        ShadowCascadeStats stHideHit{};
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, vsmAtlas.dsv.Get(), true), &stHideHit));
+        CHECK(stHideHit.vsmDirtyPages == 0u);
+        CHECK(stHideHit.vsmCacheHit);
+
+        REQUIRE(refBatcher.SetInstanceHidden(0u, false));
+        REQUIRE(vsmBatcher.SetInstanceHidden(0u, false));
+    }
+
+    // 8. SW shadow rasterizer coexistence: static small rock routes to SW (swChunks > 0), swaying tree stays on HW,
+    //    and combined depth output matches HW-only reference within 1e-3 (<= 4 edge texels).
+    {
+        auto dHw = makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, refAtlas.dsv.Get(), false);
+        auto dSw = makeCascade(0u, 10000.f, camCenter, camCenter, windT1, 2000.f, vsmAtlas.dsv.Get(), false);
+        dSw.enableSwRaster = true;
+        dSw.swMaxClusterExtentPx = 64.0f;
+        refAtlas.Clear(ctx);
+        vsmAtlas.Clear(ctx);
+        ShadowCascadeStats stSw{};
+        REQUIRE(refBatcher.RenderCascade(dHw, nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(dSw, &stSw));
+        CHECK(stSw.swChunks > 0u);
+        CHECK(diffQuad(refAtlas.Read(ctx), vsmAtlas.Read(ctx), 0u, 1e-3f) <= 4u);
+    }
+
+    // 9. Trees past the 80,000 u global sway fadeout stay 100% static with 0 dirty pages even when cutoff == 0 (L7).
+    {
+        const XMFLOAT3 farWpoCam{ 0.f, 95000.f, 200.f }; // > 95,000 u away from trees at y = 0
+        vsmBatcher.InvalidateVsmCache();
+        vsmAtlas.Clear(ctx);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, farWpoCam, windT1, 0.f, vsmAtlas.dsv.Get(), true), nullptr));
+        vsmAtlas.Clear(ctx);
+        ShadowCascadeStats stFarHit{};
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade(0u, 10000.f, camCenter, farWpoCam, windT2, 0.f, vsmAtlas.dsv.Get(), true), &stFarHit));
+        CHECK(stFarHit.vsmDirtyPages == 0u);
+        CHECK(stFarHit.vsmCacheHit);
+        CHECK(diffQuad(stillRef, vsmAtlas.Read(ctx), 0u) == 0u);
+    }
+
+    // 10. 2048x2048 VSM-Lite (128x128 pages, shift=7) + WPO Disable Distance coexistence:
+    //     cutoff past both trees -> 0 dirty pages; cutoff splitting trees -> localized 128x128 page invalidation
+    //     matching non-VSM 2048x2048 reference with 0 depth diff; swaying -> static restores exact static pose.
+    {
+        auto makeTarget2048 = [&](ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11DepthStencilView>& dsv, ComPtr<ID3D11Texture2D>& stage) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 2048u; td.Height = 2048u; td.MipLevels = 1u; td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_R32_TYPELESS; td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tex.ReleaseAndGetAddressOf())));
+            D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+            dd.Format = DXGI_FORMAT_D32_FLOAT; dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+            REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(tex.Get(), &dd, dsv.ReleaseAndGetAddressOf())));
+            td.Format = DXGI_FORMAT_R32_FLOAT; td.Usage = D3D11_USAGE_STAGING;
+            td.BindFlags = 0u; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, stage.ReleaseAndGetAddressOf())));
+        };
+        ComPtr<ID3D11Texture2D> refTex2k, vsmTex2k, refStage2k, vsmStage2k;
+        ComPtr<ID3D11DepthStencilView> refDsv2k, vsmDsv2k;
+        makeTarget2048(refTex2k, refDsv2k, refStage2k);
+        makeTarget2048(vsmTex2k, vsmDsv2k, vsmStage2k);
+
+        auto read2k = [&](ID3D11Texture2D* tex, ID3D11Texture2D* stage) {
+            ctx->CopyResource(stage, tex);
+            D3D11_MAPPED_SUBRESOURCE m{};
+            REQUIRE(SUCCEEDED(ctx->Map(stage, 0u, D3D11_MAP_READ, 0u, &m)));
+            std::vector<float> out(2048u * 2048u);
+            for (UINT y = 0; y < 2048u; ++y)
+                std::memcpy(out.data() + static_cast<std::size_t>(y) * 2048u,
+                            static_cast<const std::uint8_t*>(m.pData) + static_cast<std::size_t>(y) * m.RowPitch,
+                            2048u * sizeof(float));
+            ctx->Unmap(stage, 0u);
+            return out;
+        };
+        auto diff2k = [](const std::vector<float>& a, const std::vector<float>& b) {
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < a.size(); ++i)
+                if (std::fabs(a[i] - b[i]) > 1e-5f) ++n;
+            return n;
+        };
+        auto makeCascade2k = [&](XMFLOAT4 wind, float disableDist, ID3D11DepthStencilView* dsv, bool vsm) {
+            auto d = makeCascade(0u, 10000.f, camCenter, camCenter, wind, disableDist, dsv, vsm);
+            d.viewport = { 0.f, 0.f, 2048.f, 2048.f, 0.f, 1.f };
+            return d;
+        };
+
+        vsmBatcher.InvalidateVsmCache();
+        ctx->ClearDepthStencilView(refDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->ClearDepthStencilView(vsmDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        REQUIRE(refBatcher.RenderCascade(makeCascade2k(windT1, 800.f, refDsv2k.Get(), false), nullptr));
+        const auto still2k = read2k(refTex2k.Get(), refStage2k.Get());
+        ShadowCascadeStats st2kCold{}, st2kHit{}, st2kSway{}, st2kStatic{}, st2kQuiet{};
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade2k(windT1, 800.f, vsmDsv2k.Get(), true), &st2kCold));
+        CHECK(st2kCold.vsmDirtyPages == 256u);
+        CHECK(diff2k(still2k, read2k(vsmTex2k.Get(), vsmStage2k.Get())) == 0u);
+
+        // Both trees beyond 800 u cutoff: 2048x2048 VSM-Lite stays 100% clean (0 dirty pages).
+        ctx->ClearDepthStencilView(vsmDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade2k(windT2, 800.f, vsmDsv2k.Get(), true), &st2kHit));
+        CHECK(st2kHit.vsmDirtyPages == 0u);
+        CHECK(st2kHit.vsmCacheHit);
+        CHECK(diff2k(still2k, read2k(vsmTex2k.Get(), vsmStage2k.Get())) == 0u);
+
+        // Raise cutoff to 2000 u: Tree 0 (1200 u) sways and dirties only localized 128x128 pages; exact parity vs ref.
+        ctx->ClearDepthStencilView(refDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->ClearDepthStencilView(vsmDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        REQUIRE(refBatcher.RenderCascade(makeCascade2k(windT2, 2000.f, refDsv2k.Get(), false), nullptr));
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade2k(windT2, 2000.f, vsmDsv2k.Get(), true), &st2kSway));
+        CHECK(st2kSway.vsmDirtyPages > 0u);
+        CHECK(st2kSway.vsmDirtyPages < 32u);
+        CHECK(diff2k(read2k(refTex2k.Get(), refStage2k.Get()), read2k(vsmTex2k.Get(), vsmStage2k.Get())) == 0u);
+
+        // Drop cutoff back to 800 u: one-shot swaying -> static restoration, then 0 dirty pages next frame.
+        ctx->ClearDepthStencilView(vsmDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade2k(windT2, 800.f, vsmDsv2k.Get(), true), &st2kStatic));
+        CHECK(st2kStatic.vsmDirtyPages > 0u);
+        CHECK(st2kStatic.vsmDirtyPages < 32u);
+        CHECK(diff2k(still2k, read2k(vsmTex2k.Get(), vsmStage2k.Get())) == 0u);
+
+        ctx->ClearDepthStencilView(vsmDsv2k.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        REQUIRE(vsmBatcher.RenderCascade(makeCascade2k(windT1, 800.f, vsmDsv2k.Get(), true), &st2kQuiet));
+        CHECK(st2kQuiet.vsmDirtyPages == 0u);
+        CHECK(st2kQuiet.vsmCacheHit);
+        CHECK(diff2k(still2k, read2k(vsmTex2k.Get(), vsmStage2k.Get())) == 0u);
+    }
+
+    RequireCleanDebugLayer(g, "m0-wpo-vsm");
 }

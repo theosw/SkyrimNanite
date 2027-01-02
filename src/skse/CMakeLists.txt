@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SkyrimNanitePlugin VERSION 0.4.5 LANGUAGES C CXX)
+project(SkyrimNanitePlugin VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

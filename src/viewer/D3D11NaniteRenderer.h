@@ -26,9 +26,12 @@
 #include "viewer/GrassLeaving.h"
 #include "viewer/ObjectPlacement.h"
 #include "viewer/NativeLighting.h"
+#include "viewer/NativeNearShadows.h"
 #include "viewer/MaterialStreamCache.h"
 #include "viewer/CompactPoolAllocator.h"
+#include "core/ClusterBitstreamCodec.h"
 #include "core/SnanFormat.h"
+#include "core/SnanV2Format.h"
 
 #include <DirectXMath.h>
 #include <d3d11_1.h>
@@ -59,6 +62,10 @@ namespace snan::viewer
     struct PreparedSunDagShaders;
     struct PreparedSunDagShadersDeleter { void operator()(PreparedSunDagShaders* p) const noexcept; };
     using PreparedSunDagShadersPtr = std::unique_ptr<PreparedSunDagShaders, PreparedSunDagShadersDeleter>;
+
+    struct PreparedSwRasterShaders;
+    struct PreparedSwRasterShadersDeleter { void operator()(PreparedSwRasterShaders* p) const noexcept; };
+    using PreparedSwRasterShadersPtr = std::unique_ptr<PreparedSwRasterShaders, PreparedSwRasterShadersDeleter>;
     using Microsoft::WRL::ComPtr;
     class DiskPageLoader;
     struct PhotoTextureDraw;
@@ -81,6 +88,8 @@ namespace snan::viewer
     // then UsedGroupBits[words] (1 bit per DAG group each). Mirrored as STREAM_FEEDBACK_BASE in NaniteCommon.hlsli.
     inline constexpr std::uint32_t kStreamFeedbackBaseBytes = 72u;
     inline constexpr std::uint32_t kNoDiskFile = 0xFFFFFFFFu;
+    inline constexpr std::uint32_t kOverflowDecodedCache = 32u; // Mirrors NaniteDecodedCacheCS.hlsl OVERFLOW_DECODED_CACHE
+    inline constexpr std::uint32_t kTier1BlockWords = 4u;       // 16-byte blocks for Tier-1 compressed SNBC VRAM allocator
     // GPU distant grass: every visible grass instance emits ceil(triangles / kGrassChunkTriangles) chunk records, drawn
     // by ONE DrawInstancedIndirect with 3 * kGrassChunkTriangles vertices per instance. Mirrored in NaniteGrass.hlsl.
     inline constexpr std::uint32_t kGrassChunkTriangles = 32u;
@@ -109,9 +118,12 @@ namespace snan::viewer
         inline constexpr std::uint32_t kP1TotalTris = 28u;
         inline constexpr std::uint32_t kSwTotal = 32u;
         inline constexpr std::uint32_t kCoverageArgs = kSwTotal + 4u;
+        inline constexpr std::uint32_t kSwMaskedArgs = kCoverageArgs;
         inline constexpr std::uint32_t kCoverageLimit = kCoverageArgs + 12u;
+        inline constexpr std::uint32_t kSwMaskedTotal = 52u;
         inline constexpr std::uint32_t kBucketTris = 64u;
-        static_assert(kCoverageLimit + 4u <= kBucketTris);
+        static_assert(kCoverageLimit + 4u <= kSwMaskedTotal);
+        static_assert(kSwMaskedTotal + 4u <= kBucketTris);
         inline constexpr std::uint32_t kBucketBase = 576u;
         inline constexpr std::uint32_t kSizeBytes = 1088u;
         static_assert(kMaxMaterialBuckets == 64u); // six bucket bits plus two coverage flags
@@ -306,7 +318,7 @@ namespace snan::viewer
         float dissolveWeight;
         std::uint32_t inspectionMode; // final framebuffer palette, independent of culling
         float distantSunBlend;        // from distantSunPrevious to distantSun, 1 = only the current map
-        float pad;
+        float treeSwayDisableDist;    // UE 5.8 WPO disable distance (world units, 0 = disabled / FramePad1)
         DistantSun::Projection distantSunPrevious;
         DirectX::XMFLOAT4 treeWind;      // xy = normalized wind dir, z = amplitude (world units, 0 = off), w = time (s)
         DirectX::XMFLOAT4 foliageColorAdjust{ 1.f, 1.f, 1.f, 1.f }; // x = treeBright, y = treeSat, z = grassBright, w = grassSat
@@ -391,7 +403,7 @@ namespace snan::viewer
         float fullDistance;
         float thinPixels; // plants with a smaller radius on screen use the thinned draw, zero disables
         std::uint32_t leavingCount;
-        std::uint32_t mipBiasRow;
+        std::uint32_t mipBiasIndex;
         std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
         float brightnessScale = 1.f;
         float saturationScale = 1.f;
@@ -466,10 +478,17 @@ namespace snan::viewer
         bool streamedMaterials = false; // Opt-in pure D3D11.0 demand-streamed BC/RGBA material page cache.
         std::uint32_t materialStreamPoolMB = 256u;
         std::uint32_t materialStreamBudgetMBPerFrame = 4u;
-        bool gpuBvhCull = false;           // Opt-in GPU hierarchical BVH traversal over SnanGpuBvhNode forests.
-        bool compactStreamingPool = false; // Opt-in segregated page-slab geometry streaming pool packing.
+        bool gpuBvhCull = false;                 // Opt-in GPU hierarchical BVH traversal over SnanGpuBvhNode forests.
+        std::uint32_t gpuBvhMinClusters = 64u;   // Minimum asset cluster count for hybrid GPU BVH routing (0 = all assets).
+        bool compactStreamingPool = false;       // Opt-in segregated page-slab geometry streaming pool packing.
+        bool naniteBitstreamCompression = false; // Opt-in VBR cluster bitstream compression + SM5.0 GPU transcode-on-stream.
+        bool prewarmWpoCutoff = false;           // Opt-in startup prewarm of NANITE_WPO_CUTOFF=1 shaders when TreeSwayDisableDistance > 0.
+        bool compressedVramPool = false;         // Opt-in 2-tier compressed GPU VRAM pool (compressed pinned roots + active-cut LRU decoded cache).
+        std::uint32_t decodedCacheMB = 32u;      // Tier-2 decoded active-cut GPU LRU cache budget in MiB (range 8..256; 0 B when CompressedVramPool=false).
         // A game hook must not wait for a GPU query to recycle a telemetry slot.
         bool nonblockingReadback = false;
+        bool stereoFeedback = false; // Each eye submits a separate geometry feedback index.
+
         [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
             return !pending || !nonblockingReadback;
         }
@@ -504,10 +523,18 @@ namespace snan::viewer
     struct SnanDiskSource
     {
         std::uint32_t fileIndex = kNoDiskFile;
-        std::uint64_t vertexSectionOffset = 0;      // file byte offset of vertices[0]
-        std::uint64_t triangleSectionOffset = 0;    // file byte offset of packedTriangles[0]
+        std::uint64_t vertexSectionOffset = 0;      // file byte offset of vertices[0] (.snan v1)
+        std::uint64_t triangleSectionOffset = 0;    // file byte offset of packedTriangles[0] (.snan v1)
         std::uint32_t fileVertexCount = 0;
         std::uint32_t fileTriangleCount = 0;
+        // Opt-in .snan v2 zero-reencode fields (empty / 0 B heap when .snan v1).
+        bool isSnanV2 = false;
+        bool snanV2RecomputedCones = false;
+        std::int8_t snanV2PosExp = 0;
+        std::uint64_t snbcPayloadFileOffset = 0;
+        std::vector<SnanV2SnbcGroupSpan> snbcGroupSpans;
+        std::vector<SnanV2SnbcClusterSpan> snbcClusterSpans;
+        std::vector<std::uint32_t> snbcPinnedWords;
         [[nodiscard]] bool Valid() const noexcept { return fileIndex != kNoDiskFile; }
     };
 
@@ -577,6 +604,31 @@ namespace snan::viewer
         std::uint32_t compactTrianglePagesTotal = 0;
         std::uint64_t compactExactBytes = 0;
         std::uint64_t compactSlottedBytes = 0;
+        // Bitstream cluster compression + GPU transcode telemetry (only populated when NaniteBitstreamCompression=true).
+        bool bitstreamCompression = false;
+        std::uint64_t bitstreamCompressedUploadBytes = 0;
+        std::uint64_t bitstreamUncompressedUploadBytes = 0;
+        std::uint64_t bitstreamTranscodedClusters = 0;
+        std::uint64_t bitstreamTranscodedTriangles = 0;
+        std::uint64_t bitstreamFallbackClusters = 0;
+        std::uint64_t bitstreamEncodeErrors = 0;
+        std::uint64_t bitstreamTranscodeDroppedSamples = 0;
+        double bitstreamTranscodeGpuMsTotal = 0.0;
+        double bitstreamTranscodeGpuMsLastFrame = 0.0;
+        double bitstreamTranscodeGpuMsPeak = 0.0;
+        // 2-tier compressed GPU VRAM pool + decoded active-cut LRU cache telemetry (only populated when CompressedVramPool=true).
+        bool compressedVramPool = false;
+        double compressedPinnedVramMB = 0.0;
+        double compressedPoolVramMB = 0.0;
+        double decodedCacheVramMB = 0.0;
+        std::uint32_t decodedCacheSlotsTotal = 0;
+        std::uint32_t decodedCacheSlotsUsed = 0;
+        std::uint64_t decodedCacheHits = 0;
+        std::uint64_t decodedCacheMisses = 0;
+        std::uint64_t decodedCacheEvictions = 0;
+        std::uint64_t decodedCacheOverflows = 0;
+        double decodedCacheDecodeGpuMsLastFrame = 0.0;
+        double decodedCacheDecodeGpuMsPeak = 0.0;
     };
 
     // Distant grass GPU telemetry (blocking readback, see ReadbackGrassStats).
@@ -656,6 +708,8 @@ namespace snan::viewer
         bool unifiedVisBuffer = false;
         bool streamedMaterials = false;
         bool gpuBvhCull = true;
+        // 0 = inherit RendererConfig::gpuBvhMinClusters; values above startup raise the active hybrid threshold live.
+        std::uint32_t gpuBvhMinClusters = 0u;
         float errorThresholdPx = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
         bool isWorldMap = false;
@@ -666,6 +720,7 @@ namespace snan::viewer
         const std::array<DirectX::XMFLOAT4, 256>* emittancePalette = nullptr;
         float animationTimeSeconds = 0.0f;      // Elapsed seconds for rigid cyclic distant animations
         DirectX::XMFLOAT4 treeWind{ 0.0f, 0.0f, 0.0f, 0.0f }; // xy = wind dir, z = sway amplitude (0 = off), w = time
+        float treeSwayDisableDistance = 0.0f;   // UE 5.8 WPO disable distance (world units, 0 = off)
         bool enableDistantFx = true;
     };
 
@@ -841,6 +896,7 @@ namespace snan::viewer
         D3D11_VIEWPORT viewport{};
         std::uint32_t rtWidth = 0;
         std::uint32_t rtHeight = 0;
+        std::uint32_t eyeIndex = 0; // Skyrim VR: one call per eye, 0 first, with its half of the targets as the viewport
 
         // Camera & projection in the host's native depth convention.
         bool ReversedSceneDepth() const;
@@ -877,6 +933,7 @@ namespace snan::viewer
         float screenShadow = 0.0f;
         float screenOcclusion = 0.0f;
         float skyCover = 0.0f; // Sky light lost under full cover. Needs one of the two above and the sun map.
+        bool enbShadingActive = false; // ENB shading owns screenShadow/screenOcclusion this frame (0 at night).
 
         // Water reflection / 3D World Map mode.
         bool isWaterReflection = false;
@@ -891,6 +948,8 @@ namespace snan::viewer
         // Scoped active-cell static-opaque whitelist FormIDs whose excluded-cell cooked instances
         // are flipped visible via the same XOR plane (zero shader changes; default empty).
         std::span<const std::uint32_t> activeCellWhitelistForms{};
+        // Borrowed live directional shadow cascades for near-range active-cell receivers (null when off).
+        const NativeNearShadows* nativeNearShadows = nullptr;
         std::span<const ObjectPlacement> objectDissolve{}; // blended over the game's finished copy at the weight below
         float dissolveWeight = 1.0f;
         // Optional loaded-cell exclusions for grass when the object handoff moves inward.
@@ -906,6 +965,7 @@ namespace snan::viewer
         bool unifiedVisBuffer = false;
         bool streamedMaterials = false;
         bool gpuBvhCull = true;
+        std::uint32_t gpuBvhMinClusters = 0u;
         float errorThresholdPx = 2.0f;
         float distantRenderScale = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
@@ -920,6 +980,7 @@ namespace snan::viewer
         const PhotoTextureDraw* photoTextures = nullptr;   // borrowed for this main view only
         float animationTimeSeconds = 0.0f;                 // elapsed seconds for rigid cyclic animations
         DirectX::XMFLOAT4 treeWind{ 0.0f, 0.0f, 0.0f, 0.0f }; // xy = wind dir, z = sway amplitude (0 = off), w = time
+        float treeSwayDisableDistance = 0.0f;              // UE 5.8 WPO disable distance (world units, 0 = off)
         bool enableDistantFx = true;
         // Main view only. Draw the grass of one section per frame and move the rest to the new camera (DistantReuse.h).
         bool reuseGrass = false;
@@ -1127,6 +1188,9 @@ namespace snan::viewer
             const std::filesystem::path& shaderDir, std::string* outError = nullptr);
         bool InstallPreparedSunDagShaders(PreparedSunDagShaders& prepared, std::string* outError = nullptr);
         [[nodiscard]] bool HasSunDagShaders() const noexcept { return m_sunDagShadersCompiled; }
+        [[nodiscard]] bool UsingSunDagActive() const noexcept {
+            return m_frame.hasDistantSun != 0u && m_distantSun.valid && m_distantSun.drawnWithDag;
+        }
         bool PrewarmSunDagShaders(std::string* outError = nullptr);
         [[nodiscard]] const std::string& LastSunDagError() const noexcept { return m_sunDagLastError; }
         void SetSnowColor(std::uint32_t rgba) {
@@ -1202,13 +1266,13 @@ namespace snan::viewer
         bool RenderIntoExternalTargets(const ExternalRenderParams& params);
         // Verify and load the locally compiled copy of the host's lighting shader. False leaves it unavailable.
         bool LoadNativeLighting(const std::filesystem::path& directory, const std::filesystem::path& hostShaders,
-                                std::string* outError, bool virtualTerrain = false);
+                                std::string* outError, bool virtualTerrain = false, bool stereo = false);
         [[nodiscard]] bool NativeLightingLoaded() const noexcept { return m_native.resolve != nullptr; }
         // True when the last main pass wrote the host's G-buffer instead of its final colour.
-        [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.resolved; }
+        [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.views[m_native.eye].resolved; }
         [[nodiscard]] bool NativeSnowCoverCompiled() const noexcept { return m_native.snowCoverCompiled; }
         [[nodiscard]] bool NativeSnowCoverActive() const noexcept { return m_native.snowCoverActive; }
-        // Grass and effects over the finished host image. Only once, after a resolved main pass in the same frame.
+        // Grass and effects over the finished host image. Only once per eye, after a resolved main pass in the same frame.
         bool RenderOverlays(const ExternalRenderParams& params);
         // Draw only the matching main view, after the host has finished shading and grading.
         bool DrawInspection(ID3D11RenderTargetView* target, std::uint64_t frame);
@@ -1238,7 +1302,7 @@ namespace snan::viewer
         [[nodiscard]] static bool ProjectionKeepsCounterClockwise(const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& eye);
         void Present(bool vsync);
         [[nodiscard]] bool FrameHasHiZHistory() const noexcept { return m_frame.prevHiZValid != 0; }
-        void InvalidateHiZHistory() noexcept { m_prevHiZValid = false; m_reuseStale = true; }
+        void InvalidateHiZHistory() noexcept { ForgetHiZ(); m_reuseStale = true; }
         // Main views since the start that used older grass, and how many of those drew all of it.
         [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ReuseCounts() const noexcept;
         [[nodiscard]] std::string ReuseEdges() const;
@@ -1259,6 +1323,17 @@ namespace snan::viewer
         [[nodiscard]] const GpuFrameStats& LatestMainStats() const noexcept { return m_latestMainStats; }
         // Delimit a burst of submissions with no intervening GPU polling.
         void DeferReadbacksForTests(bool defer) { CollectQueryResults(true); m_deferReadbacks = defer; }
+        // Standalone RenderFrame has no eye parameter. Label or drop its pending copy before flushing.
+        bool SetFeedbackForTests(bool rightEye, bool drop) {
+            auto& rb = m_stream.readback[(m_stream.readbackCursor - 1u) % kQueryRingSize];
+            if (!rb.pending) return false;
+            rb.eye = rightEye ? 1u : 0u;
+            if (drop) {
+                rb.pending = false;
+                ++m_streamStats.feedbackDropped;
+            }
+            return true;
+        }
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
@@ -1277,6 +1352,21 @@ namespace snan::viewer
         [[nodiscard]] std::uint64_t VisibilityStorageBytes() const noexcept;
         [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && !m_indexedCoverage && m_packedRaster; }
         [[nodiscard]] bool UsingMaskedSoftwareRaster() const noexcept { return m_softwareRaster && !m_indexedCoverage && m_softwareRasterMasked; }
+        [[nodiscard]] bool IsSoftwareMaskedPending() const noexcept { return m_swMaskedPending; }
+        [[nodiscard]] bool HasSoftwareMaskedShaders() const noexcept { return m_swMaskedCompiled; }
+        [[nodiscard]] bool HasNvapiProbeComplete() const noexcept { return m_nvapiProbed; }
+        [[nodiscard]] bool HasNvapiPackedShaders(bool masked) const noexcept {
+            return masked ? (m_csSwPacked != nullptr && m_csSwPackedMasked != nullptr) : (m_csSwPacked != nullptr);
+        }
+        [[nodiscard]] std::uint64_t ShaderReloadGeneration() const noexcept { return m_shaderReloadGeneration; }
+        [[nodiscard]] const RendererConfig& ActiveConfig() const noexcept { return m_config; }
+        [[nodiscard]] const std::filesystem::path& ShaderDir() const noexcept { return m_shaderDir; }
+        void SetAllowSyncSwRasterCompile(bool allow) noexcept { m_allowSyncSwRasterCompile = allow; }
+        void SetSoftwareMaskedPending(bool pending) noexcept { m_swMaskedPending = pending; }
+        static PreparedSwRasterShadersPtr PrepareSwRasterShadersOffThread(
+            ID3D11Device* device, const std::filesystem::path& shaderDir, const RendererConfig& cfg,
+            bool wantOpaqueNvapi, bool wantMasked, std::uint64_t generation = 0u, std::string* outError = nullptr);
+        bool InstallPreparedSwRasterShaders(PreparedSwRasterShaders& prepared, std::string* outError = nullptr);
         [[nodiscard]] bool UsingUnifiedVisBuffer() const noexcept { return m_unifiedVisBuffer; }
         struct UnifiedVisStats
         {
@@ -1310,10 +1400,33 @@ namespace snan::viewer
             std::uint32_t leavesVisited = 0;
             std::uint32_t candidatesEmitted = 0;
         };
-        [[nodiscard]] bool UsingGpuBvhCull() const noexcept { return m_config.gpuBvhCull && m_bvhShadersCompiled && m_bvhSceneReady; }
+        [[nodiscard]] bool UsingGpuBvhCull() const noexcept {
+            return m_config.gpuBvhCull && m_bvhShadersCompiled && m_bvhSceneReady &&
+                   m_csBvhInstanceCull != nullptr && m_csBvhBuildArgs != nullptr && m_csBvhTraverse != nullptr &&
+                   m_bvhIndirectArgs.buffer != nullptr && m_bvhIndirectArgs.uav != nullptr;
+        }
         [[nodiscard]] bool RanGpuBvhLastFrame() const noexcept { return m_bvhRanLastFrame; }
+        [[nodiscard]] std::uint32_t GpuBvhMinClusters() const noexcept { return m_gpuBvhMinClustersActive; }
+        [[nodiscard]] std::uint32_t GpuBvhEligibleAssetCount() const noexcept { return m_bvhEligibleAssets; }
         [[nodiscard]] const std::string& GpuBvhFallbackReason() const noexcept { return m_bvhFallbackReason; }
         [[nodiscard]] bool UsingCompactStreamingPool() const noexcept { return m_stream.enabled && m_stream.compact; }
+        [[nodiscard]] bool UsingBitstreamCompression() const noexcept { return m_stream.enabled && m_stream.bitstream; }
+        [[nodiscard]] bool UsingCompressedVramPool() const noexcept { return m_stream.compressedVramPool; }
+        [[nodiscard]] bool HasBitstreamDecodeShader() const noexcept { return m_csBitstreamDecode != nullptr; }
+        [[nodiscard]] const std::string& BitstreamFallbackReason() const noexcept { return m_bitstreamFallbackReason; }
+        [[nodiscard]] const std::string& CompressedVramPoolFallbackReason() const noexcept { return m_compressedVramFallbackReason; }
+        [[nodiscard]] bool IsAssetBitstreamCompressed(std::uint32_t assetIndex) const noexcept
+        {
+            return m_stream.enabled && m_stream.bitstream &&
+                   assetIndex < m_stream.assetBitstream.size() && m_stream.assetBitstream[assetIndex] != 0u;
+        }
+        // Test-only diagnostic hooks for deterministic fallback & immutability verification (off by default).
+        void SetForceBitstreamCpuFallbackForTests(bool enable) noexcept { m_forceBitstreamCpuFallbackForTests = enable; }
+        void SetForceBitstreamBufferAllocFailForTests(bool enable) noexcept { m_forceBitstreamBufferAllocFailForTests = enable; }
+        void SetForceDecodedCacheSlotsForTests(std::uint32_t usableSlots) noexcept { m_forceDecodedCacheUsableSlotsForTests = usableSlots; }
+        void FlushDecodedCacheStatsForTests();
+        [[nodiscard]] bool ReadbackAssetGpuBoundsForTests(std::uint32_t assetIndex, float outAabbMin[3],
+                                                          float outAabbMax[3], float outLodSphere[4]) const;
         // Synchronous diagnostic readback of the last frame's GPU BVH traversal counters (never called on hot path).
         [[nodiscard]] BvhCullStats ReadbackBvhCullStats() const;
         // Submission state. Delayed statistics report the completed frame,
@@ -1335,7 +1448,7 @@ namespace snan::viewer
         [[nodiscard]] ID3D11Device* Device() const noexcept { return m_device.Get(); }
         [[nodiscard]] ID3D11DeviceContext* Context() const noexcept { return m_context.Get(); }
         // First stored level covers 2x2 full-resolution pixels, plus odd trailing edges.
-        [[nodiscard]] ID3D11Texture2D* HiZTexture() const noexcept { return m_hizTex.Get(); }
+        [[nodiscard]] ID3D11Texture2D* HiZTexture() const noexcept { return m_hiz[0].tex.Get(); }
         [[nodiscard]] ID3D11RenderTargetView* BackBufferRtv() const noexcept { return m_backBufferRtv.Get(); }
         [[nodiscard]] const std::string& AdapterName() const noexcept { return m_adapterName; }
         [[nodiscard]] std::uint32_t CellCount() const noexcept { return m_cellCount; }
@@ -1539,17 +1652,21 @@ namespace snan::viewer
             std::uint64_t predictionEpoch = 0;
             ComPtr<ID3D11Buffer> staging;
             bool pending = false;
+            std::uint32_t eye = 0;
             std::uint64_t frameIndex = 0;
         };
 
-        // A disk read that completed: vertices (8 words each) then packed triangles of one group's covering ranges.
+        // A disk read that completed: vertices (8 words each) then packed triangles of one group's covering ranges,
+        // or (when bitstream == true) packed SNBC v1 cluster records indexed by clusterOffsets.
         struct DiskPayload
         {
             std::vector<std::uint32_t> words;
-            std::uint32_t vertexBegin = 0;        // file-local index of words[0]'s vertex
-            std::uint32_t vertexWords = 0;
-            std::uint32_t triangleBegin = 0;
+            std::uint32_t vertexBegin = 0;        // file-local index of words[0]'s vertex (raw mode)
+            std::uint32_t vertexWords = 0;        // raw mode
+            std::uint32_t triangleBegin = 0;      // raw mode
             std::uint64_t readyFrame = 0;         // frame the read completed (stale payloads are dropped)
+            bool bitstream = false;
+            std::vector<std::uint32_t> clusterOffsets; // [clusterCount + 1] word offsets into words (bitstream mode)
         };
 
         enum DiskState : std::uint8_t
@@ -1560,10 +1677,131 @@ namespace snan::viewer
             kDiskFailed = 3
         };
 
+        enum class UploadBatchMode : std::uint8_t
+        {
+            None = 0,
+            Scatter = 1,
+            Bitstream = 2,
+            CompressedTier1 = 3
+        };
+
+        struct DecodedCacheConstants
+        {
+            std::uint32_t currentEpoch = 0u;
+            std::uint32_t totalClusters = 0u;
+            std::uint32_t usableSlots = 0u;
+            std::uint32_t maxMisses = 0u;
+            std::uint32_t slotVertices = 0u;
+            std::uint32_t slotTriangles = 0u;
+            std::uint32_t totalPoolVertices = 0u;
+            std::uint32_t totalPoolTriangles = 0u;
+            std::uint32_t clockOffset = 0u;
+            std::uint32_t countByteOffset = 0u;
+            std::uint32_t countCap = 0u;
+            std::uint32_t passFlags = 0u;
+            std::uint32_t uploadCmdCount = 0u;
+            std::uint32_t pad[3] = {};
+        };
+        static_assert(sizeof(DecodedCacheConstants) == 64);
+
+        struct DecodedCacheTimingSlot
+        {
+            ComPtr<ID3D11Query> disjoint;
+            ComPtr<ID3D11Query> start;
+            ComPtr<ID3D11Query> end;
+            ComPtr<ID3D11Buffer> stateStaging; // 144 B copy of CacheState
+            bool pending = false;
+            bool retired = false;
+            bool hasTimestamps = false;
+            std::uint64_t frameIndex = 0;
+        };
+
+        struct DecodedCacheState
+        {
+            // Compiled compute shaders (NaniteDecodedCacheCS.hlsl, strictly null when CompressedVramPool=false).
+            ComPtr<ID3D11ComputeShader> csCompressedUpload;
+            ComPtr<ID3D11ComputeShader> csResetPass;
+            ComPtr<ID3D11ComputeShader> csBuildCollectArgs;
+            ComPtr<ID3D11ComputeShader> csCollectU4;
+            ComPtr<ID3D11ComputeShader> csCollectU2;
+            ComPtr<ID3D11ComputeShader> csBuildScanArgs;
+            ComPtr<ID3D11ComputeShader> csCountVictims;
+            ComPtr<ID3D11ComputeShader> csPrefixVictims;
+            ComPtr<ID3D11ComputeShader> csGatherVictims;
+            ComPtr<ID3D11ComputeShader> csAssign;
+            ComPtr<ID3D11ComputeShader> csBuildDecodeArgs;
+            ComPtr<ID3D11Buffer> cb;
+
+            [[nodiscard]] bool ShadersReady() const noexcept
+            {
+                return csCompressedUpload && csResetPass && csBuildCollectArgs && csCollectU4 && csCollectU2 &&
+                       csBuildScanArgs && csCountVictims && csPrefixVictims && csGatherVictims && csAssign &&
+                       csBuildDecodeArgs && cb;
+            }
+
+            // Tier-1 Compressed VRAM Pool buffers (0 B when inactive).
+            GpuBuffer compressedVramWords;    // StructuredBuffer<uint> + UAV: [0..pinnedWords) + non-root pool
+            GpuBuffer compressedClusterMeta;  // StructuredBuffer<uint2> + UAV: (srcWordOff, wordCount:12 | assetIdx:20)
+            GpuBuffer compressedCanopies;     // StructuredBuffer<float4>: 2 per asset
+
+            // Tier-2 Decoded Active-Cut GPU LRU Cache metadata buffers (0 B when inactive).
+            GpuBuffer clusterCacheSlot;       // uint[clusterCount], 0 = uncached, 1..usableSlots = slot
+            GpuBuffer clusterTouchStamp;      // uint[clusterCount], epoch dedup
+            GpuBuffer slotOwner;              // uint[totalSlots], 0xFFFFFFFF = free
+            GpuBuffer slotLastUsedEpoch;      // uint[totalSlots], LRU epoch
+            GpuBuffer missList;               // uint[maxMisses]
+            GpuBuffer victimSlots;            // uint[maxMisses]
+            GpuBuffer decodeCmds;             // BitstreamDecodeCmdGpu[maxMisses]
+            GpuBuffer cacheState;             // RWByteAddressBuffer, 144 B
+            GpuBuffer indirectArgs;           // RWByteAddressBuffer, 64 B, DRAWINDIRECT_ARGS
+            ComPtr<ID3D11Buffer> surveyOverflowScratch; // 16 B GPU scratch to preserve Photo Mode survey overflow across clearStats()
+
+            std::uint32_t totalClusters = 0u;
+            std::uint32_t slotVertices = 0u;
+            std::uint32_t slotTriangles = 0u;
+            std::uint32_t totalSlots = 0u;
+            std::uint32_t usableSlots = 0u;
+            std::uint32_t maxMisses = 0u;
+            std::uint32_t totalPoolVertices = 0u;
+            std::uint32_t totalPoolTriangles = 0u;
+            std::uint32_t epoch = 0u;
+            std::uint32_t activePassEpoch = 0u;
+            std::uint32_t clockOffset = 0u;
+            std::uint32_t tier1PinnedWords = 0u;
+            std::uint32_t tier1PoolWords = 0u;
+            std::uint32_t tier1TotalWords = 0u;
+            std::uint64_t decodedCacheBytes = 0ull;
+
+            std::array<DecodedCacheTimingSlot, 8> readbackRing{};
+            std::uint32_t readbackCursor = 0u;
+            std::uint64_t lastTimingFrame = 0u;
+        };
+
+        struct BitstreamTimingSlot
+        {
+            ComPtr<ID3D11Query> disjoint;
+            ComPtr<ID3D11Query> start;
+            ComPtr<ID3D11Query> end;
+            bool pending = false;
+            bool retired = false;
+            std::uint64_t frameIndex = 0;
+        };
+
+        struct PreEncodedBitstreamAsset
+        {
+            bool enabled = false;
+            std::int8_t posExp = 0;
+            std::vector<std::uint32_t> words;          // packed SNBC cluster records (in-memory assets only)
+            std::vector<std::uint32_t> clusterOffset;  // asset-local cluster -> word offset (0xFFFFFFFF for pinned)
+            std::vector<std::uint32_t> clusterWords;   // asset-local cluster -> word count
+        };
+
         struct StreamingState
         {
             bool enabled = false;
             bool compact = false;
+            bool bitstream = false;
+            bool compressedVramPool = false;
             std::uint64_t poolBytesSetting = 0;
             std::uint64_t budgetBytesSetting = 8ull << 20u;
             std::uint32_t groupWords = 0;
@@ -1584,12 +1822,17 @@ namespace snan::viewer
             std::vector<StreamCluster> clusters;
             std::vector<CompactAllocHandle> compactVHandles; // sized to clusterCount only when compact == true (L1)
             std::vector<CompactAllocHandle> compactTHandles;
+            // Tier-1 compressed VRAM pool non-root allocator (16-byte / 4-word blocks; empty when compressedVramPool == false).
+            CompactPoolAllocator tier1Alloc;
+            std::vector<CompactAllocHandle> tier1Handles;
+            std::uint64_t tier1PoolBytes = 0;
             std::vector<SnanGpuVertex> vertices;          // CPU backing store (every cluster)
             std::vector<std::uint32_t> triangles;
             std::vector<std::uint32_t> freeSlots;
             std::vector<std::uint32_t> residencyBits;     // [groupWords] groups, [assetWords] assets fully resident
             std::vector<std::uint32_t> assetResidentGroups;
             std::vector<std::uint32_t> assetGroupCount;
+            std::vector<std::uint32_t> assetGroupOffset;
             std::vector<std::uint32_t> pending;           // requested, not yet resident
             std::uint32_t speculativeSlots = 0;
             std::vector<std::uint32_t> predicted;         // expendable, never counted as demand
@@ -1605,6 +1848,11 @@ namespace snan::viewer
             std::uint32_t lruTail = kNoGroup;             // least recently used
             std::uint64_t lastFeedbackFrame = 0;
             bool haveFeedback = false;
+            // A missing readback must never age the other eye's visible groups.
+            std::array<std::uint64_t, 2> eyeFeedback{};
+            [[nodiscard]] bool IsCold(std::uint64_t used, bool stereo) const noexcept {
+                return stereo ? used < eyeFeedback[0] && used < eyeFeedback[1] : used < lastFeedbackFrame;
+            }
             bool residencyDirty = false;
             std::array<StreamReadbackSlot, kQueryRingSize> readback{};
             std::uint32_t readbackCursor = 0;
@@ -1615,10 +1863,20 @@ namespace snan::viewer
             // Upload batch (mapped lazily, flushed by DispatchStreamUploads).
             std::uint32_t uploadDataCapacityWords = 0;
             std::uint32_t uploadCmdCapacity = 0;
+            std::uint32_t bitstreamUploadCmdCapacity = 0;
+            UploadBatchMode batchMode = UploadBatchMode::None;
             std::uint32_t batchCmds = 0;
             std::uint32_t batchWords = 0;
             std::uint32_t* mappedData = nullptr;
             std::uint32_t* mappedCmds = nullptr;
+            BitstreamDecodeCmdGpu* mappedBitstreamCmds = nullptr;
+            // Bitstream compression backing store & per-asset metadata (empty when bitstream == false -> 0 B overhead).
+            std::vector<std::uint8_t> assetBitstream;       // per asset: 1 = SNBC v1 active
+            std::vector<std::int8_t> assetPosExp;           // per asset: crack-free power-of-two grid exponent E
+            std::vector<std::uint8_t> clusterLod;           // per cluster: LOD level (for disk-backed worker encoding)
+            std::vector<std::uint32_t> bitstreamWords;      // in-memory compressed SNBC cluster records
+            std::vector<std::uint32_t> bitstreamClusterOffset; // per cluster word offset into bitstreamWords (0xFFFFFFFF if none)
+            std::vector<std::uint32_t> bitstreamClusterWords;  // per cluster word count
             // Disk-backed streaming.
             bool anyDisk = false;
             bool allDisk = false;
@@ -1633,9 +1891,28 @@ namespace snan::viewer
             std::uint64_t diskCacheCapBytes = 64ull << 20u;
         };
 
+        bool CommitSceneImpl(bool allowBitstream, std::string* outError,
+                             std::span<const std::uint32_t> conditions, bool* outBitstreamAllocFailed);
         bool BuildStreamingState(std::vector<SnanGpuVertex>& vertices, std::vector<std::uint32_t>& triangles,
             std::vector<SnanGpuCluster>& clusters, const std::vector<SnanGpuGroup>& groups, const std::vector<NaniteAssetGpu>& assets,
-            std::vector<SnanDiskSource> assetDisk, std::vector<TreeCanopy> canopies, std::string* outError);
+            std::vector<SnanDiskSource> assetDisk, std::vector<TreeCanopy> canopies,
+            std::vector<PreEncodedBitstreamAsset> preBitstream, std::string* outError,
+            bool* outBitstreamAllocFailed = nullptr);
+        bool BuildCompressedVramResources(bool streamingMode,
+            std::vector<SnanGpuVertex>& vertices, std::vector<std::uint32_t>& triangles,
+            std::vector<SnanGpuCluster>& clusters, const std::vector<SnanGpuGroup>& groups,
+            const std::vector<NaniteAssetGpu>& assets, std::vector<SnanDiskSource> assetDisk,
+            std::vector<TreeCanopy> canopies, std::vector<PreEncodedBitstreamAsset> preBitstream,
+            std::string* outError, bool* outAllocFailed);
+        void ResetDecodedCacheSceneResources();
+        std::uint32_t AllocateDecodedCacheEpoch();
+        void UpdateDecodedCacheCB(const DecodedCacheConstants& c);
+        void EnsureActiveClustersDecoded(bool isSun, bool isSunDag, std::uint32_t phase, bool includeSwSurvivors);
+        void ResolveDecodedCacheReadbacks(bool blocking);
+        bool EvictForTier1Closure(const CompactPoolAllocator::ClassNeed& bNeed, bool& exhaustedCold);
+        bool AllocateClosureTier1(std::span<const std::uint32_t> closure);
+        void ResolveBitstreamTimings(bool blocking);
+        bool EnsureScatterCmdBuffer();
         void ResetStreamingState();
         void BeginStreamingFrame();
         void UpdatePrediction(const ExternalRenderParams* view);
@@ -1645,11 +1922,18 @@ namespace snan::viewer
         bool RequestDiskRead(std::uint32_t g, bool unlimited);
         void DrainDiskCompletions();
         bool EvictForSlots(std::uint32_t slotsNeeded);
-        bool EvictForClosure(const CompactPoolAllocator::ClassNeed& vNeed, const CompactPoolAllocator::ClassNeed& tNeed, bool& exhaustedCold);
+        struct CompactColdBudget {
+            bool computed = false;
+            std::uint64_t coldVUnits = 0ull;
+            std::uint64_t coldTUnits = 0ull;
+        };
+        bool EvictForClosure(const CompactPoolAllocator::ClassNeed& vNeed, const CompactPoolAllocator::ClassNeed& tNeed,
+                             CompactColdBudget& coldBudget, bool& exhaustedCold);
         bool AllocateClosureCompact(std::span<const std::uint32_t> closure);
         void EvictGroup(std::uint32_t g);
-        void MakeGroupResident(std::uint32_t g, bool speculative = false);
-        void QueueClusterUpload(std::uint32_t clusterIndex, const DiskPayload* payload);
+        [[nodiscard]] bool MakeGroupResident(std::uint32_t g, bool speculative = false);
+        [[nodiscard]] bool QueueClusterUpload(std::uint32_t clusterIndex, std::uint32_t assetIndex,
+                                              std::uint32_t localClusterIndex, const DiskPayload* payload);
         void DispatchStreamUploads();
         void UploadResidencyIfDirty();
         void LruRemove(std::uint32_t g);
@@ -1670,8 +1954,6 @@ namespace snan::viewer
         std::uint32_t m_height = 0;
         std::uint32_t m_viewW = 0;          // logical (viewport) size of the current pass
         std::uint32_t m_viewH = 0;
-        std::uint32_t m_mainViewW = 0;      // logical size of the last external main pass (Hi-Z history)
-        std::uint32_t m_mainViewH = 0;
         bool m_external = false;
         const D3D11NaniteRenderer* m_uploadOwner = nullptr; // identity only, never dereferenced
         std::filesystem::path m_shaderDir;
@@ -1691,16 +1973,20 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csBuildArgs;
         ComPtr<ID3D11ComputeShader> m_csGroupCull;
         ComPtr<ID3D11ComputeShader> m_csBvhInstanceCull;
+        ComPtr<ID3D11ComputeShader> m_csBvhBuildArgs;
         ComPtr<ID3D11ComputeShader> m_csBvhTraverse;
         GpuBuffer m_bvhNodes;
         GpuBuffer m_bvhRoots;
         GpuBuffer m_assetBvhMeta;
+        GpuBuffer m_bvhIndirectArgs;
         GpuBuffer m_bvhStats;
         ComPtr<ID3D11Buffer> m_bvhStatsStaging;
         bool m_bvhShadersCompiled = false;
         bool m_bvhSceneReady = false;
         bool m_bvhRanLastFrame = false;
         bool m_gpuBvhActiveThisFrame = false;
+        std::uint32_t m_gpuBvhMinClustersActive = 0u;
+        std::uint32_t m_bvhEligibleAssets = 0u;
         std::string m_bvhFallbackReason;
         ComPtr<ID3D11ComputeShader> m_csClusterCull;
         ComPtr<ID3D11ComputeShader> m_csBucketPrefix;
@@ -1708,7 +1994,7 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csHiZPair;
         ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csCoverageCull;
         ComPtr<ID3D11ComputeShader> m_csSwDepth, m_csSwPayload, m_csEmitCovered;
-        ComPtr<ID3D11ComputeShader> m_csHybridCullMasked, m_csSwDepthMasked, m_csSwPayloadMasked, m_csSwPackedMasked;
+        ComPtr<ID3D11ComputeShader> m_csHybridCullMasked, m_csHybridPrefixMasked, m_csSwDepthMasked, m_csSwPayloadMasked, m_csSwPackedMasked;
         struct Inspection {
             ComPtr<ID3D11RenderTargetView> rtv;
             ComPtr<ID3D11ShaderResourceView> srv, scene;
@@ -1724,8 +2010,12 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csSwPacked;
         GpuBuffer m_visPacked;
         bool m_nvapiProbed = false;
+        bool m_nvapiMaskedProbed = false;
         bool m_swMaskedProbed = false;
         bool m_swMaskedCompiled = false;
+        bool m_swMaskedPending = false;
+        bool m_allowSyncSwRasterCompile = true;
+        std::uint64_t m_shaderReloadGeneration = 0u;
         bool m_packedRaster = false;
         bool m_indexedCoverage = false;
         bool m_softwareRaster = false;
@@ -1763,6 +2053,46 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csHiZReduce;
         ComPtr<ID3D11VertexShader> m_vsDraw[2];
         ComPtr<ID3D11VertexShader> m_vsLit[2];
+        // Track 2 M0 (opt-in TreeSwayDisableDistance > 0): lazily compiled NANITE_WPO_CUTOFF=1 variants
+        // so default-OFF shaders stay 100% SHA-256 bit-exact with baseline DXBC.
+        struct WpoCutoffShaders {
+            ComPtr<ID3D11VertexShader> vsDraw[2];
+            ComPtr<ID3D11VertexShader> vsLit[2];
+            ComPtr<ID3D11ComputeShader> csInstanceCull;
+            ComPtr<ID3D11ComputeShader> csClusterCull;
+            ComPtr<ID3D11ComputeShader> csHybridCull;
+            ComPtr<ID3D11ComputeShader> csCoverageCull;
+            ComPtr<ID3D11ComputeShader> csBvhInstanceCull;
+            ComPtr<ID3D11ComputeShader> csBvhTraverse;
+            ComPtr<ID3D11ComputeShader> csSwDepth;
+            ComPtr<ID3D11ComputeShader> csSwPayload;
+            ComPtr<ID3D11ComputeShader> csSwPacked;
+            ComPtr<ID3D11ComputeShader> csEmitCovered;
+            ComPtr<ID3D11ComputeShader> csHybridCullMasked;
+            ComPtr<ID3D11ComputeShader> csSwDepthMasked;
+            ComPtr<ID3D11ComputeShader> csSwPayloadMasked;
+            ComPtr<ID3D11ComputeShader> csSwPackedMasked;
+            ComPtr<ID3D11PixelShader> psVisResolve[3];
+            ComPtr<ID3D11PixelShader> psInspectResolve[2];
+            ComPtr<ID3D11PixelShader> psStreamVisResolve[3];
+            ComPtr<ID3D11PixelShader> psVisResolveMasked[3];
+            ComPtr<ID3D11PixelShader> psInspectResolveMasked[2];
+            ComPtr<ID3D11PixelShader> psStreamVisResolveMasked[3];
+            ComPtr<ID3D11VertexShader> vsVisWrite;
+            ComPtr<ID3D11PixelShader> psVisBinResolve[4][3];
+            ComPtr<ID3D11PixelShader> psVisBinInspect[4][2];
+            ComPtr<ID3D11PixelShader> psStreamVisBinResolve[4][3];
+            bool baseReady = false;
+            bool swReady = false;
+            bool swPackedProbed = false;
+            bool swPackedMaskedProbed = false;
+            bool swMaskedReady = false;
+            bool unifiedVisReady = false;
+            bool failed = false;
+            void Reset() noexcept { *this = {}; }
+        } m_wpo;
+        bool m_wpoCutoffActive = false;
+        bool EnsureWpoCutoffShaders(bool needSw, bool needSwMasked, bool needPacked, bool needPackedMasked, bool needUnifiedVis);
         ComPtr<ID3D11PixelShader> m_psLit[2][2];
         struct NativeTarget
         {
@@ -1775,12 +2105,19 @@ namespace snan::viewer
             ComPtr<ID3D11VertexShader> grassVs[2]; // [indexed]
             ComPtr<ID3D11Buffer> constants, zeros;
             std::array<NativeTarget, 5> targets;
-            std::uint32_t width{}, height{}, viewW{}, viewH{};
-            D3D11_VIEWPORT viewport{}; // of the pass these surfaces were drawn in
-            NaniteFrameConstants frame{};
-            DirectX::XMFLOAT4X4 viewProjRel{};
-            UINT mipBiasRow = 36; // Developer shaders require c36.w.
-            bool resolved{}, grass{}, overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
+            std::uint32_t width{}, height{};
+            struct View // what an eye was drawn with, for its overlays
+            {
+                std::uint32_t width{}, height{};
+                D3D11_VIEWPORT viewport{};
+                NaniteFrameConstants frame{};
+                DirectX::XMFLOAT4X4 viewProjRel{};
+                bool resolved{}, grass{}, frontCCW{};
+            };
+            std::array<View, 2> views;
+            std::uint32_t eye{}; // of the last main pass
+            UINT mipBiasIndex = 36 * 4 + 3; // Developer shaders require c36.w.
+            bool overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
             ComPtr<ID3D11Texture2D> sceneDepth, hostCopy, hostCopy16; // the textures the views below belong to
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
             ComPtr<ID3D11UnorderedAccessView> hostCopyUav, hostCopy16Uav;
@@ -1800,6 +2137,9 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csNativeTies;
         bool m_nativeTiesActive{};
         ComPtr<ID3D11PixelShader> m_psScreenShade;
+        ComPtr<ID3D11PixelShader> m_psScreenShadeNear;
+        ComPtr<ID3D11Buffer> m_nearShadowCb;
+        ComPtr<ID3D11SamplerState> m_samplerShadowCmp;
         std::unique_ptr<DistantReuse> m_reuse;
         bool m_reusing{}, m_reuseStale{}, m_reuseFailed{};
         std::uint64_t m_reuseFrame{}; // The host frame that last used it.
@@ -1942,11 +2282,23 @@ namespace snan::viewer
         ComPtr<ID3D11DepthStencilView> m_depthDsv;
         ComPtr<ID3D11ShaderResourceView> m_depthSrv;
         bool m_depthIsReverse = true;
-        ComPtr<ID3D11Texture2D> m_hizTex;
-        ComPtr<ID3D11ShaderResourceView> m_hizSrvAll;
-        std::vector<ComPtr<ID3D11ShaderResourceView>> m_hizMipSrvs;
-        std::vector<ComPtr<ID3D11UnorderedAccessView>> m_hizMipUavs;
-        std::uint32_t m_hizMipCount = 1;
+        // One per eye. The pyramid starts at the corner of the viewport, not of the target.
+        struct HiZHistory {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<ID3D11ShaderResourceView> srvAll;
+            std::vector<ComPtr<ID3D11ShaderResourceView>> mipSrvs;
+            std::vector<ComPtr<ID3D11UnorderedAccessView>> mipUavs;
+            std::uint32_t mipCount = 1;
+            std::uint32_t width = 0, height = 0; // full resolution that the levels were made for
+            std::uint32_t viewW = 0, viewH = 0;  // logical size of the last external main pass
+            DirectX::XMFLOAT4X4 viewProj{};
+            bool valid = false;
+        };
+        std::array<HiZHistory, 2> m_hiz;
+        std::uint32_t m_eye = 0;
+        [[nodiscard]] HiZHistory& Hiz() noexcept { return m_hiz[m_eye]; }
+        void ForgetHiZ() noexcept { for (auto& h : m_hiz) h.valid = false; }
+        [[nodiscard]] HRESULT CreateHiZ(HiZHistory& history, std::uint32_t width, std::uint32_t height);
 
         // Scene buffers
         GpuBuffer m_vertices;
@@ -1962,8 +2314,19 @@ namespace snan::viewer
         GpuBuffer m_cellMask;
         GpuBuffer m_residency;              // GroupResidentBits + asset fully-resident bits (1-word dummy when static)
         GpuBuffer m_streamUploadCmds;       // dynamic uint4 (cluster, dstVertex, dstTriangle, srcWord)
-        GpuBuffer m_streamUploadData;       // dynamic uint words (vertices then packed triangles per cluster)
+        GpuBuffer m_streamBitstreamCmds;    // dynamic BitstreamDecodeCmdGpu (64 B, allocated only when m_stream.bitstream)
+        GpuBuffer m_streamUploadData;       // dynamic uint words (raw V+T or compressed SNBC words)
         ComPtr<ID3D11ComputeShader> m_csStreamScatter;
+        ComPtr<ID3D11ComputeShader> m_csBitstreamDecode;
+        std::string m_bitstreamFallbackReason;
+        std::string m_compressedVramFallbackReason;
+        bool m_forceBitstreamCpuFallbackForTests = false;
+        bool m_forceBitstreamBufferAllocFailForTests = false;
+        std::uint32_t m_forceDecodedCacheUsableSlotsForTests = 0u;
+        DecodedCacheState m_decodedCache;
+        std::array<BitstreamTimingSlot, 8> m_bitstreamTiming{};
+        std::uint32_t m_bitstreamTimingCursor = 0;
+        std::uint64_t m_bitstreamTimingLastFrame = 0;
         StreamingState m_stream;
         GeometryStreamingStats m_streamStats{};
         std::shared_ptr<const DiskBackingStore> m_diskStore;
@@ -2209,8 +2572,6 @@ namespace snan::viewer
         // Frame state
         NaniteFrameConstants m_frame{};
         PrewarmProgress m_prewarm{};
-        DirectX::XMFLOAT4X4 m_prevViewProj{};
-        bool m_prevHiZValid = false;
         bool m_prevReverseZ = true;
         bool m_lastWasWorldMap = false;
         std::uint64_t m_frameIndex = 0;

@@ -18,6 +18,9 @@ using namespace snan;
 using namespace snan::autocook;
 
 namespace {
+// Published one-click-3 key for makeGame(), auto detail, explicit Tamriel.
+constexpr std::uint64_t prePartitionKey = 0x3249e22270364347ull;
+
 struct Folder {
     fs::path path = fs::temp_directory_path() / ("snan-autocook-" + std::to_string(std::random_device{}()));
     Folder() {
@@ -42,6 +45,130 @@ Game makeGame(const fs::path& root) {
     return {root / "Data", root / "lists", root / "SkyrimPrefs.ini"};
 }
 } // namespace
+
+TEST_CASE("Skyrim VR has its own lists and an order of its own", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto local = temp.path / "local", saves = temp.path / "My Games";
+    write(temp.path / "Flat/SkyrimSE.exe", "");
+    write(temp.path / "VR/SkyrimVR.exe", "");
+    write(local / "Skyrim Special Edition/plugins.txt", "*Flat.esp");
+    write(saves / "Skyrim Special Edition/SkyrimPrefs.ini", "[Display]");
+    CHECK_FALSE(FindGame(temp.path / "Flat", local, saves, Store::Steam).vrOrder);
+    const auto fresh = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(fresh.pluginLists.empty());
+    CHECK(fresh.prefs.empty());
+    write(local / "Skyrim VR/plugins.txt", "*VR.esp");
+    write(saves / "Skyrim VR/SkyrimPrefs.ini", "[Display]");
+    const auto vr = FindGame(temp.path / "VR", local, saves, Store::Steam);
+    CHECK(vr.pluginLists == local / "Skyrim VR");
+    CHECK(vr.prefs == saves / "Skyrim VR/SkyrimPrefs.ini");
+    REQUIRE(vr.vrOrder);
+    CHECK(*vr.vrOrder == saves / "Skyrim VR/SKSE/SkyrimNanite-LoadedOrder.txt");
+
+    // Combined folder containing both SkyrimSE.exe and SkyrimVR.exe: explicit vr flag disambiguates cleanly.
+    write(temp.path / "Combined/SkyrimSE.exe", "");
+    write(temp.path / "Combined/SkyrimVR.exe", "");
+    const auto combinedFlat = FindGame(temp.path / "Combined", local, saves, Store::Steam, false);
+    CHECK_FALSE(combinedFlat.vrOrder);
+    CHECK(combinedFlat.pluginLists == local / "Skyrim Special Edition");
+    const auto combinedVr = FindGame(temp.path / "Combined", local, saves, Store::Steam, true);
+    REQUIRE(combinedVr.vrOrder);
+    CHECK(combinedVr.pluginLists == local / "Skyrim VR");
+
+    auto game = makeGame(temp.path);
+    {
+        Settings desktopSettings;
+        desktopSettings.discover = false;
+        CHECK(InputKey(game, MakePlan(game, desktopSettings)) != prePartitionKey);
+    }
+    const Plan plan;
+    const auto flat = InputKey(game, plan);
+    const ModOrganizer sharedMo2{"E:/MO2", "Default"};
+    const auto flatProfile = ProfileId(game, sharedMo2);
+    const auto flatDirectProfile = ProfileId(game, {});
+    game.vrOrder = temp.path / "loaded.txt";
+    CHECK(ProfileId(game, sharedMo2) != flatProfile);
+    CHECK(ProfileId(game, {}) != flatDirectProfile);
+    const auto first = InputKey(game, plan);
+    CHECK(first != flat);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndawnguard.esm\nhearthfires.esm\ndragonborn.esm\nskyrimvr.esm\nmod.esp\n");
+    CHECK(InputKey(game, plan) == first);
+    write(*game.vrOrder, "skyrim.esm\nupdate.esm\ndragonborn.esm\nhearthfires.esm\ndawnguard.esm\nskyrimvr.esm\n");
+    CHECK(InputKey(game, plan) != first);
+
+    BakeRequest request;
+    request.game = game;
+    const auto given = CookArguments(request, "Tamriel", {}, "out");
+    const auto at = std::ranges::find(given, L"--vr-order");
+    REQUIRE(at != given.end());
+    CHECK(*std::next(at) == game.vrOrder->wstring());
+    request.game.vrOrder.reset();
+    CHECK_FALSE(std::ranges::contains(CookArguments(request, "Tamriel", {}, "out"), L"--vr-order"));
+}
+
+// SKSE for Skyrim VR loads its plugins from its own DllMain, where no new thread can start.
+TEST_CASE("A finished build is checked while Windows loads a library", "[synthetic][autocook][vr]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const Plan plan = MakePlan(game, {});
+    const auto folder = temp.path / "cache/Profile-1";
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    for (int i = 0; i < 2000; ++i) { // enough to be split up
+        const auto name = std::format("{:04}.nif", i);
+        write(game.data / "meshes" / name, "mesh");
+        sources.assets.push_back(pipeline::IdentifyProfileFile("meshes\\" + name, game.data / "meshes" / name));
+    }
+    for (const auto* id : {"0000003C", "02000800", "04000BB5"}) {
+        const auto world = folder / "build-1" / id;
+        write(world / "world.swld", "placements");
+        write(world / "world.sman", "geometry");
+        pipeline::SaveProfileSources(world / "world.ssrc", sources);
+    }
+    Record record;
+    record.build = "build-1";
+    record.key = InputKey(game, plan);
+    SaveRecord(folder, record);
+
+    const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto lock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*)>(GetProcAddress(ntdll, "LdrLockLoaderLock"));
+    const auto unlock = reinterpret_cast<LONG(NTAPI*)(ULONG, ULONG_PTR)>(GetProcAddress(ntdll, "LdrUnlockLoaderLock"));
+    REQUIRE(lock);
+    REQUIRE(unlock);
+    // A bounded escape keeps a blocking regression from hanging the suite.
+    const auto running = CreateEventW(nullptr, TRUE, FALSE, nullptr), done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::jthread watchdog([&] {
+        SetEvent(running);
+        if (WaitForSingleObject(done, 20000) == WAIT_OBJECT_0) return;
+        constexpr char text[] = "The check waits for a thread that cannot start\n";
+        DWORD written{};
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, sizeof(text) - 1, &written, nullptr);
+        TerminateProcess(GetCurrentProcess(), 3);
+    });
+    WaitForSingleObject(running, INFINITE);
+    std::string reasons[2];
+    bool current[2]{};
+    ULONG_PTR cookie{};
+    const auto locked = lock(0, nullptr, &cookie);
+    for (int changed = 0; changed < 2; ++changed) {
+        if (changed) write(game.data / "meshes/1500.nif", "another mesh");
+        const auto v = Inspect(game, plan, folder);
+        current[changed] = v.Current();
+        reasons[changed] = v.reason;
+    }
+    if (locked >= 0) unlock(0, cookie);
+    SetEvent(done);
+    watchdog.join();
+    CloseHandle(running);
+    CloseHandle(done);
+    REQUIRE(locked >= 0);
+    INFO(reasons[0]);
+    CHECK(current[0]);
+    CHECK_FALSE(current[1]);
+    CHECK(reasons[1].contains("1500.nif"));
+}
 
 TEST_CASE("A GOG cache never borrows the Steam load order or preferences", "[synthetic][autocook][runtime]") {
     Folder temp;
@@ -131,7 +258,7 @@ TEST_CASE("First-launch winter inputs change the builder copy and the reminder i
     const auto game = makeGame(temp.path);
     const auto plugins = game.data / "SKSE/Plugins", tamriel = temp.path / "cache/0000003C";
     const auto ini = plugins / "po3_SeasonsOfSkyrim.ini", list = game.data / "Seasons/MainFormSwap_WIN.ini";
-    const auto intro = [](const Plan& plan) { return std::wstring_view(BuilderIntroduction(plan, false, false)); };
+    const auto intro = [](const Plan& plan) { return std::wstring_view(BuilderIntroduction(plan, false, {})); };
     CHECK(intro(MakePlan(game, {})).contains(L"This happens once"));
     write(plugins / "po3_SeasonsOfSkyrim.dll", "");
     const auto first = MakePlan(game, {});
@@ -163,7 +290,7 @@ TEST_CASE("First-launch winter inputs change the builder copy and the reminder i
     startup.winterRestartNotice = WinterRestartNotice(second, tamriel);
     CHECK(startup.SeasonWarnings(SeasonNotice(game.data, tamriel, "sum", false)).empty());
     CHECK(SeasonNotice(game.data, tamriel, "win", true).contains("Winter grass fallback."));
-    CHECK(std::wstring_view(BuilderIntroduction(second, true, false)).contains(L"Unchanged models"));
+    CHECK(std::wstring_view(BuilderIntroduction(second, true, {})).contains(L"Unchanged models"));
 
     REQUIRE(fs::remove(ini));
     CHECK(MakePlan(game, {}).winterUpdatePending); // Only the settings are missing.
@@ -669,7 +796,7 @@ TEST_CASE("Only opted-in Tamriel and published seasons require complete terrain 
     CHECK(inspect().Current());
 }
 
-TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synthetic][autocook][startup-cache]") {
+TEST_CASE("Serial startup gates warm cache reads on the cook recipe", "[synthetic][autocook][startup-cache][cache-upgrade]") {
     Folder temp;
     const auto game = makeGame(temp.path);
     Settings settings;
@@ -689,8 +816,7 @@ TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synt
     const std::vector<std::string> early{"InputKey", "ReadRecords"};
     Record record;
     record.build = "build-1";
-    record.key = 0x3249e22270364347ull; // Published key for makeGame(), Tamriel only.
-    REQUIRE(InputKey(game, plan) == record.key);
+    record.key = InputKey(game, plan);
     SaveFailure(folder, {record.key, "No space"});
     CHECK(inspect().failed == "No space");
     CHECK(phases == early);
@@ -706,6 +832,21 @@ TEST_CASE("Serial startup gates warm cache reads on the one-click-3 key", "[synt
         write(dir / "world.sman", "geometry");
         pipeline::SaveProfileSources(dir / "world.ssrc", sources);
     }
+    // Even a complete warm cache can be missing entire models. The loader-lock
+    // check must request a full refresh before reading sources or adding visits.
+    auto old = record;
+    old.key = prePartitionKey;
+    SaveRecord(folder, old);
+    SaveFailure(folder, {old.key, "Old build failed"});
+    const auto stale = inspect();
+    CHECK_FALSE(stale.Current());
+    CHECK(stale.failed.empty());
+    CHECK(stale.reason == restPoseReason);
+    CHECK(std::wstring_view(BuilderIntroduction(plan, true, stale.reason)).contains(L"trees and grass"));
+    CHECK(stale.additions.empty());
+    CHECK(stale.key == record.key);
+    CHECK(phases == early);
+    CHECK(Inspect(game, plan, folder).reason == stale.reason);
     SaveRecord(folder, record);
     REQUIRE(inspect().Current());
     CHECK_FALSE(ReadText(folder / "cache.ini").contains("IdentityWarning="));
@@ -939,11 +1080,119 @@ TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "
     CHECK_FALSE(upgrade.Current());
     CHECK(upgrade.additions.empty());
     CHECK(upgrade.key != record->key);
-    // Published one-click-3 key for the same inputs. Old failures must not invalidate a working cache.
-    record->key = 0x3249e22270364347ull;
+    // Old failures must not invalidate a working cache.
+    record->key = upgrade.key;
     SaveRecord(folder, *record);
     write(folder / "failed.ini", "[Failed]\r\nKey=3249e22270364347\r\nMessage=Old failure\r\n");
     CHECK(Inspect(game, plan, folder).Current());
+}
+
+TEST_CASE("Refreshing an old profile respects manual mode and keeps the last successful build",
+          "[synthetic][autocook][cache-upgrade]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto ini = temp.path / "SkyrimNanite.ini", profile = temp.path / "cache";
+    const auto world = profile / "build-1/0000003C";
+    write(ini, "[Cache]\nWorlds=Tamriel\nAutoBuild=false\n");
+    const auto manual = MakePlan(game, Settings::Load(ini, {}));
+    REQUIRE_FALSE(manual.automatic);
+    REQUIRE(manual.worlds == std::vector<std::string>{"Tamriel"});
+    write(world / "world.swld", "placements");
+    write(world / "world.sman", "geometry");
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.full = {"skyrim.esm"};
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    pipeline::SaveProfileSources(world / "world.ssrc", sources);
+    Record record;
+    record.build = "build-1";
+    record.key = prePartitionKey;
+    SaveRecord(profile, record);
+    const auto before = ReadText(profile / "cache.ini");
+    const auto off = Inspect(game, manual, profile, InspectionMode::SerialStartup);
+    CHECK_FALSE(off.Current());
+    CHECK(off.reason.contains("tree"));
+    CHECK(skse::BuilderDisabledReason(manual, true).contains("AutoBuild=true"));
+    CHECK(off.additions.empty());
+    CHECK(RebuildReason(profile).empty());
+
+    auto automatic = manual;
+    automatic.automatic = true;
+    CHECK(skse::BuilderDisabledReason(automatic, true).empty());
+    CHECK_FALSE(skse::BuilderDisabledReason(automatic, false).empty());
+    const auto refresh = Inspect(game, automatic, profile);
+    CHECK(refresh.build == world.parent_path());
+    CHECK(refresh.key == off.key);
+    REQUIRE(refresh.key != prePartitionKey);
+    BakeRequest r;
+    r.game = game;
+    r.plan = automatic;
+    r.plan.detail = record.detail;
+    r.folder = r.previous = profile;
+    r.tools = temp.path / "missing-tools";
+    r.log = temp.path / "build.log";
+    r.key = refresh.key;
+    REQUIRE(IsRestPoseUpgrade(record.key, r.key));
+    auto replacement = record;
+    replacement.build = "build-2";
+    replacement.key = InputKey(game, automatic);
+    const auto stage = [&] {
+        const auto next = profile / "build-2.tmp/0000003C";
+        write(next / "world.swld", "placements");
+        write(next / "world.sman", "corrected geometry");
+        pipeline::SaveProfileSources(next / "world.ssrc", sources);
+    };
+    SECTION("cancel before the first world") {
+        std::stop_source cancel;
+        cancel.request_stop();
+        CHECK(Bake(r, [](const BakeProgress&) {}, cancel.get_token()).code == Skipped);
+    }
+    SECTION("tool unavailable") {
+        CHECK(Bake(r, [](const BakeProgress&) {}, {}).code == Failed);
+    }
+    SECTION("cannot publish cache.ini") {
+        stage();
+        fs::create_directory(profile / "cache.ini.tmp");
+        REQUIRE_THROWS(PublishReplacement(r, replacement, r.plan.worlds, refresh.build));
+        CHECK_FALSE(fs::exists(profile / "build-2"));
+        fs::remove(profile / "cache.ini.tmp");
+    }
+    SECTION("a failed optional world or season cannot displace its last good copy") {
+        stage();
+        auto selected = r;
+        if (GENERATE(false, true)) {
+            write(world / "world.txt", "Tamriel");
+            write(world / "win/world.ssrc", "winter");
+            selected.plan.seasons.push_back("win");
+        } else {
+            write(refresh.build / "01000041/world.txt", "Island");
+            write(refresh.build / "01000041/world.ssrc", "island");
+            selected.plan.worlds.push_back("Island");
+        }
+        REQUIRE_THROWS(PublishReplacement(selected, replacement, selected.plan.worlds, refresh.build));
+        CHECK_FALSE(fs::exists(profile / "build-2"));
+    }
+    SECTION("same failed inputs are retried on explicit request") {
+        SaveFailure(profile, {refresh.key, "No space", FailureFingerprint(game)});
+        const auto failed = Inspect(game, automatic, profile);
+        CHECK_FALSE(failed.Current());
+        CHECK(failed.failed == "No space");
+        RequestRebuild(profile, "Try again");
+        CHECK(Inspect(game, automatic, profile).failed.empty());
+        ClearRequests(profile);
+    }
+    CHECK(ReadText(profile / "cache.ini") == before);
+    CHECK(ReadText(world / "world.sman") == "geometry");
+    CHECK(Inspect(game, automatic, profile).reason == refresh.reason);
+    // The explicit Tamriel list can omit deselected worlds. Publish once, using
+    // the builder's key, then check the actual new record in both startup modes.
+    stage();
+    PublishReplacement(r, replacement, r.plan.worlds, refresh.build);
+    const auto done = Inspect(game, automatic, profile);
+    CHECK(done.Current());
+    CHECK(done.build == profile / "build-2");
+    CHECK(ReadText(done.build / "0000003C/world.sman") == "corrected geometry");
+    CHECK(Inspect(game, manual, profile, InspectionMode::SerialStartup).Current());
 }
 
 TEST_CASE("A visit adds only the requested world to an unchanged build", "[synthetic][autocook]") {

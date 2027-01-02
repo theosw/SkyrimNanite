@@ -1,7 +1,9 @@
 # Game versions
 
-This build accepts the six exact combinations below. Install SKSE64 for your
-store and game version, plus the Address Library table for that executable.
+This build accepts the six desktop SE/AE combinations below, plus **experimental
+Skyrim VR 1.4.15** when built with `SNAN_VR=ON` (the standard `0.5.0` single-DLL
+package). Install SKSE64 (or SKSEVR 2.0.12 on VR) for your store and game version,
+plus the matching Address Library table for that executable.
 **Experimental** means the plugin accepts the version and keeps its hook
 checks enabled. A successful launch alone does not establish that every
 rendering feature works.
@@ -16,8 +18,13 @@ rendering feature works.
 | Steam 1.7.104 | **Experimental** | 1.7.104.0 | 1.7.104.0 | 42/42 offline checks on the unmodified depot executable |
 
 Some players report success on 1.7.x. Only **1.7.104** is enabled in that
-series. 1.7.99, other unlisted builds, VR, Epic and Game Pass are excluded.
-All four experimental profiles still need reproducible in-game checks.
+series. 1.7.99, other unlisted builds, Epic and Game Pass are excluded. Skyrim VR
+1.4.15 (`1.4.15.1` SKSEVR / `1.4.15.0` file version) is admitted only when the
+plugin is [built with `SNAN_VR=ON`](SKYRIM_VR.md) and remains experimental
+(`experimental VR port, headset validation pending`; `scripts/runtime_audit.py`
+does not audit `SkyrimVR.exe`, and offline query/pair checks are separate from
+in-headset validation).
+All experimental profiles still need reproducible in-game checks.
 
 ## If you try an experimental version
 
@@ -33,6 +40,7 @@ Review paths for personal details before sharing.
 
 - Steam logs to `Documents\My Games\Skyrim Special Edition\SKSE\SkyrimNanite.log`.
 - GOG logs to `Documents\My Games\Skyrim Special Edition GOG\SKSE\SkyrimNanite.log`.
+- Skyrim VR logs to `Documents\My Games\Skyrim VR\SKSE\SkyrimNanite.log`.
 - The automatic builder logs to `%LOCALAPPDATA%\SkyrimNanite\Logs\build.log`.
   Install the included builder and DLL together. The plugin passes the verified
   store to the startup and background builds. On GOG the builder reads only
@@ -102,7 +110,7 @@ as supplied. A stock 1.6.1170 file failed most code checks, while the retained
 drawing conclusions about the running game.
 
 The DLL check reads the exports and exercises Query with a stand-in SKSE
-interface in 44 game/editor cases. Unit tests cover all 36 pairings of the
+interface in 46 game/editor cases. Unit tests cover all 36 pairings of the
 six SKSE and file identities. These tests do not run Load inside Skyrim.
 Keep the exact executable SHA-256 and table hashes with the profiles when
 recording new evidence. A complete offline pass alone leaves the support

@@ -63,8 +63,13 @@ bool PlacementAllowed(InstanceBounds b, uint index)
 // Group-shared allocation & telemetry
 // ---------------------------------------------------------------------------
 groupshared uint gsStat[NANITE_STAT_COUNT];
+#ifdef SW_MASKED
+groupshared uint gsAlloc[4];
+groupshared uint gsAllocBase[4];
+#else
 groupshared uint gsAlloc[3];
 groupshared uint gsAllocBase[3];
+#endif
 groupshared uint gsBucketTris[NANITE_MAX_BUCKETS];
 groupshared uint gsBucketBase[NANITE_MAX_BUCKETS];
 #ifdef NANITE_INDEX_COVERAGE
@@ -77,11 +82,19 @@ void InitGroupShared(uint gi)
     {
         gsStat[gi] = 0;
     }
+#ifdef SW_MASKED
+    if (gi < 4)
+    {
+        gsAlloc[gi] = 0;
+        gsAllocBase[gi] = 0;
+    }
+#else
     if (gi < 3)
     {
         gsAlloc[gi] = 0;
         gsAllocBase[gi] = 0;
     }
+#endif
     if (gi < NANITE_MAX_BUCKETS)
     {
         gsBucketTris[gi] = 0;
@@ -178,8 +191,12 @@ uint3 EmitDispatchDims(uint groups)
 // ---------------------------------------------------------------------------
 uint HiZTestBox(float3 bmin, float3 bmax, NaniteInstance inst, float4x4 viewProj)
 {
+#if NANITE_WPO_CUTOFF
+    const float swayPad = TreeSwayPad(inst);
+#else
     const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
         ? (1.6f * TreeWind.z) : 0.0f;
+#endif
     [branch] if (swayPad > 0.0f)
     {
         const float3 rx = float3(inst.world0.x, inst.world1.x, inst.world2.x);
@@ -729,8 +746,12 @@ bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
            span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
 #else
 #ifdef SW_MASKED
+#if NANITE_WPO_CUTOFF
+    const float swayPad = TreeSwayPad(inst);
+#else
     const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
         ? (1.6f * TreeWind.z) : 0.0f;
+#endif
     float2 lo = 1e30f, hi = -1e30f;
     bool inside = true;
     if (swayPad > 0.0f)
@@ -852,8 +873,12 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
     }
 
     const float3 centerW = TransformPoint(inst, c.center);
+#if NANITE_WPO_CUTOFF
+    const float swayPad = TreeSwayPad(inst);
+#else
     const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
         ? (1.6f * TreeWind.z) : 0.0f;
+#endif
     if (!SphereInFrustum(centerW, c.radius * inst.maxScale + swayPad))
     {
         RequestVisibleRefinement(requestGroup, inst);
@@ -932,6 +957,10 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
     triCount = ClusterTriangleCount(c);
 #if defined(NANITE_HYBRID) || defined(NANITE_INDEX_COVERAGE)
     if (software && (MaterialFlags(material) & MATERIAL_FLAG_DOUBLE_SIDED)) coverage |= 0x80000000u;
+#ifdef SW_MASKED
+    if (software && (MaterialFlags(material) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_FOLIAGE)) != 0u)
+        coverage |= 0x40000000u;
+#endif
 #endif
     lodLevel = ClusterLodLevel(c);
     return OUT_DRAW;
@@ -986,7 +1015,11 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     // Only per-pixel raster needs a separate queue. Indexed coverage
     // preserves the unfiltered offsets for a multi-window fallback.
-#ifdef NANITE_HYBRID
+#if defined(NANITE_HYBRID) && defined(SW_MASKED)
+    const bool visibility = software;
+    const bool visMasked = software && ((coverage & 0x40000000u) != 0u);
+    const uint allocIdx = visibility ? (visMasked ? 3u : 2u) : 0u;
+#elif defined(NANITE_HYBRID)
     const bool visibility = software;
 #else
     const bool visibility = false;
@@ -996,7 +1029,11 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint localDefer = 0;
     if (outcome == OUT_DRAW)
     {
+#if defined(NANITE_HYBRID) && defined(SW_MASKED)
+        InterlockedAdd(gsAlloc[allocIdx], 1, localSurvivor);
+#else
         InterlockedAdd(gsAlloc[visibility ? 2 : 0], 1, localSurvivor);
+#endif
     }
     else if (outcome == OUT_DEFER)
     {
@@ -1026,18 +1063,34 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         WorkState.InterlockedAdd(WS_SW_TOTAL, gsAlloc[2], start);
         gsAllocBase[2] = start;
     }
+#ifdef SW_MASKED
+    if (gi == 3 && gsAlloc[3])
+    {
+        uint start;
+        WorkState.InterlockedAdd(WS_SW_MASKED_TOTAL, gsAlloc[3], start);
+        gsAllocBase[3] = start;
+    }
+#endif
 #endif
     GroupMemoryBarrierWithGroupSync();
 
     // Round 2: bucket-local triangle ranges (only for survivors that actually own a slot).
+#if defined(NANITE_HYBRID) && defined(SW_MASKED)
+    const uint survivorSlot = gsAllocBase[allocIdx] + localSurvivor;
+    const bool emit = outcome == OUT_DRAW && survivorSlot < SurvivorCapacity;
+#else
     const uint survivorSlot = gsAllocBase[visibility ? 2 : 0] + localSurvivor;
     const bool emit = outcome == OUT_DRAW && survivorSlot < (visibility ? 2u : 1u) * SurvivorCapacity;
+#endif
     uint localTri = 0;
     if (emit)
     {
         if (software)
         {
-#ifdef NANITE_HYBRID
+#if defined(NANITE_HYBRID) && defined(SW_MASKED)
+            SwSurvivors[(visMasked ? SurvivorCapacity : 0u) + survivorSlot] =
+                uint2(instanceIndex, clusterIndex | (coverage & 0x80000000u));
+#elif defined(NANITE_HYBRID)
             SwSurvivors[survivorSlot] = uint2(instanceIndex, clusterIndex | (coverage & 0x80000000u));
 #endif
             AddStat(STAT_SOFTWARE_CLUSTERS, 1);
@@ -1230,8 +1283,17 @@ void BucketPrefixCS(uint gi : SV_GroupIndex)
             WorkState.Store(WS_P1_TOTAL_TRIS, min(gsTotal, VisibleTriCapacity));
         }
 #ifdef NANITE_HYBRID
+#ifdef SW_MASKED
+        const uint swOp = min(WorkState.Load(WS_SW_TOTAL), SurvivorCapacity);
+        const uint swMask = min(WorkState.Load(WS_SW_MASKED_TOTAL), SurvivorCapacity);
+        WorkState.Store(WS_SW_TOTAL, swOp);
+        WorkState.Store(WS_SW_MASKED_TOTAL, swMask);
+        IndirectArgs.Store3(ARGS_SW_DEPTH, DispatchDims(swOp));
+        WorkState.Store3(WS_SW_MASKED_ARGS, DispatchDims(swMask));
+#else
         const uint sw = min(WorkState.Load(WS_SW_TOTAL), SurvivorCapacity * 2u);
         IndirectArgs.Store3(ARGS_SW_DEPTH, DispatchDims(sw));
+#endif
 #endif
         const uint survivors = min(WorkState.Load(phaseIdx == 0 ? WS_P1_SURVIVORS : WS_P2_SURVIVORS), SurvivorCapacity);
 #if defined(NANITE_HYBRID) && NANITE_INDEXED

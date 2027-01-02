@@ -120,12 +120,84 @@ public:
     [[nodiscard]] std::uint32_t ActivePages() const noexcept {
         return m_pageCount - static_cast<std::uint32_t>(m_freePages.size());
     }
+    [[nodiscard]] std::uint32_t FreePageCount() const noexcept {
+        return static_cast<std::uint32_t>(m_freePages.size());
+    }
     [[nodiscard]] std::uint32_t TotalPages() const noexcept { return m_pageCount; }
+    [[nodiscard]] std::uint32_t ClassCount() const noexcept {
+        return static_cast<std::uint32_t>(m_classes.size());
+    }
+
+    [[nodiscard]] std::uint8_t HandleClass(const CompactAllocHandle& h) const noexcept {
+        if (!h.Valid() || h.page == kCompactZeroPage || h.page >= m_pageCount) return kNoClass;
+        return m_pages[h.page].classIdx;
+    }
+
+    [[nodiscard]] std::uint32_t HandleSlottedUnits(const CompactAllocHandle& h) const noexcept {
+        if (!h.Valid() || h.page == kCompactZeroPage || h.page >= m_pageCount) return 0u;
+        return m_pages[h.page].slotSize;
+    }
+
+    [[nodiscard]] bool HandleFreesWholePage(const CompactAllocHandle& h, std::uint32_t groupSlotsOnPage = 1u) const noexcept {
+        if (!h.Valid() || h.page == kCompactZeroPage || h.page >= m_pageCount) return false;
+        const Page& p = m_pages[h.page];
+        return p.classIdx != kNoClass && p.usedCount > 0u && p.usedCount <= groupSlotsOnPage;
+    }
 
     struct ClassNeed {
         std::array<std::uint32_t, kAllClasses.size() + 1u> counts{};
         bool valid = true;
     };
+
+    [[nodiscard]] std::uint64_t TotalNeededSlottedUnits(const ClassNeed& need) const noexcept {
+        std::uint64_t total = 0ull;
+        for (std::size_t i = 0; i < m_classes.size(); ++i) {
+            total += static_cast<std::uint64_t>(need.counts[i]) * m_classes[i];
+        }
+        return total;
+    }
+
+    [[nodiscard]] std::uint32_t ComputeDeficitClassMask(const ClassNeed& need) const noexcept {
+        if (!need.valid) return 0u;
+        auto freeSlots = m_freeSlotCount;
+        std::uint64_t availPages = m_freePages.size();
+        std::uint32_t deficitMask = 0u;
+        for (int cls = static_cast<int>(m_classes.size()) - 1; cls >= 0; --cls) {
+            std::uint32_t rem = need.counts[static_cast<std::size_t>(cls)];
+            if (rem == 0u) continue;
+            const std::uint32_t direct = std::min(rem, freeSlots[static_cast<std::size_t>(cls)]);
+            rem -= direct;
+            freeSlots[static_cast<std::size_t>(cls)] -= direct;
+            if (rem > 0u && availPages > 0ull) {
+                const std::uint32_t cap = m_pageUnits / m_classes[static_cast<std::size_t>(cls)];
+                if (cap == 0u) {
+                    deficitMask |= (1u << static_cast<std::uint32_t>(cls));
+                    continue;
+                }
+                const std::uint64_t pagesNeeded = (static_cast<std::uint64_t>(rem) + cap - 1ull) / cap;
+                const std::uint64_t usePages = std::min(pagesNeeded, availPages);
+                availPages -= usePages;
+                const std::uint64_t gained = usePages * cap;
+                if (gained >= rem) {
+                    freeSlots[static_cast<std::size_t>(cls)] += static_cast<std::uint32_t>(gained - rem);
+                    rem = 0u;
+                } else {
+                    rem -= static_cast<std::uint32_t>(gained);
+                }
+            }
+            if (rem > 0u) {
+                for (std::size_t b = static_cast<std::size_t>(cls) + 1u; b < m_classes.size() && rem > 0u; ++b) {
+                    const std::uint32_t borrowed = std::min(rem, freeSlots[b]);
+                    freeSlots[b] -= borrowed;
+                    rem -= borrowed;
+                }
+            }
+            if (rem > 0u) {
+                deficitMask |= (1u << static_cast<std::uint32_t>(cls));
+            }
+        }
+        return deficitMask;
+    }
 
     [[nodiscard]] ClassNeed ComputeNeed(std::span<const std::uint32_t> counts) const noexcept {
         ClassNeed need{};

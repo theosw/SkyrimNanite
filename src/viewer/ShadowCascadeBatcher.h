@@ -76,6 +76,13 @@ namespace snan::viewer
         bool enableSwRaster = false;
         float swMaxClusterExtentPx = 12.0f;
         bool enableVsmPageCache = false;
+        // Track 2 M0 (strictly opt-in, default-OFF; replay/test opt-in when sync shadow shader compile is enabled):
+        // UE 5.8 WPO Disable Distance for swaying tree casters (kShadowFlagTreeSway). Trees at XY distance >=
+        // treeSwayDisableDistance from wpoCameraPos are 100% static and dirty 0 VSM-Lite pages even while wind blows.
+        DirectX::XMFLOAT4 treeWind{ 0.0f, 0.0f, 0.0f, 0.0f }; // xy = wind dir, z = amplitude (0 = off), w = time
+        DirectX::XMFLOAT3 wpoCameraPos{ 0.0f, 0.0f, 0.0f };
+        bool hasWpoCameraPos = false;
+        float treeSwayDisableDistance = 0.0f;
     };
 
     struct ShadowCascadeStats
@@ -183,6 +190,20 @@ namespace snan::viewer
         void SetForceVsmScratchFailureForTests(bool force) noexcept { m_forceVsmScratchFailure = force; }
 
         bool IsDagMode() const noexcept { return m_dagMode; }
+        bool RanSwRasterLastFrame() const noexcept { return m_ranSwThisFrame; }
+        bool RanVsmPageCacheLastFrame() const noexcept { return m_ranVsmThisFrame; }
+        bool RanMultiViewLastFrame() const noexcept { return m_ranMvThisFrame; }
+        std::uint64_t LastActivityFrame() const noexcept { return m_activityFrame; }
+        bool HasActivityFrame() const noexcept { return m_hasActivityFrame; }
+        // True when at least one cascade executed on currentFrame or the immediately preceding frame
+        // (tolerating shadow-before-main or shadow-after-main order while clearing stale flags when idle).
+        bool ActivityIsFresh(std::uint64_t currentFrame) const noexcept
+        {
+            if (!m_hasActivityFrame) {
+                return false;
+            }
+            return currentFrame == 0u || (currentFrame >= m_activityFrame && (currentFrame - m_activityFrame) <= 1u);
+        }
 
         // O(1) CPU update; the 1-bit-per-instance hidden mask is re-uploaded lazily (a few bytes) on the next
         // RenderCascade. Returns false for an out-of-range index or without a scene.
@@ -267,6 +288,10 @@ namespace snan::viewer
             std::uint32_t activeListCount = 0;
             std::uint64_t activeListHash = 0;
             std::array<std::uint32_t, 8> pendingDirtyMask{};
+            // Track 2 M0: per-sway-instance previous-frame active sway state (enables one-shot
+            // invalidation on swaying->static transitions so cached pages never freeze a deflected pose).
+            std::vector<std::uint8_t> prevSwaying;
+            float prevSwayAmp = 0.0f;
         };
 
         struct CascadeRing
@@ -297,6 +322,7 @@ namespace snan::viewer
 
         bool CompileShaders(const std::filesystem::path& shaderDir, std::string* outError);
         bool EnsureDagShaders(std::string* outError);
+        bool EnsureDagWpoShaders(std::string* outError = nullptr);
         bool EnsureDagStaticBuffers(std::string* outError);
         bool EnsureSwRasterResources(std::uint32_t quadW, std::uint32_t quadH, std::string* outError);
         struct VsmQuadTarget;
@@ -304,6 +330,7 @@ namespace snan::viewer
             std::string* outError);
         VsmQuadTarget* EnsureVsmScratch(std::uint32_t quadW, std::uint32_t quadH);
         bool EnsureMultiViewResources(std::uint32_t viewCount, std::string* outError);
+        bool EnsureMultiViewWpoShaders(std::string* outError = nullptr);
         bool EnsureMultiViewStaticBuffers(std::string* outError);
         bool EnsureMultiViewScratchCapacity(std::uint32_t viewCount);
         bool EnsureM2CommonStates();
@@ -344,6 +371,17 @@ namespace snan::viewer
         ComPtr<ID3D11VertexShader> m_vsDagParabolicAlpha;
         ComPtr<ID3D11PixelShader> m_psDagAlpha;
         ComPtr<ID3D11Buffer> m_dagCascadeCB;
+        // Track 2 M0: lazily compiled NANITE_SHADOW_WPO=1 variants (0 VRAM/compile cost when no swaying casters; replay/test opt-in).
+        bool m_dagWpoShadersCompiled = false;
+        bool m_dagWpoShadersFailed = false;
+        ComPtr<ID3D11ComputeShader> m_csDagInstCullWpo;
+        ComPtr<ID3D11ComputeShader> m_csDagGroupClusterCullWpo;
+        ComPtr<ID3D11ComputeShader> m_csDagCoarseFallbackWpo;
+        ComPtr<ID3D11VertexShader> m_vsDagDepthWpo;
+        ComPtr<ID3D11VertexShader> m_vsDagAlphaWpo;
+        ComPtr<ID3D11VertexShader> m_vsDagParabolicDepthWpo;
+        ComPtr<ID3D11VertexShader> m_vsDagParabolicAlphaWpo;
+        ComPtr<ID3D11Buffer> m_dagWpoCascadeCB;
         ComPtr<ID3D11Buffer> m_dagCounters;
         ComPtr<ID3D11ShaderResourceView> m_dagCountersSrv;
         ComPtr<ID3D11UnorderedAccessView> m_dagCountersUav;
@@ -389,6 +427,15 @@ namespace snan::viewer
         std::uint64_t m_dagSumLeafTris = 0;
         std::array<bool, kBucketCount> m_dagBucketUsed{};
         std::vector<std::array<float, 4>> m_dagWorldSpheres;
+        struct DagSwayInstance
+        {
+            std::uint32_t instanceIndex = 0;
+            float originX = 0.0f;
+            float originY = 0.0f;
+            std::array<float, 4> worldSphere{};
+        };
+        std::vector<DagSwayInstance> m_dagSwayInstances;
+        std::vector<std::uint8_t> m_dagIsSwayInstance;
 
         // Track A M2: lazily allocated SW micro-tri shadow depth rasterizer (0 VRAM when default-OFF).
         bool m_allowSyncM2M3Compile = true;
@@ -442,7 +489,13 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csMvCoarseFallback;
         ComPtr<ID3D11ComputeShader> m_csMvFinalizeRetry;
         ComPtr<ID3D11ComputeShader> m_csMvEmitIndices;
+        bool m_mvWpoShadersCompiled = false;
+        bool m_mvWpoShadersFailed = false;
+        ComPtr<ID3D11ComputeShader> m_csMvInstCullWpo;
+        ComPtr<ID3D11ComputeShader> m_csMvGroupClusterCullWpo;
+        ComPtr<ID3D11ComputeShader> m_csMvCoarseFallbackWpo;
         ComPtr<ID3D11Buffer> m_mvCB;
+        ComPtr<ID3D11Buffer> m_mvWpoCB;
         ComPtr<ID3D11Buffer> m_mvCounters;
         ComPtr<ID3D11UnorderedAccessView> m_mvCountersUav;
         ComPtr<ID3D11Buffer> m_mvArgs;
@@ -502,6 +555,32 @@ namespace snan::viewer
 
         std::vector<std::pair<D3D11_RASTERIZER_DESC, ComPtr<ID3D11RasterizerState>>> m_rsCache;
         std::array<CascadeRing, kMaxShadowCascades> m_rings{};
+        void RecordFrameActivity(std::uint64_t sourceFrame, bool sw, bool vsm, bool mv) noexcept
+        {
+            if (sourceFrame != 0u) {
+                if (!m_hasActivityFrame || sourceFrame != m_activityFrame) {
+                    m_ranSwThisFrame = false;
+                    m_ranVsmThisFrame = false;
+                    m_ranMvThisFrame = false;
+                    m_activityFrame = sourceFrame;
+                    m_hasActivityFrame = true;
+                }
+                m_ranSwThisFrame = m_ranSwThisFrame || sw;
+                m_ranVsmThisFrame = m_ranVsmThisFrame || vsm;
+                m_ranMvThisFrame = m_ranMvThisFrame || mv;
+            } else {
+                m_hasActivityFrame = false;
+                m_activityFrame = 0u;
+                m_ranSwThisFrame = sw;
+                m_ranVsmThisFrame = vsm;
+                m_ranMvThisFrame = mv;
+            }
+        }
+        bool m_hasActivityFrame = false;
+        std::uint64_t m_activityFrame = 0u;
+        bool m_ranSwThisFrame = false;
+        bool m_ranVsmThisFrame = false;
+        bool m_ranMvThisFrame = false;
         bool m_initialized = false;
     };
 }

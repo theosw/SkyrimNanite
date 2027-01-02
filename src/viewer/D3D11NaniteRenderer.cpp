@@ -230,21 +230,21 @@ namespace snan::viewer
             return k;
         }
 
-        // Public interface IDs from NVIDIA/nvapi nvapi_interface.h. Keep the
-        // extension local to this thread and this one CreateComputeShader.
-        // No global slot changes on a game device shared with other plugins.
-        ComPtr<ID3D11ComputeShader> TryCreatePackedRaster(ID3D11Device* device, const std::filesystem::path& dir)
+        using NvapiSetLocalSlotFn = int (__cdecl*)(IUnknown*, unsigned);
+
+        bool QueryNvapiUint64AtomicSupported(ID3D11Device* device, NvapiSetLocalSlotFn* outSetLocalSlot)
         {
+            if (outSetLocalSlot) *outSetLocalSlot = nullptr;
+            if (!device) return false;
             ComPtr<IDXGIDevice> dxgi;
             ComPtr<IDXGIAdapter> adapter;
             DXGI_ADAPTER_DESC desc{};
             if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) ||
-                FAILED(adapter->GetDesc(&desc)) || desc.VendorId != 0x10de) return {};
+                FAILED(adapter->GetDesc(&desc)) || desc.VendorId != 0x10de) return false;
 
             using Query = void* (__cdecl*)(unsigned);
             using Status = int (__cdecl*)();
             using Supported = int (__cdecl*)(IUnknown*, unsigned, bool*);
-            using SetSlot = int (__cdecl*)(IUnknown*, unsigned);
 
             // D3D11 retains driver callbacks even after the extension shader
             // has been released. A borrowed device can outlive every renderer.
@@ -258,30 +258,48 @@ namespace snan::viewer
                 FreeLibrary(library);
                 return nullptr;
             }();
-            if (!query) return {};
+            if (!query) return false;
             const auto supported = std::bit_cast<Supported>(query(0x5f68da40));
-            const auto setLocalSlot = std::bit_cast<SetSlot>(query(0x0e6482a0));
+            const auto setLocalSlot = std::bit_cast<NvapiSetLocalSlotFn>(query(0x0e6482a0));
             bool available = false;
-            if (!supported || !setLocalSlot || supported(device, 20, &available) != 0 || !available) return {};
+            if (!supported || !setLocalSlot || supported(device, 20, &available) != 0 || !available) return false;
+            if (outSetLocalSlot) *outSetLocalSlot = setLocalSlot;
+            return true;
+        }
 
-            // Compile lazily so missing extensions or a failed optional
-            // permutation cannot invalidate the portable shader set.
-            const D3D_SHADER_MACRO macros[] = {
-                {"SW_ATOMIC64", "1"},
-                {nullptr, nullptr}
-            };
-            constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
-            ComPtr<ID3DBlob> code, errors;
-            if (FAILED(D3DCompileFromFile((dir / L"NaniteSwRasterCS.hlsl").c_str(), macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                "SwRasterCS", "cs_5_0", flags, 0, &code, &errors))) {
-                if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
-                return {};
-            }
+        // Public interface IDs from NVIDIA/nvapi nvapi_interface.h. Keep the
+        // extension local to this thread and this one CreateComputeShader.
+        // No global slot changes on a game device shared with other plugins.
+        ComPtr<ID3D11ComputeShader> CreateNvapiComputeShader(ID3D11Device* device, std::span<const std::uint8_t> bytecode)
+        {
+            NvapiSetLocalSlotFn setLocalSlot = nullptr;
+            if (bytecode.empty() || !QueryNvapiUint64AtomicSupported(device, &setLocalSlot)) return {};
             if (setLocalSlot(device, 7) != 0) return {};
             ComPtr<ID3D11ComputeShader> shader;
-            const HRESULT hr = device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader);
+            const HRESULT hr = device->CreateComputeShader(bytecode.data(), bytecode.size(), nullptr, &shader);
             if (setLocalSlot(device, ~0u) != 0 || FAILED(hr)) return {};
             return shader;
+        }
+
+        ComPtr<ID3D11ComputeShader> TryCreatePackedRaster(ID3D11Device* device, const std::filesystem::path& dir,
+                                                          bool masked = false, bool wpoCutoff = false)
+        {
+            if (!QueryNvapiUint64AtomicSupported(device, nullptr)) return {};
+
+            // Compile lazily through the content-hashed DXBC cache so missing extensions
+            // or a failed optional permutation cannot invalidate the portable shader set.
+            std::vector<D3D_SHADER_MACRO> macros;
+            macros.push_back({"SW_ATOMIC64", "1"});
+            if (masked) macros.push_back({"SW_MASKED", "1"});
+            if (wpoCutoff) macros.push_back({"NANITE_WPO_CUTOFF", "1"});
+            macros.push_back({nullptr, nullptr});
+            std::vector<std::uint8_t> bytecode;
+            if (!D3D11NaniteRenderer::CompileCachedShaderFile(
+                    dir, L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0",
+                    macros.data(), bytecode, nullptr)) {
+                return {};
+            }
+            return CreateNvapiComputeShader(device, bytecode);
         }
 
         std::string HrToString(HRESULT hr)
@@ -432,6 +450,19 @@ namespace snan::viewer
             float c[3] = { 0.0f, 0.0f, 0.0f };
             float r = 0.0f;
         };
+
+        // Strictly conservative upward sphere radius inflation for snapped bitstream geometry (spec §2.4).
+        inline float InflateSnappedRadiusUp(float r, std::int8_t posExp) noexcept
+        {
+            if (!std::isfinite(r)) return r;
+            const double step = static_cast<double>(BitstreamPowerOfTwoFloat(static_cast<std::int32_t>(posExp)));
+            const double exact = static_cast<double>(r) + 0.8660254037844387 * step;
+            float f = static_cast<float>(exact);
+            if (static_cast<double>(f) < exact) {
+                f = std::nextafter(f, std::numeric_limits<float>::infinity());
+            }
+            return f;
+        }
     }
 
     // =========================================================================================
@@ -450,19 +481,32 @@ namespace snan::viewer
             TreeCanopy canopy{};
             std::uint32_t vertexBegin = 0;
             std::uint32_t triangleBegin = 0;
+            bool encodeBitstream = false;
+            std::int8_t posExp = 0;
             // Per cluster: payload-relative first vertex, vertex count, payload-relative first triangle, triangle count.
             std::vector<std::uint32_t> clusterSpans;
+            // Per cluster LOD level (populated when encodeBitstream == true).
+            std::vector<std::uint8_t> clusterLods;
+            // Opt-in .snan v2 pre-encoded SNBC group read (zero worker re-encode!).
+            bool isSnanV2Snbc = false;
+            std::uint64_t snbcGroupFileOffset = 0;
+            std::uint32_t snbcGroupWordCount = 0;
+            std::vector<std::uint32_t> snbcClusterWordCounts;
+            std::vector<std::uint32_t> snbcClusterPackedCounts;
         };
 
         struct Result
         {
             std::uint32_t group = 0;
             bool ok = false;
-            std::vector<std::uint32_t> words;     // vertexCount * 8 words, then triangleCount packed triangles
+            bool bitstream = false;
+            bool encodeRejected = false;
+            std::vector<std::uint32_t> words;     // raw V+T words, or packed SNBC v1 cluster records
+            std::vector<std::uint32_t> clusterOffsets; // [clusterCount + 1] word offsets (bitstream mode)
             std::uint32_t vertexBegin = 0;
             std::uint32_t vertexWords = 0;
             std::uint32_t triangleBegin = 0;
-            std::uint64_t bytes = 0;
+            std::uint64_t bytes = 0;              // requested raw size (matches diskInFlightBytes)
             double ms = 0.0;
             std::string error;
         };
@@ -571,8 +615,10 @@ namespace snan::viewer
                     res = Execute(req, cache);
                 } catch (const std::exception& error) {
                     res.group = req.group;
-                    res.bytes = std::uint64_t(req.ref.vertexCount) * sizeof(SnanGpuVertex) +
-                                std::uint64_t(req.ref.triangleCount) * 4u;
+                    res.bytes = req.isSnanV2Snbc
+                        ? (std::uint64_t(req.snbcGroupWordCount) * 4ull)
+                        : (std::uint64_t(req.ref.vertexCount) * sizeof(SnanGpuVertex) +
+                           std::uint64_t(req.ref.triangleCount) * 4u);
                     res.error = error.what();
                 }
                 {
@@ -652,6 +698,95 @@ namespace snan::viewer
             res.group = req.group;
             res.vertexBegin = req.vertexBegin;
             res.triangleBegin = req.triangleBegin;
+
+            // Fast zero-reencode .snan v2 path: ONE contiguous read of the group's SNBC words + Layer-1 validation!
+            if (req.isSnanV2Snbc) {
+                const std::uint64_t snbcBytes = static_cast<std::uint64_t>(req.snbcGroupWordCount) * 4ull;
+                res.bytes = snbcBytes;
+                if (snbcBytes == 0ull || snbcBytes > (256ull << 20u)) {
+                    res.error = "invalid .snan v2 SNBC group size";
+                    return res;
+                }
+                const HANDLE h = Acquire(cache, req.ref.snanFileIndex, res.error);
+                if (h == INVALID_HANDLE_VALUE) {
+                    return res;
+                }
+                std::vector<std::uint32_t> snbcWords(req.snbcGroupWordCount);
+                if (!ReadAt(h, req.snbcGroupFileOffset, snbcWords.data(), static_cast<std::uint32_t>(snbcBytes), res.error)) {
+                    return res;
+                }
+                const std::size_t cc = req.snbcClusterWordCounts.size();
+                if (cc == 0u || cc != req.snbcClusterPackedCounts.size()) {
+                    res.error = "mismatched .snan v2 cluster metadata in disk request";
+                    return res;
+                }
+                std::vector<std::uint32_t> offsets;
+                offsets.reserve(cc + 1u);
+                std::uint32_t cursor = 0u;
+                for (std::size_t ci = 0; ci < cc; ++ci) {
+                    const std::uint32_t wc = req.snbcClusterWordCounts[ci];
+                    if (wc < kBitstreamFixedClusterHeaderWords || cursor > snbcWords.size() || wc > snbcWords.size() - cursor) {
+                        res.encodeRejected = true;
+                        res.error = ".snan v2 cluster span out of bounds";
+                        return res;
+                    }
+                    const auto rec = std::span<const std::uint32_t>(snbcWords).subspan(cursor, wc);
+                    std::uint32_t vc = 0u, tc = 0u, cw = 0u;
+                    const std::uint32_t expVc = UnpackClusterVertexCount(req.snbcClusterPackedCounts[ci]);
+                    const std::uint32_t expTc = UnpackClusterTriangleCount(req.snbcClusterPackedCounts[ci]);
+                    if (!ValidateClusterBitstream(rec, &vc, &tc, &cw, &res.error) ||
+                        cw != wc || vc != expVc || tc != expTc ||
+                        static_cast<std::int8_t>((rec[0] >> 16u) & 0xFFu) != req.posExp) {
+                        if (res.error.empty()) res.error = ".snan v2 cluster failed Layer-1 validation";
+                        res.encodeRejected = true;
+                        return res;
+                    }
+                    offsets.push_back(cursor);
+                    cursor += wc;
+                }
+                if (cursor != snbcWords.size()) {
+                    res.encodeRejected = true;
+                    res.error = ".snan v2 group word count disagrees with cluster sum";
+                    return res;
+                }
+                offsets.push_back(cursor);
+                if (req.encodeBitstream) {
+                    // Direct GPU bitstream / Tier-1 path: ZERO worker re-encode and ZERO CPU decode!
+                    res.words = std::move(snbcWords);
+                    res.clusterOffsets = std::move(offsets);
+                    res.bitstream = true;
+                } else {
+                    // CPU-decode fallback for default-OFF uncompressed pool reading .snan v2.
+                    BitstreamCanopyParams cpParams{};
+                    const BitstreamCanopyParams* cpPtr = nullptr;
+                    if (req.canopy.density > 0.f) {
+                        std::copy_n(req.canopy.center, 3, cpParams.center);
+                        std::copy_n(req.canopy.inverse, 3, cpParams.inverse);
+                        cpParams.density = req.canopy.density;
+                        cpPtr = &cpParams;
+                    }
+                    std::vector<SnanGpuVertex> groupV, decV;
+                    std::vector<std::uint32_t> groupT, decT;
+                    for (std::size_t ci = 0; ci < cc; ++ci) {
+                        const auto rec = std::span<const std::uint32_t>(snbcWords).subspan(offsets[ci], offsets[ci + 1u] - offsets[ci]);
+                        if (!DecodeClusterBitstream(rec, decV, decT, cpPtr, &res.error)) {
+                            res.encodeRejected = true;
+                            return res;
+                        }
+                        groupV.insert(groupV.end(), decV.begin(), decV.end());
+                        groupT.insert(groupT.end(), decT.begin(), decT.end());
+                    }
+                    res.vertexWords = static_cast<std::uint32_t>(groupV.size() * 8u);
+                    res.words.resize(res.vertexWords + groupT.size());
+                    if (!groupV.empty()) std::memcpy(res.words.data(), groupV.data(), groupV.size() * sizeof(SnanGpuVertex));
+                    if (!groupT.empty()) std::memcpy(res.words.data() + res.vertexWords, groupT.data(), groupT.size() * 4u);
+                    res.bitstream = false;
+                }
+                res.ok = true;
+                res.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return res;
+            }
+
             res.vertexWords = req.ref.vertexCount * 8u;
             const std::uint64_t vBytes = static_cast<std::uint64_t>(req.ref.vertexCount) * sizeof(SnanGpuVertex);
             const std::uint64_t tBytes = static_cast<std::uint64_t>(req.ref.triangleCount) * 4u;
@@ -687,8 +822,46 @@ namespace snan::viewer
                     }
                 }
             }
-            // Apply the same attenuation as the pinned roots, off the render thread.
-            if (req.canopy.density > 0.f) {
+            // Apply the same attenuation as the pinned roots, off the render thread (raw path),
+            // or encode & strictly validate SNBC v1 cluster bitstreams off the render thread (bitstream path).
+            if (req.encodeBitstream) {
+                static_assert(sizeof(SnanGpuVertex) == 32);
+                const std::size_t clusterCount = req.clusterSpans.size() / 4u;
+                std::vector<std::uint32_t> encodedWords;
+                std::vector<std::uint32_t> offsets;
+                offsets.reserve(clusterCount + 1u);
+                BitstreamEncodeConfig encCfg{};
+                encCfg.profile = BitstreamProfile::HighPrecision;
+                encCfg.stripAuxCanopyBits = (req.canopy.density > 0.f);
+                std::vector<std::uint32_t> rec;
+                for (std::size_t ci = 0; ci < clusterCount; ++ci) {
+                    const std::uint32_t relV = req.clusterSpans[ci * 4u + 0u];
+                    const std::uint32_t vc = req.clusterSpans[ci * 4u + 1u];
+                    const std::uint32_t relT = req.clusterSpans[ci * 4u + 2u];
+                    const std::uint32_t tc = req.clusterSpans[ci * 4u + 3u];
+                    const std::uint8_t lod = ci < req.clusterLods.size() ? req.clusterLods[ci] : 0u;
+                    const auto* verts = reinterpret_cast<const SnanGpuVertex*>(res.words.data() + static_cast<std::size_t>(relV) * 8u);
+                    const std::uint32_t* tris = res.words.data() + res.vertexWords + relT;
+                    std::uint32_t vCheck = 0u, tCheck = 0u, wCheck = 0u;
+                    if (!EncodeClusterBitstream(std::span<const SnanGpuVertex>(verts, vc),
+                                                std::span<const std::uint32_t>(tris, tc),
+                                                req.posExp, lod, encCfg, rec, nullptr, &res.error) ||
+                        !ValidateClusterBitstream(rec, &vCheck, &tCheck, &wCheck, &res.error) ||
+                        vCheck != vc || tCheck != tc || wCheck != rec.size()) {
+                        if (res.error.empty()) res.error = "bitstream encode/validate failed on disk group";
+                        res.encodeRejected = true;
+                        res.words.clear();
+                        res.words.shrink_to_fit();
+                        return res;
+                    }
+                    offsets.push_back(static_cast<std::uint32_t>(encodedWords.size()));
+                    encodedWords.insert(encodedWords.end(), rec.begin(), rec.end());
+                }
+                offsets.push_back(static_cast<std::uint32_t>(encodedWords.size()));
+                res.words = std::move(encodedWords);
+                res.clusterOffsets = std::move(offsets);
+                res.bitstream = true;
+            } else if (req.canopy.density > 0.f) {
                 static_assert(sizeof(SnanGpuVertex) == 32 && offsetof(SnanGpuVertex, pos) == 0 &&
                               offsetof(SnanGpuVertex, aux) == 28);
                 for (std::size_t i = 0; i < res.vertexWords; i += 8) {
@@ -849,7 +1022,7 @@ namespace snan::viewer
         }
         m_viewW = m_width;
         m_viewH = m_height;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -888,6 +1061,12 @@ namespace snan::viewer
             *b = GpuBuffer{};
         }
         m_csStreamScatter.Reset();
+        m_csBitstreamDecode.Reset();
+        m_bitstreamFallbackReason.clear();
+        m_streamBitstreamCmds = GpuBuffer{};
+        m_bitstreamTiming = {};
+        m_bitstreamTimingCursor = 0;
+        m_bitstreamTimingLastFrame = 0;
         m_shaderHashes.clear();
         m_grassCb.Reset();
         m_csGrassCull.Reset();
@@ -901,10 +1080,7 @@ namespace snan::viewer
         m_psGrassLod[1].Reset();
         m_psGrass[0].Reset();
         m_psGrass[1].Reset();
-        m_hizMipSrvs.clear();
-        m_hizMipUavs.clear();
-        m_hizSrvAll.Reset();
-        m_hizTex.Reset();
+        m_hiz = {};
         m_depthSrv.Reset();
         m_depthDsv.Reset();
         m_depthTex.Reset();
@@ -975,6 +1151,9 @@ namespace snan::viewer
         m_csNativeTies.Reset();
         m_nativeTiesActive = false;
         m_psScreenShade.Reset();
+        m_psScreenShadeNear.Reset();
+        m_nearShadowCb.Reset();
+        m_samplerShadowCmp.Reset();
         m_reuse.reset();
         m_reusing = m_reuseFailed = false;
         m_psWaterHorizon.Reset();
@@ -1030,6 +1209,8 @@ namespace snan::viewer
         m_vsFullscreen.Reset();
         for (auto& vs : m_vsDraw) vs.Reset();
         for (auto& vs : m_vsLit) vs.Reset();
+        m_wpo.Reset();
+        m_wpoCutoffActive = false;
         for (auto& row : m_psLit)
             for (auto& shader : row) shader.Reset();
         m_csHiZReduce.Reset();
@@ -1042,10 +1223,12 @@ namespace snan::viewer
         m_csSwPayload.Reset();
         m_csSwPacked.Reset();
         m_csHybridCullMasked.Reset();
+        m_csHybridPrefixMasked.Reset();
         m_csSwDepthMasked.Reset();
         m_csSwPayloadMasked.Reset();
         m_csSwPackedMasked.Reset();
-        m_nvapiProbed = m_swMaskedProbed = m_swMaskedCompiled = m_packedRaster = m_indexedCoverage = false;
+        m_nvapiProbed = m_nvapiMaskedProbed = m_swMaskedProbed = m_swMaskedCompiled = m_swMaskedPending = m_packedRaster = m_indexedCoverage = false;
+        ++m_shaderReloadGeneration;
         for (auto& ps : m_psVisResolve) ps.Reset();
         for (auto& ps : m_psVisResolveMasked) ps.Reset();
         for (auto& row : m_psInspect) for (auto& ps : row) ps.Reset();
@@ -1058,16 +1241,20 @@ namespace snan::viewer
         m_csClusterCull.Reset();
         m_csGroupCull.Reset();
         m_csBvhInstanceCull.Reset();
+        m_csBvhBuildArgs.Reset();
         m_csBvhTraverse.Reset();
         m_bvhNodes = {};
         m_bvhRoots = {};
         m_assetBvhMeta = {};
+        m_bvhIndirectArgs = {};
         m_bvhStats = {};
         m_bvhStatsStaging.Reset();
         m_bvhShadersCompiled = false;
         m_bvhSceneReady = false;
         m_bvhRanLastFrame = false;
         m_gpuBvhActiveThisFrame = false;
+        m_gpuBvhMinClustersActive = 0u;
+        m_bvhEligibleAssets = 0u;
         m_bvhFallbackReason.clear();
         m_csSunCull.Reset();
         m_csSunCount.Reset();
@@ -1101,7 +1288,7 @@ namespace snan::viewer
         m_sceneCommitted = false;
         ++m_sceneGeneration;
         m_instanceCount = 0;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         m_frameIndex = 0;
         m_rejectedMain.reset();
         m_rejectedWorldMap.reset();
@@ -1344,6 +1531,7 @@ namespace snan::viewer
         addPs(L"NaniteComposite.hlsl", "PSVisibleCopy", "COMPOSITE_NORMAL", false, "COMPOSITE_MOTION", false, m_psVisibleCopy);
         addPs(L"NaniteComposite.hlsl", "PSDepthCopy", "COMPOSITE_NORMAL", false, "COMPOSITE_MOTION", false, m_psNativeTieDepth, "PACKED_PRECHECK");
         addPs(L"NaniteComposite.hlsl", "PSScreenShade", "SCREEN_SHADE", true, "COMPOSITE_NORMAL", false, m_psScreenShade);
+        addPs(L"NaniteComposite.hlsl", "PSScreenShade", "SCREEN_SHADE", true, "COMPOSITE_NORMAL", false, m_psScreenShadeNear, "SCREEN_SHADE_NEAR_SHADOWS");
         addPs(L"NaniteComposite.hlsl", "PSRepair", "REPAIR_WATER_HORIZON", true, "COMPOSITE_NORMAL", false, m_psWaterHorizon);
         addPs(L"NaniteComposite.hlsl", "PSRepair", "REPAIR_WATER_HORIZON", true, "MATCH_IMAGE_FOG", true, m_psImageFog);
         addPs(L"NaniteComposite.hlsl", "PSRepair", "REPAIR_WATER_HORIZON", true, "MATCH_IMAGE_FOG", true, m_psMaskedFog, "PACKED_PRECHECK");
@@ -1454,6 +1642,8 @@ namespace snan::viewer
                 const char* idxVal = m_config.indexedObjects ? "1" : "0";
                 jobs.push_back(ShaderJob{ ShaderKind::CS, L"NaniteBvhCullCS.hlsl", {}, "BvhInstanceCullCS", "cs_5_0",
                     { { "NANITE_INDEXED", idxVal } }, std::addressof(m_csBvhInstanceCull), nullptr, nullptr });
+                jobs.push_back(ShaderJob{ ShaderKind::CS, L"NaniteBvhCullCS.hlsl", {}, "BvhBuildArgsCS", "cs_5_0",
+                    { { "NANITE_INDEXED", idxVal } }, std::addressof(m_csBvhBuildArgs), nullptr, nullptr });
                 jobs.push_back(ShaderJob{ ShaderKind::CS, L"NaniteBvhCullCS.hlsl", {}, "BvhTraverseCS", "cs_5_0",
                     { { "NANITE_INDEXED", idxVal } }, std::addressof(m_csBvhTraverse), nullptr, nullptr });
             }
@@ -1573,23 +1763,203 @@ namespace snan::viewer
         if (m_config.gpuBvhCull) {
             m_bvhShadersCompiled = true;
         }
+        // Track 7 M2 / Next-Gen M2: Opt-in SNBC v1 GPU bitstream transcode shader (strictly NEVER compiled when both flags are false).
+        // Non-fatal on error so CommitScene falls back cleanly to uncompressed streaming (spec §4.1).
+        const bool wantBitstreamDecodeCs = m_config.naniteBitstreamCompression || m_config.compressedVramPool;
+        if (wantBitstreamDecodeCs && (!m_csBitstreamDecode || shouldCompile(L"NaniteBitstreamDecodeCS.hlsl"))) {
+            const wchar_t* bsFile = L"NaniteBitstreamDecodeCS.hlsl";
+            const bool canCacheBs = !dirFingerprint.empty() && newHashes.contains(bsFile);
+            const std::vector<std::pair<const char*, const char*>> emptyMacros;
+            ShaderBytecodePtr bsBytecode;
+            ShaderBytecodeKey bsKey{};
+            if (canCacheBs) {
+                bsKey = MakeShaderCacheKey(dirFingerprint, bsFile, {}, "BitstreamDecodeCS", "cs_5_0", emptyMacros, flags);
+                bsBytecode = bytecodeCache.Find(bsKey);
+            }
+            std::string bsErr;
+            if (!bsBytecode) {
+                const std::wstring path = (m_shaderDir / bsFile).wstring();
+                ComPtr<ID3DBlob> blob;
+                ComPtr<ID3DBlob> errors;
+                const HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                                      "BitstreamDecodeCS", "cs_5_0", flags, 0,
+                                                      blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                if (SUCCEEDED(hr)) {
+                    const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+                    bsBytecode = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+                    if (canCacheBs) bytecodeCache.Store(bsKey, bsBytecode);
+                } else {
+                    bsErr = "NaniteBitstreamDecodeCS.hlsl compile failed (" + HrToString(hr) + ")";
+                    if (errors && errors->GetBufferSize() > 0) {
+                        std::string msg(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+                        while (!msg.empty() && (msg.back() == '\0' || msg.back() == '\r' || msg.back() == '\n')) msg.pop_back();
+                        if (!msg.empty()) bsErr += ": " + msg;
+                    }
+                }
+            }
+            ComPtr<ID3D11ComputeShader> bsShader;
+            if (bsBytecode) {
+                const HRESULT hr = m_device->CreateComputeShader(bsBytecode->data(), bsBytecode->size(), nullptr,
+                                                                 bsShader.GetAddressOf());
+                if (SUCCEEDED(hr)) {
+                    m_csBitstreamDecode = std::move(bsShader);
+                    m_bitstreamFallbackReason.clear();
+                } else {
+                    if (!m_csBitstreamDecode) {
+                        m_bitstreamFallbackReason = "NaniteBitstreamDecodeCS CreateComputeShader failed (" + HrToString(hr) + ")";
+                        spdlog::warn("[NaniteBitstream] {}; falling back to uncompressed streaming.", m_bitstreamFallbackReason);
+                    } else {
+                        spdlog::warn("[NaniteBitstream] Shader reload CreateComputeShader failed ({}); keeping previous working shader.", HrToString(hr));
+                    }
+                }
+            } else {
+                if (!m_csBitstreamDecode) {
+                    m_bitstreamFallbackReason = bsErr.empty() ? "NaniteBitstreamDecodeCS unavailable" : bsErr;
+                    spdlog::warn("[NaniteBitstream] {}; falling back to uncompressed streaming.", m_bitstreamFallbackReason);
+                } else {
+                    spdlog::warn("[NaniteBitstream] Shader reload failed ({}); keeping previous working shader.", bsErr);
+                }
+            }
+        } else if (!wantBitstreamDecodeCs) {
+            m_csBitstreamDecode.Reset();
+            m_bitstreamFallbackReason.clear();
+        }
+
+        // Next-Gen M2: Opt-in 2-tier compressed VRAM pool + GPU decoded active-cut LRU cache shaders (NEVER compiled when false).
+        if (m_config.compressedVramPool && (!m_decodedCache.ShadersReady() || shouldCompile(L"NaniteDecodedCacheCS.hlsl"))) {
+            const wchar_t* dcFile = L"NaniteDecodedCacheCS.hlsl";
+            const bool canCacheDc = !dirFingerprint.empty() && newHashes.contains(dcFile);
+            const std::vector<std::pair<const char*, const char*>> emptyMacros;
+            struct DcEntry { const char* name; ComPtr<ID3D11ComputeShader>* dst; };
+            std::array<DcEntry, 11> entries{{
+                { "CompressedUploadCS", &m_decodedCache.csCompressedUpload },
+                { "DecodedCacheResetPassCS", &m_decodedCache.csResetPass },
+                { "DecodedCacheBuildCollectArgsCS", &m_decodedCache.csBuildCollectArgs },
+                { "DecodedCacheCollectU4CS", &m_decodedCache.csCollectU4 },
+                { "DecodedCacheCollectU2CS", &m_decodedCache.csCollectU2 },
+                { "DecodedCacheBuildScanArgsCS", &m_decodedCache.csBuildScanArgs },
+                { "DecodedCacheCountVictimsCS", &m_decodedCache.csCountVictims },
+                { "DecodedCachePrefixVictimsCS", &m_decodedCache.csPrefixVictims },
+                { "DecodedCacheGatherVictimsCS", &m_decodedCache.csGatherVictims },
+                { "DecodedCacheAssignCS", &m_decodedCache.csAssign },
+                { "DecodedCacheBuildDecodeArgsCS", &m_decodedCache.csBuildDecodeArgs }
+            }};
+            std::array<ComPtr<ID3D11ComputeShader>, 11> built{};
+            std::string dcErr;
+            bool dcOk = true;
+            for (std::size_t ei = 0; ei < entries.size(); ++ei) {
+                ShaderBytecodePtr bc;
+                ShaderBytecodeKey key{};
+                if (canCacheDc) {
+                    key = MakeShaderCacheKey(dirFingerprint, dcFile, {}, entries[ei].name, "cs_5_0", emptyMacros, flags);
+                    bc = bytecodeCache.Find(key);
+                }
+                if (!bc) {
+                    const std::wstring path = (m_shaderDir / dcFile).wstring();
+                    ComPtr<ID3DBlob> blob, errors;
+                    const HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                                          entries[ei].name, "cs_5_0", flags, 0,
+                                                          blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                    if (SUCCEEDED(hr)) {
+                        const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+                        bc = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+                        if (canCacheDc) bytecodeCache.Store(key, bc);
+                    } else {
+                        dcErr = std::string("NaniteDecodedCacheCS.hlsl [") + entries[ei].name + "] failed (" + HrToString(hr) + ")";
+                        if (errors && errors->GetBufferSize() > 0) {
+                            dcErr += ": " + std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+                        }
+                        dcOk = false;
+                        break;
+                    }
+                }
+                const HRESULT hr = m_device->CreateComputeShader(bc->data(), bc->size(), nullptr, built[ei].GetAddressOf());
+                if (FAILED(hr)) {
+                    dcErr = std::string("CreateComputeShader failed for ") + entries[ei].name + " (" + HrToString(hr) + ")";
+                    dcOk = false;
+                    break;
+                }
+            }
+            ComPtr<ID3D11Buffer> dcCb;
+            if (dcOk) {
+                D3D11_BUFFER_DESC cbd{};
+                cbd.ByteWidth = sizeof(DecodedCacheConstants);
+                cbd.Usage = D3D11_USAGE_DYNAMIC;
+                cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                const HRESULT hr = m_device->CreateBuffer(&cbd, nullptr, dcCb.GetAddressOf());
+                if (FAILED(hr)) {
+                    dcErr = "CreateBuffer(DecodedCacheCB) failed (" + HrToString(hr) + ")";
+                    dcOk = false;
+                }
+            }
+            if (dcOk) {
+                for (std::size_t ei = 0; ei < entries.size(); ++ei) {
+                    *entries[ei].dst = std::move(built[ei]);
+                }
+                m_decodedCache.cb = std::move(dcCb);
+                m_compressedVramFallbackReason.clear();
+            } else if (!m_decodedCache.ShadersReady()) {
+                for (auto& e : entries) e.dst->Reset();
+                m_decodedCache.cb.Reset();
+                m_compressedVramFallbackReason = dcErr.empty() ? "NaniteDecodedCacheCS unavailable" : dcErr;
+                spdlog::warn("[CompressedVramPool] {}; falling back to uncompressed streaming.", m_compressedVramFallbackReason);
+            } else {
+                spdlog::warn("[CompressedVramPool] Shader reload failed ({}); keeping previous working shaders.", dcErr);
+            }
+        } else if (!m_config.compressedVramPool) {
+            m_decodedCache.csCompressedUpload.Reset();
+            m_decodedCache.csResetPass.Reset();
+            m_decodedCache.csBuildCollectArgs.Reset();
+            m_decodedCache.csCollectU4.Reset();
+            m_decodedCache.csCollectU2.Reset();
+            m_decodedCache.csBuildScanArgs.Reset();
+            m_decodedCache.csCountVictims.Reset();
+            m_decodedCache.csPrefixVictims.Reset();
+            m_decodedCache.csGatherVictims.Reset();
+            m_decodedCache.csAssign.Reset();
+            m_decodedCache.csBuildDecodeArgs.Reset();
+            m_decodedCache.cb.Reset();
+            m_compressedVramFallbackReason.clear();
+        }
         m_distantSun.valid = false;
+        bool swInvalidated = false;
         if (shouldCompile(L"NaniteSwRasterCS.hlsl")) {
             m_csSwPacked.Reset();
             m_nvapiProbed = false;
+            m_nvapiMaskedProbed = false;
+            swInvalidated = true;
         }
-        if ((m_swMaskedCompiled || m_swMaskedProbed) && (headersChanged || shouldCompile(L"NaniteCullCS.hlsl") ||
-            shouldCompile(L"NaniteSwRasterCS.hlsl") || shouldCompile(L"NaniteVisResolve.hlsl") || drawChanged)) {
-            m_csHybridCullMasked.Reset();
-            m_csSwDepthMasked.Reset();
-            m_csSwPayloadMasked.Reset();
-            m_csSwPackedMasked.Reset();
-            for (auto& ps : m_psVisResolveMasked) ps.Reset();
-            for (auto& ps : m_psStreamVisResolveMasked) ps.Reset();
-            for (auto& ps : m_psInspectResolveMasked) ps.Reset();
-            m_swMaskedCompiled = m_swMaskedProbed = false;
+        const bool maskedSourcesChanged = headersChanged || shouldCompile(L"NaniteCullCS.hlsl") ||
+            shouldCompile(L"NaniteSwRasterCS.hlsl") || shouldCompile(L"NaniteVisResolve.hlsl") || drawChanged;
+        if (maskedSourcesChanged) {
+            if (m_swMaskedCompiled || m_swMaskedProbed || m_swMaskedPending || m_nvapiMaskedProbed) {
+                m_csHybridCullMasked.Reset();
+                m_csHybridPrefixMasked.Reset();
+                m_csSwDepthMasked.Reset();
+                m_csSwPayloadMasked.Reset();
+                m_csSwPackedMasked.Reset();
+                for (auto& ps : m_psVisResolveMasked) ps.Reset();
+                for (auto& ps : m_psStreamVisResolveMasked) ps.Reset();
+                for (auto& ps : m_psInspectResolveMasked) ps.Reset();
+                m_swMaskedCompiled = m_swMaskedProbed = m_swMaskedPending = m_nvapiMaskedProbed = false;
+            }
+            // Always bump generation when masked sources change so a previously failed async build retries on F8 (L2).
+            swInvalidated = true;
+        }
+        if (swInvalidated) {
+            ++m_shaderReloadGeneration;
+        }
+        if ((m_wpo.baseReady || m_wpo.failed) && (headersChanged || drawChanged || shouldCompile(L"NaniteCullCS.hlsl") ||
+            shouldCompile(L"NaniteBvhCullCS.hlsl") || shouldCompile(L"NaniteSwRasterCS.hlsl") ||
+            shouldCompile(L"NaniteVisResolve.hlsl") || shouldCompile(L"NaniteVisWrite.hlsl") ||
+            shouldCompile(L"NaniteVisBinResolve.hlsl"))) {
+            m_wpo.Reset();
         }
         m_shaderHashes = std::move(newHashes);
+        if (m_config.prewarmWpoCutoff && !m_wpo.baseReady && !m_wpo.failed) {
+            (void)EnsureWpoCutoffShaders(false, false, false, false, m_config.unifiedVisBuffer);
+        }
         return true;
     }
 
@@ -1599,8 +1969,7 @@ namespace snan::viewer
         XMFLOAT4X4 viewProj;
         XMFLOAT3 origin;
         UINT reversed;
-        XMFLOAT2 size;
-        UINT pad[2];
+        XMFLOAT2 size, corner;
         struct Batch {
             XMFLOAT3 lo;
             UINT first;
@@ -1626,6 +1995,7 @@ namespace snan::viewer
             !makeCb(sizeof(NaniteDrawConstants), m_drawCb) ||
             !makeCb(sizeof(XMFLOAT4) * 256u, m_emittanceCb) ||
             !makeCb(sizeof(NaniteCompositeConstants), m_compositeCb) ||
+            !makeCb(sizeof(NativeNearShadowCB), m_nearShadowCb) ||
             !makeCb(sizeof(NativeFogInput::Constants), m_imageFogCb) ||
             !makeCb(sizeof(GrassConstants), m_grassCb) ||
             !makeCb(sizeof(FxPassConstants), m_fxCb) ||
@@ -1794,6 +2164,12 @@ namespace snan::viewer
             if (SUCCEEDED(hr)) {
                 hr = m_device->CreateSamplerState(&clampSmp, m_samplerLinearClamp.ReleaseAndGetAddressOf());
             }
+            D3D11_SAMPLER_DESC cmpSmp{};
+            cmpSmp.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+            cmpSmp.AddressU = cmpSmp.AddressV = cmpSmp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            cmpSmp.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+            cmpSmp.MaxLOD = D3D11_FLOAT32_MAX;
+            m_device->CreateSamplerState(&cmpSmp, m_samplerShadowCmp.ReleaseAndGetAddressOf());
             // Optional samplers are independent of the alpha-test path. Fall back
             // to the base filter if the device sampler budget is exhausted.
             smp.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -2035,10 +2411,7 @@ namespace snan::viewer
         m_distantNormalTex.Reset();
         m_backBufferRtv.Reset();
         m_backBuffer.Reset();
-        m_hizMipSrvs.clear();
-        m_hizMipUavs.clear();
-        m_hizSrvAll.Reset();
-        m_hizTex.Reset();
+        m_hiz = {};
 
         HRESULT hr = S_OK;
         if (m_swapChain) {
@@ -2090,43 +2463,35 @@ namespace snan::viewer
             return false;
         }
 
-        td.Width = std::max(1u, m_width / 2u);
-        td.Height = std::max(1u, m_height / 2u);
-        m_hizMipCount = HiZLevelCount(m_width, m_height);
-        td.MipLevels = m_hizMipCount;
-        td.Format = DXGI_FORMAT_R32_FLOAT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        hr = m_device->CreateTexture2D(&td, nullptr, m_hizTex.ReleaseAndGetAddressOf());
+        hr = CreateHiZ(m_hiz[0], m_width, m_height);
         if (FAILED(hr)) {
             SetError(outError, "Failed to create Hi-Z pyramid: " + HrToString(hr));
             return false;
         }
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
-        sd.Format = DXGI_FORMAT_R32_FLOAT;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MostDetailedMip = 0;
-        sd.Texture2D.MipLevels = m_hizMipCount;
-        hr = m_device->CreateShaderResourceView(m_hizTex.Get(), &sd, m_hizSrvAll.ReleaseAndGetAddressOf());
-        m_hizMipSrvs.resize(m_hizMipCount);
-        m_hizMipUavs.resize(m_hizMipCount);
-        for (std::uint32_t m = 0; SUCCEEDED(hr) && m < m_hizMipCount; ++m) {
-            sd.Texture2D.MostDetailedMip = m;
-            sd.Texture2D.MipLevels = 1;
-            hr = m_device->CreateShaderResourceView(m_hizTex.Get(), &sd, m_hizMipSrvs[m].ReleaseAndGetAddressOf());
-            if (SUCCEEDED(hr)) {
-                D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-                ud.Format = DXGI_FORMAT_R32_FLOAT;
-                ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-                ud.Texture2D.MipSlice = m;
-                hr = m_device->CreateUnorderedAccessView(m_hizTex.Get(), &ud, m_hizMipUavs[m].ReleaseAndGetAddressOf());
-            }
-        }
-        if (FAILED(hr)) {
-            SetError(outError, "Failed to create Hi-Z views: " + HrToString(hr));
-            return false;
-        }
-        m_prevHiZValid = false;
         return true;
+    }
+
+    HRESULT D3D11NaniteRenderer::CreateHiZ(HiZHistory& history, std::uint32_t width, std::uint32_t height)
+    {
+        HiZHistory h;
+        h.width = width;
+        h.height = height;
+        h.mipCount = HiZLevelCount(width, height);
+        const CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_R32_FLOAT, std::max(1u, width / 2u), std::max(1u, height / 2u), 1, h.mipCount,
+                                       D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &h.tex);
+        const CD3D11_SHADER_RESOURCE_VIEW_DESC all(D3D11_SRV_DIMENSION_TEXTURE2D, td.Format, 0, h.mipCount);
+        if (SUCCEEDED(hr)) hr = m_device->CreateShaderResourceView(h.tex.Get(), &all, &h.srvAll);
+        h.mipSrvs.resize(h.mipCount);
+        h.mipUavs.resize(h.mipCount);
+        for (std::uint32_t m = 0; SUCCEEDED(hr) && m < h.mipCount; ++m) {
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC sd(D3D11_SRV_DIMENSION_TEXTURE2D, td.Format, m, 1);
+            hr = m_device->CreateShaderResourceView(h.tex.Get(), &sd, &h.mipSrvs[m]);
+            const CD3D11_UNORDERED_ACCESS_VIEW_DESC ud(D3D11_UAV_DIMENSION_TEXTURE2D, td.Format, m);
+            if (SUCCEEDED(hr)) hr = m_device->CreateUnorderedAccessView(h.tex.Get(), &ud, &h.mipUavs[m]);
+        }
+        if (SUCCEEDED(hr)) history = std::move(h);
+        return hr;
     }
 
     bool D3D11NaniteRenderer::CreateDepthResources(bool reverseZ, std::string* outError)
@@ -2163,7 +2528,7 @@ namespace snan::viewer
             return false;
         }
         m_depthIsReverse = reverseZ;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -2214,7 +2579,7 @@ namespace snan::viewer
         if (!CreateSizeDependentResources(outError) || !CreateDepthResources(true, outError)) {
             return false;
         }
-        m_prevHiZValid = false;
+        ForgetHiZ();
         return true;
     }
 
@@ -2257,7 +2622,7 @@ namespace snan::viewer
         m_distantSun = {};
         m_sunCasterCells = {};
         m_frame.hasDistantSun = 0;
-        m_prevHiZValid = false;
+        ForgetHiZ();
     }
 
     void D3D11NaniteRenderer::ReleaseSceneBuffers()
@@ -2267,13 +2632,18 @@ namespace snan::viewer
         m_diskStore.reset();
         for (GpuBuffer* b : { &m_vertices, &m_triangles, &m_clusters, &m_groups, &m_assets,
                               &m_levels, &m_sortedGroups, &m_instances, &m_instanceBounds, &m_materials,
-                              &m_cellMask, &m_residency, &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta, &m_bvhStats }) {
+                              &m_cellMask, &m_residency, &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta,
+                              &m_bvhIndirectArgs, &m_bvhStats }) {
             *b = GpuBuffer{};
         }
+        ResetDecodedCacheSceneResources();
         m_bvhStatsStaging.Reset();
         m_bvhSceneReady = false;
         m_bvhRanLastFrame = false;
+        m_gpuBvhMinClustersActive = 0u;
+        m_bvhEligibleAssets = 0u;
         m_bvhFallbackReason.clear();
+        if (m_csBitstreamDecode) m_bitstreamFallbackReason.clear();
         m_cellBits.clear();
         m_cellWords = m_conditionWords = m_instanceMaskOffset = m_instanceMaskWords = 0;
         m_cellCount = 0;
@@ -2296,6 +2666,22 @@ namespace snan::viewer
         upload->m_uploadOwner = this;
         upload->m_device = m_device;
         upload->m_config = m_config;
+        upload->m_csBitstreamDecode = m_csBitstreamDecode; // allows background upload to prepare SNBC v1 streaming
+        upload->m_decodedCache.csCompressedUpload = m_decodedCache.csCompressedUpload;
+        upload->m_decodedCache.csResetPass = m_decodedCache.csResetPass;
+        upload->m_decodedCache.csBuildCollectArgs = m_decodedCache.csBuildCollectArgs;
+        upload->m_decodedCache.csCollectU4 = m_decodedCache.csCollectU4;
+        upload->m_decodedCache.csCollectU2 = m_decodedCache.csCollectU2;
+        upload->m_decodedCache.csBuildScanArgs = m_decodedCache.csBuildScanArgs;
+        upload->m_decodedCache.csCountVictims = m_decodedCache.csCountVictims;
+        upload->m_decodedCache.csPrefixVictims = m_decodedCache.csPrefixVictims;
+        upload->m_decodedCache.csGatherVictims = m_decodedCache.csGatherVictims;
+        upload->m_decodedCache.csAssign = m_decodedCache.csAssign;
+        upload->m_decodedCache.csBuildDecodeArgs = m_decodedCache.csBuildDecodeArgs;
+        upload->m_decodedCache.cb = m_decodedCache.cb;
+        upload->m_bitstreamFallbackReason = m_bitstreamFallbackReason;
+        upload->m_compressedVramFallbackReason = m_compressedVramFallbackReason;
+        upload->m_forceDecodedCacheUsableSlotsForTests = m_forceDecodedCacheUsableSlotsForTests;
         upload->m_samplerLinearWrap = m_samplerLinearWrap; // used to derive conservative grass alpha bounds
         return upload;
     }
@@ -2315,7 +2701,8 @@ namespace snan::viewer
                             r.m_instanceMaskOffset, r.m_instanceMaskWords, r.m_cellMaskDirty,
                             r.m_snowColor, r.m_instanceCount, r.m_bucketClass, r.m_bucketCount, r.m_stats,
                             r.m_phase2Instances, r.m_phase2InstanceCapacity, r.m_residency, r.m_streamUploadCmds,
-                            r.m_streamUploadData, r.m_stream, r.m_streamStats, r.m_diskStore, r.m_diskLoader,
+                            r.m_streamBitstreamCmds, r.m_streamUploadData, r.m_bitstreamTiming, r.m_bitstreamTimingCursor,
+                            r.m_bitstreamTimingLastFrame, r.m_stream, r.m_streamStats, r.m_diskStore, r.m_diskLoader,
                             r.m_grass, r.m_grassSummary, r.m_grassVertices, r.m_grassIndices, r.m_grassMeshes,
                             r.m_grassYawBounds, r.m_grassInstances, r.m_grassDescriptors, r.m_grassVisible,
                             r.m_grassArgs, r.m_grassIndexBuffer, r.m_grassStats, r.m_grassStatsStaging,
@@ -2323,8 +2710,26 @@ namespace snan::viewer
                             r.m_animatedInstances, r.m_lastAnimTime, r.m_animDirty,
                             r.m_formInstances, r.m_instanceCookedMeta, r.m_persistentRefs, r.m_hiddenInstances,
                             r.m_objectPlacements, r.m_objectHandoff, r.m_activeXorInstances, r.m_hadWhitelistForms, r.m_objectDissolve,
-                            r.m_bvhNodes, r.m_bvhRoots, r.m_assetBvhMeta, r.m_bvhStats,
-                            r.m_bvhStatsStaging, r.m_bvhSceneReady, r.m_bvhRanLastFrame, r.m_bvhFallbackReason);
+                            r.m_bvhNodes, r.m_bvhRoots, r.m_assetBvhMeta, r.m_bvhIndirectArgs, r.m_bvhStats,
+                            r.m_bvhStatsStaging, r.m_bvhSceneReady, r.m_bvhRanLastFrame, r.m_gpuBvhMinClustersActive,
+                            r.m_bvhEligibleAssets, r.m_bvhFallbackReason, r.m_bitstreamFallbackReason,
+                            r.m_compressedVramFallbackReason,
+                            r.m_decodedCache.compressedVramWords, r.m_decodedCache.compressedClusterMeta,
+                            r.m_decodedCache.compressedCanopies, r.m_decodedCache.clusterCacheSlot,
+                            r.m_decodedCache.clusterTouchStamp, r.m_decodedCache.slotOwner,
+                            r.m_decodedCache.slotLastUsedEpoch, r.m_decodedCache.missList,
+                            r.m_decodedCache.victimSlots, r.m_decodedCache.decodeCmds,
+                            r.m_decodedCache.cacheState, r.m_decodedCache.indirectArgs,
+                            r.m_decodedCache.surveyOverflowScratch,
+                            r.m_decodedCache.totalClusters, r.m_decodedCache.slotVertices,
+                            r.m_decodedCache.slotTriangles, r.m_decodedCache.totalSlots,
+                            r.m_decodedCache.usableSlots, r.m_decodedCache.maxMisses,
+                            r.m_decodedCache.totalPoolVertices, r.m_decodedCache.totalPoolTriangles,
+                            r.m_decodedCache.epoch, r.m_decodedCache.activePassEpoch,
+                            r.m_decodedCache.clockOffset, r.m_decodedCache.tier1PinnedWords,
+                            r.m_decodedCache.tier1PoolWords, r.m_decodedCache.tier1TotalWords,
+                            r.m_decodedCache.decodedCacheBytes, r.m_decodedCache.readbackRing,
+                            r.m_decodedCache.readbackCursor, r.m_decodedCache.lastTimingFrame);
         };
         auto incoming = resources(source);
         resources(*this).swap(incoming);
@@ -2353,6 +2758,10 @@ namespace snan::viewer
         // without stalling the transition or publishing old measurements.
         for (auto& slot : m_querySlots)
             slot.retired = true;
+        for (auto& slot : m_bitstreamTiming)
+            if (slot.pending) slot.retired = true;
+        for (auto& slot : m_decodedCache.readbackRing)
+            if (slot.pending) slot.retired = true;
         // These staging copies have no timestamp queries to drain. New
         // copies are ordered after them on the same immediate context.
         for (auto& slot : m_skippedMain)
@@ -2395,6 +2804,22 @@ namespace snan::viewer
 
     bool D3D11NaniteRenderer::CommitScene(std::string* outError, std::span<const std::uint32_t> conditions)
     {
+        bool bitstreamAllocFailed = false;
+        if (CommitSceneImpl(true, outError, conditions, &bitstreamAllocFailed)) {
+            return true;
+        }
+        if (bitstreamAllocFailed) {
+            ResetStreamingState();
+            if (outError) outError->clear();
+            return CommitSceneImpl(false, outError, conditions, nullptr);
+        }
+        return false;
+    }
+
+    bool D3D11NaniteRenderer::CommitSceneImpl(bool allowBitstream, std::string* outError,
+                                              std::span<const std::uint32_t> conditions, bool* outBitstreamAllocFailed)
+    {
+        if (outBitstreamAllocFailed) *outBitstreamAllocFailed = false;
         if (!m_device) {
             SetError(outError, "Renderer not initialized.");
             return false;
@@ -2478,6 +2903,257 @@ namespace snan::viewer
             return classBucket[cls];
         };
 
+        // Next-Gen M2: Opt-in 2-Tier Compressed VRAM Pool (supersedes Track 7 bitstream-only when active)
+        // + Track 7 M2: Opt-in SNBC v1 bitstream eligibility, posExp computation, and pre-encoding.
+        // Never mutates m_pendingAssets[ai].asset so repeated CommitScene calls stay idempotent.
+        const bool streamingScene = m_stream.poolBytesSetting > 0 && totalGroups > 0;
+        const bool tryCompressedVram = allowBitstream && m_config.compressedVramPool && totalClusters > 0 &&
+                                       m_csBitstreamDecode != nullptr && m_decodedCache.ShadersReady();
+        if (allowBitstream && m_config.compressedVramPool && !tryCompressedVram) {
+            if (totalClusters == 0) {
+                m_compressedVramFallbackReason = "empty scene (0 clusters)";
+            } else if (!m_csBitstreamDecode || !m_decodedCache.ShadersReady()) {
+                if (m_compressedVramFallbackReason.empty()) m_compressedVramFallbackReason = "CompressedVramPool shaders unavailable";
+                spdlog::warn("[CompressedVramPool] {}; falling back to uncompressed pool.", m_compressedVramFallbackReason);
+            }
+        } else if (tryCompressedVram) {
+            m_compressedVramFallbackReason.clear();
+        }
+        const bool tryBitstream = !tryCompressedVram && allowBitstream && m_config.naniteBitstreamCompression &&
+                                  streamingScene && m_csBitstreamDecode != nullptr;
+        if (!tryCompressedVram && allowBitstream && m_config.naniteBitstreamCompression && !tryBitstream) {
+            if (!streamingScene) {
+                m_bitstreamFallbackReason = "static upload (geometryPoolMB == 0 or no groups)";
+                spdlog::warn("[NaniteBitstream] {}; keeping scene uncompressed with unsnapped roots.", m_bitstreamFallbackReason);
+            } else if (!m_csBitstreamDecode) {
+                if (m_bitstreamFallbackReason.empty()) m_bitstreamFallbackReason = "NaniteBitstreamDecodeCS unavailable";
+                spdlog::warn("[NaniteBitstream] {}; keeping scene uncompressed with unsnapped roots.", m_bitstreamFallbackReason);
+            }
+        } else if (tryBitstream) {
+            m_bitstreamFallbackReason.clear();
+        }
+        struct CompressedClusterBounds {
+            float aabbMin[3]{};
+            float aabbMax[3]{};
+            float center[3]{};
+            float radius = 0.0f;
+            float coneApex[3]{};
+            std::uint32_t packedCone = 0x7F000000u;
+            bool valid = false;
+        };
+        std::vector<PreEncodedBitstreamAsset> preBitstream(m_pendingAssets.size());
+        std::vector<std::vector<CompressedClusterBounds>> recomputedClusterBounds(tryCompressedVram ? m_pendingAssets.size() : 0u);
+        std::vector<std::pair<bool, std::int8_t>> bvhSnapInfo(m_pendingAssets.size(), { false, 0 });
+        for (std::size_t ai = 0; ai < m_pendingAssets.size(); ++ai) {
+            if (treeAssets[ai]) {
+                canopies[ai] = TreeCanopy::Measure(m_pendingAssets[ai].asset);
+            }
+        }
+        bool compressedVramActive = tryCompressedVram;
+        for (std::size_t ai = 0; ai < m_pendingAssets.size(); ++ai) {
+            const SnanAsset& a = m_pendingAssets[ai].asset;
+            if (a.clusters.empty() || a.groups.empty()) continue;
+
+            if (compressedVramActive) {
+                if (assetDisk[ai].isSnanV2 && !assetDisk[ai].snbcClusterSpans.empty() &&
+                    assetDisk[ai].snbcClusterSpans.size() == a.clusters.size()) {
+                    PreEncodedBitstreamAsset pe{};
+                    pe.enabled = true;
+                    pe.posExp = assetDisk[ai].snanV2PosExp;
+                    pe.clusterOffset.assign(a.clusters.size(), 0xFFFFFFFFu);
+                    pe.clusterWords.assign(a.clusters.size(), 0u);
+                    const auto kept = DistantSun::KeptGroups(a);
+                    for (std::size_t ci = 0; ci < a.clusters.size(); ++ci) {
+                        const auto& c = a.clusters[ci];
+                        const bool isPinned = c.parentGroup < kept.size() && kept[c.parentGroup];
+                        const auto& cs = assetDisk[ai].snbcClusterSpans[ci];
+                        if (isPinned) {
+                            if (static_cast<std::uint64_t>(cs.wordOffset) + cs.wordCount > assetDisk[ai].snbcPinnedWords.size()) {
+                                compressedVramActive = false;
+                                m_compressedVramFallbackReason = ".snan v2 pinned cluster span out of bounds";
+                                break;
+                            }
+                            pe.clusterOffset[ci] = cs.wordOffset;
+                            pe.clusterWords[ci] = cs.wordCount;
+                        } else {
+                            pe.clusterWords[ci] = cs.wordCount;
+                        }
+                    }
+                    if (!compressedVramActive) break;
+                    preBitstream[ai] = std::move(pe);
+                    bvhSnapInfo[ai] = { false, 0 };
+                    continue;
+                }
+
+                std::int8_t posExp = 0;
+                if (!ComputeAssetPositionExponent(a, posExp)) {
+                    compressedVramActive = false;
+                    m_compressedVramFallbackReason = "asset position range incompatible with SNBC power-of-two grid";
+                    break;
+                }
+                PreEncodedBitstreamAsset pe{};
+                pe.posExp = posExp;
+                pe.clusterOffset.assign(a.clusters.size(), 0xFFFFFFFFu);
+                pe.clusterWords.assign(a.clusters.size(), 0u);
+                recomputedClusterBounds[ai].resize(a.clusters.size());
+                const auto kept = DistantSun::KeptGroups(a);
+                const bool diskAsset = assetDisk[ai].Valid();
+                BitstreamEncodeConfig encCfg{};
+                encCfg.profile = BitstreamProfile::HighPrecision;
+                encCfg.stripAuxCanopyBits = (canopies[ai].density > 0.f);
+                std::vector<std::uint32_t> rec;
+                std::vector<SnanGpuVertex> snappedV;
+                for (std::size_t ci = 0; ci < a.clusters.size(); ++ci) {
+                    const auto& c = a.clusters[ci];
+                    const std::uint32_t vc = UnpackClusterVertexCount(c.packedCounts);
+                    const std::uint32_t tc = UnpackClusterTriangleCount(c.packedCounts);
+                    const bool isPinned = c.parentGroup < kept.size() && kept[c.parentGroup];
+                    if (diskAsset && !isPinned) {
+                        continue;
+                    }
+                    if (static_cast<std::size_t>(c.vertexOffset) + vc > a.vertices.size() ||
+                        static_cast<std::size_t>(c.triangleOffset) + tc > a.packedTriangles.size()) {
+                        compressedVramActive = false;
+                        m_compressedVramFallbackReason = "cluster vertex/triangle range out of bounds";
+                        break;
+                    }
+                    const auto srcV = std::span<const SnanGpuVertex>(a.vertices).subspan(c.vertexOffset, vc);
+                    const auto srcT = std::span<const std::uint32_t>(a.packedTriangles).subspan(c.triangleOffset, tc);
+                    const std::uint8_t lod = UnpackClusterLodLevel(c.packedMeta);
+                    std::uint32_t vCheck = 0u, tCheck = 0u, wCheck = 0u;
+                    if (!EncodeClusterBitstream(srcV, srcT, posExp, lod, encCfg, rec) ||
+                        !ValidateClusterBitstream(rec, &vCheck, &tCheck, &wCheck) ||
+                        vCheck != vc || tCheck != tc || wCheck != rec.size() || rec.size() > 4095u) {
+                        compressedVramActive = false;
+                        m_compressedVramFallbackReason = "SNBC v1 encode/validate failed for CompressedVramPool";
+                        break;
+                    }
+                    pe.clusterOffset[ci] = static_cast<std::uint32_t>(pe.words.size());
+                    pe.clusterWords[ci] = static_cast<std::uint32_t>(rec.size());
+                    pe.words.insert(pe.words.end(), rec.begin(), rec.end());
+
+                    snappedV.assign(srcV.begin(), srcV.end());
+                    if (!SnapVerticesToPositionGrid(snappedV, posExp)) {
+                        compressedVramActive = false;
+                        m_compressedVramFallbackReason = "SnapVerticesToPositionGrid failed";
+                        break;
+                    }
+                    auto& cb = recomputedClusterBounds[ai][ci];
+                    for (int k = 0; k < 3; ++k) cb.aabbMin[k] = cb.aabbMax[k] = snappedV[0].pos[k];
+                    for (std::size_t vi = 1; vi < snappedV.size(); ++vi) {
+                        for (int k = 0; k < 3; ++k) {
+                            cb.aabbMin[k] = std::min(cb.aabbMin[k], snappedV[vi].pos[k]);
+                            cb.aabbMax[k] = std::max(cb.aabbMax[k], snappedV[vi].pos[k]);
+                        }
+                    }
+                    std::copy_n(c.center, 3, cb.center);
+                    cb.radius = InflateSnappedRadiusUp(c.radius, posExp);
+                    const std::uint8_t cFlags = UnpackClusterFlags(c.packedMeta);
+                    const std::uint16_t matIdx = UnpackClusterMaterial(c.packedMeta);
+                    const std::uint32_t mFlags = matIdx < a.materials.size() ? a.materials[matIdx].flags : 0u;
+                    const bool disableCone = ((cFlags & (kClusterFlagDoubleSided | kClusterFlagFoliage)) != 0u) ||
+                                             ((mFlags & (kMaterialFlagDoubleSided | kMaterialFlagFoliage)) != 0u);
+                    ComputeSnappedBackfaceCone(snappedV, srcT, cb.center, cb.radius, disableCone, cb.coneApex, cb.packedCone);
+                    cb.valid = true;
+                }
+                if (!compressedVramActive) break;
+                pe.enabled = true;
+                preBitstream[ai] = std::move(pe);
+                bvhSnapInfo[ai] = { true, posExp };
+                continue;
+            }
+
+            if (!tryBitstream) continue;
+
+            // Identify pinned (root / kept) groups matching BuildStreamingState's exact rule.
+            const auto kept = DistantSun::KeptGroups(a);
+            std::vector<std::uint8_t> hasParent(a.groups.size(), 0u);
+            for (const auto& c : a.clusters) {
+                if (c.refinedGroup >= 0 && static_cast<std::size_t>(c.refinedGroup) < a.groups.size()) {
+                    hasParent[static_cast<std::size_t>(c.refinedGroup)] = 1u;
+                }
+            }
+            bool anyStreamable = false;
+            for (std::size_t gi = 0; gi < a.groups.size(); ++gi) {
+                const bool pinned = (hasParent[gi] == 0u) || (gi < kept.size() && kept[gi]);
+                if (!pinned && a.groups[gi].clusterCount > 0u) {
+                    anyStreamable = true;
+                    break;
+                }
+            }
+            if (!anyStreamable) continue; // root-only asset never streams; keep unsnapped & exact
+
+            std::int8_t posExp = 0;
+            if (assetDisk[ai].isSnanV2) {
+                preBitstream[ai].enabled = true;
+                preBitstream[ai].posExp = assetDisk[ai].snanV2PosExp;
+                bvhSnapInfo[ai] = { false, 0 };
+                continue;
+            }
+            if (!ComputeAssetPositionExponent(a, posExp)) continue;
+
+            if (assetDisk[ai].Valid()) {
+                std::vector<SnanGpuVertex> testVerts = a.vertices;
+                if (!SnapVerticesToPositionGrid(testVerts, posExp)) continue;
+                preBitstream[ai].enabled = true;
+                preBitstream[ai].posExp = posExp;
+                bvhSnapInfo[ai] = { true, posExp };
+            } else {
+                PreEncodedBitstreamAsset pe{};
+                pe.posExp = posExp;
+                pe.clusterOffset.assign(a.clusters.size(), 0xFFFFFFFFu);
+                pe.clusterWords.assign(a.clusters.size(), 0u);
+                BitstreamEncodeConfig encCfg{};
+                encCfg.profile = BitstreamProfile::HighPrecision;
+                encCfg.stripAuxCanopyBits = (canopies[ai].density > 0.f);
+                bool allOk = true;
+                std::vector<std::uint32_t> rec;
+                for (std::size_t ci = 0; ci < a.clusters.size(); ++ci) {
+                    const auto& c = a.clusters[ci];
+                    const std::uint32_t vc = UnpackClusterVertexCount(c.packedCounts);
+                    const std::uint32_t tc = UnpackClusterTriangleCount(c.packedCounts);
+                    if (c.parentGroup >= a.groups.size() ||
+                        static_cast<std::size_t>(c.vertexOffset) + vc > a.vertices.size() ||
+                        static_cast<std::size_t>(c.triangleOffset) + tc > a.packedTriangles.size()) {
+                        allOk = false;
+                        break;
+                    }
+                    const bool pinned = (hasParent[c.parentGroup] == 0u) || (c.parentGroup < kept.size() && kept[c.parentGroup]);
+                    if (pinned) continue;
+                    const std::uint8_t lod = UnpackClusterLodLevel(c.packedMeta);
+                    std::uint32_t vCheck = 0u, tCheck = 0u, wCheck = 0u;
+                    if (!EncodeClusterBitstream(std::span<const SnanGpuVertex>(a.vertices).subspan(c.vertexOffset, vc),
+                                                std::span<const std::uint32_t>(a.packedTriangles).subspan(c.triangleOffset, tc),
+                                                posExp, lod, encCfg, rec) ||
+                        !ValidateClusterBitstream(rec, &vCheck, &tCheck, &wCheck) ||
+                        vCheck != vc || tCheck != tc || wCheck != rec.size()) {
+                        allOk = false;
+                        break;
+                    }
+                    pe.clusterOffset[ci] = static_cast<std::uint32_t>(pe.words.size());
+                    pe.clusterWords[ci] = static_cast<std::uint32_t>(rec.size());
+                    pe.words.insert(pe.words.end(), rec.begin(), rec.end());
+                }
+                if (allOk) {
+                    std::vector<SnanGpuVertex> testVerts = a.vertices;
+                    if (!SnapVerticesToPositionGrid(testVerts, posExp)) {
+                        allOk = false;
+                    }
+                }
+                if (allOk) {
+                    pe.enabled = true;
+                    preBitstream[ai] = std::move(pe);
+                    bvhSnapInfo[ai] = { true, posExp };
+                }
+            }
+        }
+        if (tryCompressedVram && !compressedVramActive) {
+            spdlog::warn("[CompressedVramPool] {}; falling back to uncompressed pool.", m_compressedVramFallbackReason);
+            preBitstream.assign(m_pendingAssets.size(), PreEncodedBitstreamAsset{});
+            recomputedClusterBounds.clear();
+            bvhSnapInfo.assign(m_pendingAssets.size(), { false, 0 });
+        }
+
         std::uint64_t diskOnlyVertices = 0, diskOnlyTriangles = 0;   // non-root geometry that stays in the .snan files
         for (std::size_t ai = 0; ai < m_pendingAssets.size(); ++ai) {
             const SnanAsset& a = m_pendingAssets[ai].asset;
@@ -2485,29 +3161,98 @@ namespace snan::viewer
             const auto tBase = static_cast<std::uint32_t>(triangles.size());
             const auto cBase = static_cast<std::uint32_t>(clusters.size());
             const auto gBase = static_cast<std::uint32_t>(groups.size());
+            const bool isV2Disk = assetDisk[ai].isSnanV2;
+            const bool bsEnabled = preBitstream[ai].enabled && !isV2Disk;
+            const std::int8_t bsExp = preBitstream[ai].posExp;
+            const float bsHalfStep = bsEnabled ? BitstreamPowerOfTwoFloat(static_cast<std::int32_t>(bsExp) - 1) : 0.0f;
 
-            vertices.insert(vertices.end(), a.vertices.begin(), a.vertices.end());
-            if (treeAssets[ai]) {
-                canopies[ai] = TreeCanopy::Measure(a);
-                const auto& canopy = canopies[ai];
-                if (canopy.density > 0.f) {
-                    for (auto& v : std::span(vertices).subspan(vBase))
-                        v.aux = canopy.Encode(v.pos[0], v.pos[1], v.pos[2], v.aux);
-                }
-            }
-            triangles.insert(triangles.end(), a.packedTriangles.begin(), a.packedTriangles.end());
-
-            // Partial disk-backed asset: only clusters of kept groups address the in-memory arrays; the rest keep
-            // their .snan file-local offsets (read by the DiskPageLoader).
             const auto kept = DistantSun::KeptGroups(a);
             const bool diskAsset = assetDisk[ai].Valid();
-            for (SnanGpuCluster c : a.clusters) {
-                if (!diskAsset || (c.parentGroup < kept.size() && kept[c.parentGroup])) {
-                    c.vertexOffset += vBase;
-                    c.triangleOffset += tBase;
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> cpuFallbackOffsets;
+            if (!compressedVramActive) {
+                if (isV2Disk && a.vertices.empty() && !assetDisk[ai].snbcPinnedWords.empty() &&
+                    assetDisk[ai].snbcClusterSpans.size() == a.clusters.size()) {
+                    cpuFallbackOffsets.resize(a.clusters.size(), { 0u, 0u });
+                    std::vector<SnanGpuVertex> decV;
+                    std::vector<std::uint32_t> decT;
+                    for (std::size_t ci = 0; ci < a.clusters.size(); ++ci) {
+                        const auto& c = a.clusters[ci];
+                        if (!(c.parentGroup < kept.size() && kept[c.parentGroup])) continue;
+                        const auto& cs = assetDisk[ai].snbcClusterSpans[ci];
+                        if (static_cast<std::uint64_t>(cs.wordOffset) + cs.wordCount > assetDisk[ai].snbcPinnedWords.size() ||
+                            !DecodeClusterBitstream(std::span<const std::uint32_t>(assetDisk[ai].snbcPinnedWords).subspan(cs.wordOffset, cs.wordCount), decV, decT)) {
+                            SetError(outError, "CPU fallback decode of .snan v2 pinned cluster failed.");
+                            return false;
+                        }
+                        cpuFallbackOffsets[ci] = { static_cast<std::uint32_t>(vertices.size()), static_cast<std::uint32_t>(triangles.size()) };
+                        vertices.insert(vertices.end(), decV.begin(), decV.end());
+                        triangles.insert(triangles.end(), decT.begin(), decT.end());
+                    }
+                    if (treeAssets[ai] && canopies[ai].density > 0.f) {
+                        for (auto& v : std::span(vertices).subspan(vBase))
+                            v.aux = canopies[ai].Encode(v.pos[0], v.pos[1], v.pos[2], v.aux);
+                    }
                 } else {
+                    vertices.insert(vertices.end(), a.vertices.begin(), a.vertices.end());
+                    if (bsEnabled) {
+                        (void)SnapVerticesToPositionGrid(std::span<SnanGpuVertex>(vertices).subspan(vBase), bsExp);
+                    }
+                    if (treeAssets[ai]) {
+                        const auto& canopy = canopies[ai];
+                        if (canopy.density > 0.f) {
+                            for (auto& v : std::span(vertices).subspan(vBase))
+                                v.aux = canopy.Encode(v.pos[0], v.pos[1], v.pos[2], v.aux);
+                        }
+                    }
+                    triangles.insert(triangles.end(), a.packedTriangles.begin(), a.packedTriangles.end());
+                }
+            }
+
+            for (std::size_t ci = 0; ci < a.clusters.size(); ++ci) {
+                SnanGpuCluster c = a.clusters[ci];
+                if (compressedVramActive) {
+                    if (isV2Disk) {
+                        if (!assetDisk[ai].snanV2RecomputedCones) {
+                            c.packedCone = (c.packedCone & 0x00FFFFFFu) | 0x7F000000u;
+                        }
+                    } else if (ai < recomputedClusterBounds.size() && ci < recomputedClusterBounds[ai].size() &&
+                               recomputedClusterBounds[ai][ci].valid) {
+                        const auto& cb = recomputedClusterBounds[ai][ci];
+                        std::copy_n(cb.aabbMin, 3, c.aabbMin);
+                        std::copy_n(cb.aabbMax, 3, c.aabbMax);
+                        std::copy_n(cb.center, 3, c.center);
+                        c.radius = cb.radius;
+                        std::copy_n(cb.coneApex, 3, c.coneApex);
+                        c.packedCone = cb.packedCone;
+                    } else if (bsEnabled) {
+                        for (int k = 0; k < 3; ++k) {
+                            c.aabbMin[k] -= bsHalfStep;
+                            c.aabbMax[k] += bsHalfStep;
+                        }
+                        c.radius = InflateSnappedRadiusUp(c.radius, bsExp);
+                        c.packedCone = (c.packedCone & 0x00FFFFFFu) | 0x7F000000u;
+                    }
                     diskOnlyVertices += UnpackClusterVertexCount(c.packedCounts);
                     diskOnlyTriangles += UnpackClusterTriangleCount(c.packedCounts);
+                } else {
+                    if (bsEnabled) {
+                        for (int k = 0; k < 3; ++k) {
+                            c.aabbMin[k] -= bsHalfStep;
+                            c.aabbMax[k] += bsHalfStep;
+                        }
+                        c.radius = InflateSnappedRadiusUp(c.radius, bsExp);
+                        c.packedCone = (c.packedCone & 0x00FFFFFFu) | 0x7F000000u;
+                    }
+                    if (!cpuFallbackOffsets.empty() && c.parentGroup < kept.size() && kept[c.parentGroup]) {
+                        c.vertexOffset = cpuFallbackOffsets[ci].first;
+                        c.triangleOffset = cpuFallbackOffsets[ci].second;
+                    } else if (!diskAsset || (c.parentGroup < kept.size() && kept[c.parentGroup])) {
+                        c.vertexOffset += vBase;
+                        c.triangleOffset += tBase;
+                    } else {
+                        diskOnlyVertices += UnpackClusterVertexCount(c.packedCounts);
+                        diskOnlyTriangles += UnpackClusterTriangleCount(c.packedCounts);
+                    }
                 }
                 c.parentGroup += gBase;
                 if (c.refinedGroup >= 0) {
@@ -2529,6 +3274,9 @@ namespace snan::viewer
                         SetError(outError, "Cluster range disagrees with parentGroup.");
                         return false;
                     }
+                }
+                if (bsEnabled) {
+                    g.radius = InflateSnappedRadiusUp(g.radius, bsExp);
                 }
                 if (kept[owner]) g.depth |= DistantSun::keptGroup;
                 if (g.clusterCount) {
@@ -2645,16 +3393,17 @@ namespace snan::viewer
                 levels.push_back(lv);
             }
 
-            // Conservative bounds: AABB over vertices & cluster boxes, LOD sphere containing every group/cluster sphere.
+            // Conservative bounds: AABB over (possibly snapped) vertices & (possibly inflated) cluster boxes,
+            // LOD sphere containing every (possibly inflated) group/cluster sphere.
             float mn[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
             float mx[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
-            for (const auto& v : a.vertices) {
+            for (const auto& v : std::span(vertices).subspan(vBase)) {
                 for (int k = 0; k < 3; ++k) {
                     mn[k] = std::min(mn[k], v.pos[k]);
                     mx[k] = std::max(mx[k], v.pos[k]);
                 }
             }
-            for (const auto& c : a.clusters) {
+            for (const auto& c : std::span(clusters).subspan(cBase)) {
                 for (int k = 0; k < 3; ++k) {
                     mn[k] = std::min(mn[k], c.aabbMin[k]);
                     mx[k] = std::max(mx[k], c.aabbMax[k]);
@@ -2678,10 +3427,10 @@ namespace snan::viewer
                 const float corner[3] = { (k & 1) ? mx[0] : mn[0], (k & 2) ? mx[1] : mn[1], (k & 4) ? mx[2] : mn[2] };
                 grow(corner, 0.0f);
             }
-            for (const auto& g : a.groups) {
+            for (const auto& g : std::span(groups).subspan(gBase)) {
                 grow(g.center, g.radius);
             }
-            for (const auto& c : a.clusters) {
+            for (const auto& c : std::span(clusters).subspan(cBase)) {
                 grow(c.center, c.radius);
             }
             std::memcpy(ag.aabbMin, mn, sizeof(mn));
@@ -2920,7 +3669,19 @@ namespace snan::viewer
                     r.triangles += UnpackClusterTriangleCount(clusters[id].packedCounts);
                 }
             }
-            const auto clusterLimit = std::min(m_config.candidateCapacity, m_config.survivorCapacity);
+            std::uint32_t clusterLimit = std::min(m_config.candidateCapacity, m_config.survivorCapacity);
+            if (compressedVramActive) {
+                std::uint32_t maxV = 1u, maxT = 1u;
+                for (const auto& c : clusters) {
+                    maxV = std::max<std::uint32_t>(maxV, UnpackClusterVertexCount(c.packedCounts));
+                    maxT = std::max<std::uint32_t>(maxT, UnpackClusterTriangleCount(c.packedCounts));
+                }
+                const std::uint64_t slotB = static_cast<std::uint64_t>(maxV) * sizeof(SnanGpuVertex) + static_cast<std::uint64_t>(maxT) * 4ull;
+                const std::uint64_t cacheB = static_cast<std::uint64_t>(std::clamp(m_config.decodedCacheMB, 8u, 256u)) << 20u;
+                const std::uint32_t totalS = static_cast<std::uint32_t>(std::max<std::uint64_t>(2ull, cacheB / std::max<std::uint64_t>(1ull, slotB)));
+                const std::uint32_t usableS = m_forceDecodedCacheUsableSlotsForTests ? m_forceDecodedCacheUsableSlotsForTests : (totalS - 1u);
+                clusterLimit = std::min(clusterLimit, std::min(usableS, 65535u));
+            }
             std::uint64_t n = 0, tris = 0;
             for (UINT i = 0; i < m_instanceCount; ++i) {
                 auto& inst = instances[i];
@@ -2947,9 +3708,13 @@ namespace snan::viewer
             SetError(outError, "Disk-backed assets require a non-empty streaming scene.");
             return false;
         }
-        if (streaming) {
+        if (compressedVramActive) {
+            ok = BuildCompressedVramResources(streaming, vertices, triangles, clusters, groups, assetsGpu,
+                                              std::move(assetDisk), std::move(canopies), std::move(preBitstream),
+                                              outError, outBitstreamAllocFailed);
+        } else if (streaming) {
             ok = BuildStreamingState(vertices, triangles, clusters, groups, assetsGpu, std::move(assetDisk),
-                                     std::move(canopies), outError);
+                                     std::move(canopies), std::move(preBitstream), outError, outBitstreamAllocFailed);
         } else {
             ok = CreateStructuredBuffer(m_vertices, sizeof(SnanGpuVertex), static_cast<std::uint32_t>(vertices.size()), vertices.data(), false, outError) &&
                  CreateStructuredBuffer(m_triangles, 4u, static_cast<std::uint32_t>(triangles.size()), triangles.data(), false, outError) &&
@@ -2963,8 +3728,9 @@ namespace snan::viewer
             if (c.refinedGroup >= 0 && static_cast<std::size_t>(c.refinedGroup) < groups.size())
                 groups[c.refinedGroup].depth &= ~DistantSun::rootGroup;
         m_distantSun.valid = false;
+        const bool clustersNeedUav = streaming || m_stream.compressedVramPool;
         ok = ok &&
-            CreateStructuredBuffer(m_clusters, sizeof(SnanGpuCluster), static_cast<std::uint32_t>(clusters.size()), clusters.data(), streaming, outError) &&
+            CreateStructuredBuffer(m_clusters, sizeof(SnanGpuCluster), static_cast<std::uint32_t>(clusters.size()), clusters.data(), clustersNeedUav, outError) &&
             CreateStructuredBuffer(m_groups, sizeof(SnanGpuGroup), static_cast<std::uint32_t>(groups.size()), groups.data(), false, outError) &&
             CreateStructuredBuffer(m_assets, sizeof(NaniteAssetGpu), static_cast<std::uint32_t>(assetsGpu.size()), assetsGpu.data(), false, outError) &&
             CreateStructuredBuffer(m_levels, sizeof(NaniteLevelGpu), static_cast<std::uint32_t>(levels.size()), levels.data(), false, outError) &&
@@ -2984,10 +3750,13 @@ namespace snan::viewer
         m_bvhNodes = {};
         m_bvhRoots = {};
         m_assetBvhMeta = {};
+        m_bvhIndirectArgs = {};
         m_bvhStats = {};
         m_bvhStatsStaging.Reset();
         m_bvhSceneReady = false;
         m_bvhRanLastFrame = false;
+        m_gpuBvhMinClustersActive = 0u;
+        m_bvhEligibleAssets = 0u;
         m_bvhFallbackReason.clear();
         std::uint64_t bvhGpuBytes = 0ull;
         if (m_config.gpuBvhCull) {
@@ -3018,15 +3787,25 @@ namespace snan::viewer
                     return grp.clusterCount ? mn : 0.0f;
                 };
 
+                std::uint32_t eligibleAssets = 0u;
                 for (std::size_t ai = 0; ai < m_pendingAssets.size(); ++ai) {
                     const SnanAsset& a = m_pendingAssets[ai].asset;
+                    if (a.clusters.size() < m_config.gpuBvhMinClusters) {
+                        // Hybrid GpuBvhCull: small assets stay on the zero-overhead flat GroupCullCS path.
+                        allAssetBvhMeta.emplace_back(0u, 0u);
+                        continue;
+                    }
+                    ++eligibleAssets;
                     const std::uint32_t gBase = assetsGpu[ai].groupOffset;
+                    const std::uint32_t cBase = assetsGpu[ai].clusterOffset;
+                    const bool bsInflate = bvhSnapInfo[ai].first;
+                    const std::int8_t bsExp = bvhSnapInfo[ai].second;
                     const std::uint32_t bvhBase = static_cast<std::uint32_t>(allBvhNodes.size());
                     const std::uint32_t rootOffset = static_cast<std::uint32_t>(allBvhRoots.size());
 
                     if (a.bvhNodes.empty()) {
                         for (std::uint32_t gi = 0u; gi < a.groups.size(); ++gi) {
-                            const auto& grp = a.groups[gi];
+                            const auto& grp = groups[gBase + gi];
                             if (!finiteSphere(grp.center, grp.radius) || !std::isfinite(grp.error) || grp.error < 0.0f) {
                                 bvhErr = "GPU BVH: non-finite or negative group bounds/error.";
                                 return false;
@@ -3037,7 +3816,7 @@ namespace snan::viewer
                             leaf.error = grp.error;
                             leaf.groupIndex = static_cast<std::int32_t>(gBase + gi);
                             for (std::uint32_t ci = 0u; ci < grp.clusterCount; ++ci) {
-                                const auto& cl = a.clusters[grp.clusterOffset + ci];
+                                const auto& cl = clusters[cBase + a.groups[gi].clusterOffset + ci];
                                 if (!finiteSphere(cl.center, cl.radius)) {
                                     bvhErr = "GPU BVH: non-finite or negative cluster bounds.";
                                     return false;
@@ -3054,6 +3833,11 @@ namespace snan::viewer
                             return false;
                         }
                         std::vector<SnanGpuBvhNode> localNodes = a.bvhNodes;
+                        if (bsInflate) {
+                            for (auto& ln : localNodes) {
+                                ln.radius = InflateSnappedRadiusUp(ln.radius, bsExp);
+                            }
+                        }
                         std::vector<std::uint8_t> nodeState(localNodes.size(), 0u); // 0=unvisited, 1=active, 2=done
                         std::vector<std::uint32_t> groupSeen(a.groups.size(), 0u);
                         std::vector<float> nodeMinRef(localNodes.size(), FLT_MAX);
@@ -3135,7 +3919,7 @@ namespace snan::viewer
                                     }
                                     const auto gi = static_cast<std::uint32_t>(n.groupIndex);
                                     ++groupSeen[gi];
-                                    const auto& grp = a.groups[gi];
+                                    const auto& grp = groups[gBase + gi];
                                     if (!finiteSphere(grp.center, grp.radius) || !std::isfinite(grp.error) || grp.error < 0.0f ||
                                         n.error < grp.error * (1.0f - 1e-5f)) {
                                         bvhErr = "GPU BVH: leaf node error lower than group error or group bounds non-finite (M3).";
@@ -3143,7 +3927,7 @@ namespace snan::viewer
                                     }
                                     expandSphere(n, grp.center, grp.radius);
                                     for (std::uint32_t ci = 0u; ci < grp.clusterCount; ++ci) {
-                                        const auto& cl = a.clusters[grp.clusterOffset + ci];
+                                        const auto& cl = clusters[cBase + a.groups[gi].clusterOffset + ci];
                                         if (!finiteSphere(cl.center, cl.radius)) {
                                             bvhErr = "GPU BVH: non-finite or negative cluster bounds (M3).";
                                             return false;
@@ -3218,6 +4002,7 @@ namespace snan::viewer
                     CreateStructuredBuffer(m_bvhNodes, sizeof(SnanGpuBvhNode), static_cast<std::uint32_t>(allBvhNodes.size()), allBvhNodes.data(), false, &bvhErr) &&
                     CreateStructuredBuffer(m_bvhRoots, 8u, static_cast<std::uint32_t>(allBvhRoots.size()), allBvhRoots.data(), false, &bvhErr) &&
                     CreateStructuredBuffer(m_assetBvhMeta, 8u, static_cast<std::uint32_t>(allAssetBvhMeta.size()), allAssetBvhMeta.data(), false, &bvhErr) &&
+                    CreateRawBuffer(m_bvhIndirectArgs, 16u, true, false, true, &bvhErr) &&
                     CreateRawBuffer(m_bvhStats, 32u, true, false, false, &bvhErr);
                 if (!bvhOk) {
                     return false;
@@ -3230,21 +4015,26 @@ namespace snan::viewer
                     bvhErr = "Failed to create BVH stats staging buffer.";
                     return false;
                 }
+                m_bvhEligibleAssets = eligibleAssets;
                 bvhGpuBytes = allBvhNodes.size() * sizeof(SnanGpuBvhNode) +
-                              allBvhRoots.size() * 8u + allAssetBvhMeta.size() * 8u + 32u;
+                              allBvhRoots.size() * 8u + allAssetBvhMeta.size() * 8u + 16u + 32u;
                 return true;
             };
 
             std::string bvhErr;
             if (buildBvh(bvhErr)) {
                 m_bvhSceneReady = true;
+                m_gpuBvhMinClustersActive = m_config.gpuBvhMinClusters;
             } else {
                 m_bvhNodes = {};
                 m_bvhRoots = {};
                 m_assetBvhMeta = {};
+                m_bvhIndirectArgs = {};
                 m_bvhStats = {};
                 m_bvhStatsStaging.Reset();
                 m_bvhSceneReady = false;
+                m_bvhEligibleAssets = 0u;
+                m_gpuBvhMinClustersActive = 0u;
                 m_bvhFallbackReason = bvhErr;
                 bvhGpuBytes = 0ull;
             }
@@ -3261,16 +4051,20 @@ namespace snan::viewer
         m_summary.bucketCount = m_bucketCount;
         m_summary.streaming = streaming;
         m_summary.staticGeometryBytes = staticGeometryBytes;
-        m_summary.geometryBytes = streaming
-            ? (m_stream.compact
-                   ? (static_cast<std::uint64_t>(m_stream.pinnedVertices) + m_stream.poolVertices) * sizeof(SnanGpuVertex) +
-                     (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + m_stream.poolTriangles) * 4u
-                   : (static_cast<std::uint64_t>(m_stream.pinnedVertices) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotVertices) * sizeof(SnanGpuVertex) +
-                     (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotTriangles) * 4u)
-            : staticGeometryBytes;
+        m_summary.geometryBytes = m_stream.compressedVramPool
+            ? (static_cast<std::uint64_t>(m_decodedCache.tier1TotalWords) * 4ull + m_decodedCache.decodedCacheBytes)
+            : (streaming
+                ? (m_stream.compact
+                       ? (static_cast<std::uint64_t>(m_stream.pinnedVertices) + m_stream.poolVertices) * sizeof(SnanGpuVertex) +
+                         (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + m_stream.poolTriangles) * 4u
+                       : (static_cast<std::uint64_t>(m_stream.pinnedVertices) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotVertices) * sizeof(SnanGpuVertex) +
+                         (static_cast<std::uint64_t>(m_stream.pinnedTriangles) + static_cast<std::uint64_t>(m_stream.slotCount) * m_stream.slotTriangles) * 4u)
+                : staticGeometryBytes);
         const std::uint64_t streamingOverheadBytes = streaming
             ? static_cast<std::uint64_t>(m_stream.residencyBits.size()) * 4u + static_cast<std::uint64_t>(m_stream.groupWords) * 16u * (1u + kQueryRingSize) +
-              static_cast<std::uint64_t>(m_stream.uploadDataCapacityWords) * 4u + static_cast<std::uint64_t>(m_stream.uploadCmdCapacity) * 16u
+              static_cast<std::uint64_t>(m_stream.uploadDataCapacityWords) * 4u +
+              static_cast<std::uint64_t>(m_stream.uploadCmdCapacity) * 16u +
+              static_cast<std::uint64_t>(m_stream.bitstreamUploadCmdCapacity) * sizeof(BitstreamDecodeCmdGpu)
             : 0u;
         m_summary.visibleTriangleBytes = std::uint64_t(m_config.PhysicalTriangleCapacity()) * (m_config.indexedObjects ? 12u : 8u);
         m_summary.candidateBytes = std::uint64_t(m_config.candidateCapacity) * 16u;
@@ -3283,8 +4077,43 @@ namespace snan::viewer
         m_cellMaskDirty = false;
         m_sceneCommitted = true;
         ++m_sceneGeneration;
-        m_prevHiZValid = false;
+        ForgetHiZ();
         RefreshStreamingStats();
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::ReadbackAssetGpuBoundsForTests(std::uint32_t assetIndex, float outAabbMin[3],
+                                                            float outAabbMax[3], float outLodSphere[4]) const
+    {
+        if (!m_device || !m_context || !m_assets.buffer || assetIndex >= m_summary.assetCount) {
+            return false;
+        }
+        D3D11_BUFFER_DESC sd{};
+        sd.ByteWidth = sizeof(NaniteAssetGpu);
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Buffer> staging;
+        if (FAILED(m_device->CreateBuffer(&sd, nullptr, staging.GetAddressOf()))) {
+            return false;
+        }
+        D3D11_BOX srcBox{};
+        srcBox.left = assetIndex * static_cast<UINT>(sizeof(NaniteAssetGpu));
+        srcBox.right = srcBox.left + static_cast<UINT>(sizeof(NaniteAssetGpu));
+        srcBox.top = 0u;
+        srcBox.bottom = 1u;
+        srcBox.front = 0u;
+        srcBox.back = 1u;
+        m_context->CopySubresourceRegion(staging.Get(), 0u, 0u, 0u, 0u, m_assets.buffer.Get(), 0u, &srcBox);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        NaniteAssetGpu ag{};
+        std::memcpy(&ag, mapped.pData, sizeof(ag));
+        m_context->Unmap(staging.Get(), 0u);
+        std::copy_n(ag.aabbMin, 3, outAabbMin);
+        std::copy_n(ag.aabbMax, 3, outAabbMax);
+        std::copy_n(ag.lodSphere, 4, outLodSphere);
         return true;
     }
 
@@ -3393,7 +4222,11 @@ namespace snan::viewer
                 out.status = CookedMatchStatus::AnimatedOrQuest;
                 return out;
             }
-            if (baseFormId == 0u || meta.baseFormId == 0u || meta.baseFormId != baseFormId) {
+            // A base-only mismatch can be provisional before a seasonal model
+            // is queued. Require a single cooked base and check every piece's
+            // transform before reporting a usable placement in that case.
+            if (!out.instanceCount) out.cookedBaseFormId = meta.baseFormId;
+            if (meta.baseFormId != out.cookedBaseFormId) {
                 out.status = CookedMatchStatus::BaseMismatch;
                 return out;
             }
@@ -3416,7 +4249,9 @@ namespace snan::viewer
         }
         out.materialFlagsAnd = out.instanceCount > 0u ? matAnd : 0u;
         out.inObjectPlacements = allObjPlacement && out.instanceCount > 0u;
-        out.status = out.instanceCount > 0u ? CookedMatchStatus::Matched : CookedMatchStatus::Missing;
+        if (out.instanceCount)
+            out.status = baseFormId && baseFormId == out.cookedBaseFormId
+                ? CookedMatchStatus::Matched : CookedMatchStatus::BaseMismatch;
         return out;
     }
 
@@ -3964,7 +4799,8 @@ namespace snan::viewer
     void D3D11NaniteRenderer::CullFxBatches(const ExternalRenderParams& view)
     {
         const auto& vp = view.viewport;
-        if (vp.TopLeftX || vp.TopLeftY || vp.Width > float(view.rtWidth) || vp.Height > float(view.rtHeight) ||
+        if (vp.TopLeftX < 0.f || vp.TopLeftY < 0.f || vp.TopLeftX + vp.Width > float(view.rtWidth) || vp.TopLeftY + vp.Height > float(view.rtHeight) ||
+            vp.TopLeftX != std::floor(vp.TopLeftX) || vp.TopLeftY != std::floor(vp.TopLeftY) ||
             vp.Width != std::floor(vp.Width) || vp.Height != std::floor(vp.Height) ||
             m_fx.stagedInstances.size() > std::max(m_config.chunkCapacity, m_config.survivorCapacity))
             return;
@@ -4007,6 +4843,7 @@ namespace snan::viewer
         cb.viewProj = view.viewProj;
         cb.origin = view.posAdjust;
         cb.size = {vp.Width, vp.Height};
+        cb.corner = {vp.TopLeftX, vp.TopLeftY};
         cb.reversed = b > 0;
         UINT count = 0;
         for (auto& batch : m_fx.batches) {
@@ -4396,7 +5233,9 @@ namespace snan::viewer
             f.terrainBlend = m_terrainBinding.blend;
         }
         f.windowGlow = { settings.windowGlowColor.x, settings.windowGlowColor.y, settings.windowGlowColor.z, 0.0f };
-        f.treeWind = settings.treeWind;
+        f.treeWind = settings.isWorldMap ? XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f } : settings.treeWind;
+        f.treeSwayDisableDist = (!settings.isWorldMap && std::isfinite(settings.treeSwayDisableDistance) && settings.treeSwayDisableDistance > 0.0f)
+            ? settings.treeSwayDisableDistance : 0.0f;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.objectColorAdjust = { m_objectBrightness, m_objectSaturation, 0.f, 0.f };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() ? 0u : static_cast<std::uint32_t>(m_instanceMaskOffset);
@@ -4427,8 +5266,8 @@ namespace snan::viewer
     void D3D11NaniteRenderer::FinalizeFrameConstants(const RenderSettings& settings, bool reverseZ, bool useHiZ, bool sceneSeed)
     {
         NaniteFrameConstants& f = m_frame;
-        const bool prevValid = useHiZ && m_prevHiZValid;
-        f.prevViewProj = prevValid ? m_prevViewProj : f.viewProj;
+        const bool prevValid = useHiZ && Hiz().valid;
+        f.prevViewProj = prevValid ? Hiz().viewProj : f.viewProj;
         f.screenWidth = static_cast<float>(m_viewW);
         f.screenHeight = static_cast<float>(m_viewH);
         f.errorThresholdPx = std::max(settings.errorThresholdPx, 0.01f);
@@ -4437,7 +5276,7 @@ namespace snan::viewer
         f.enableBackfaceCone = settings.enableBackfaceCone ? 1u : 0u;
         f.debugMode = static_cast<std::uint32_t>(settings.debugMode);
         f.prevHiZValid = prevValid || sceneSeed ? 1u : 0u;
-        f.hizMipCount = std::min(HiZLevelCount(m_viewW, m_viewH), m_hizMipCount);
+        f.hizMipCount = std::min(HiZLevelCount(m_viewW, m_viewH), Hiz().mipCount);
         f.instanceCount = m_sceneCommitted ? m_instanceCount : 0u;
         f.chunkCapacity = m_config.chunkCapacity;
         f.candidateCapacity = m_config.candidateCapacity;
@@ -4491,7 +5330,7 @@ namespace snan::viewer
         m_context->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
         ID3D11ShaderResourceView* srvs[12] = {
             m_instances.srv.Get(), m_assets.srv.Get(), m_levels.srv.Get(), m_sortedGroups.srv.Get(),
-            m_groups.srv.Get(), m_clusters.srv.Get(), m_materials.srv.Get(), m_cellMask.srv.Get(), m_hizSrvAll.Get(),
+            m_groups.srv.Get(), m_clusters.srv.Get(), m_materials.srv.Get(), m_cellMask.srv.Get(), Hiz().srvAll.Get(),
             m_residency.srv.Get(), m_config.indexedObjects ? m_triangles.srv.Get() : nullptr, m_instanceBounds.srv.Get()
         };
         m_context->CSSetShaderResources(0, 12, srvs);
@@ -4552,15 +5391,19 @@ namespace snan::viewer
             m_context->CSSetShader(m_csOriginals.Get(), nullptr, 0);
             Dispatch2D(originals->count);
         } else if (!p2) {
-            SetDispatchConstants(1u, {});
+            if (bvhActive) {
+                SetDispatchConstants(1u, { m_gpuBvhMinClustersActive });
+            } else {
+                SetDispatchConstants(1u, {});
+            }
             BindCullResources(false);
             if (bvhActive) {
                 m_context->CSSetShaderResources(12, 3, bvhSrvs);
                 ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
                 m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
-                m_context->CSSetShader(m_csBvhInstanceCull.Get(), nullptr, 0);
+                m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csBvhInstanceCull.Get() : m_csBvhInstanceCull.Get(), nullptr, 0);
             } else {
-                m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+                m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csInstanceCull.Get() : m_csInstanceCull.Get(), nullptr, 0);
             }
             Dispatch2D((m_instanceCount + 63u) / 64u);
             if (m_frame.geometryOptions & 2u) {
@@ -4577,49 +5420,66 @@ namespace snan::viewer
             }
         } else {
             BuildIndirectArgs(ws::kP2Instances, m_phase2InstanceCapacity, 64u, args::kP2InstanceCull);
-            SetDispatchConstants(2u, {});
+            if (bvhActive) {
+                SetDispatchConstants(2u, { m_gpuBvhMinClustersActive });
+            } else {
+                SetDispatchConstants(2u, {});
+            }
             BindCullResources(false);
             if (bvhActive) {
                 m_context->CSSetShaderResources(12, 3, bvhSrvs);
                 ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
                 m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
-                m_context->CSSetShader(m_csBvhInstanceCull.Get(), nullptr, 0);
+                m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csBvhInstanceCull.Get() : m_csBvhInstanceCull.Get(), nullptr, 0);
             } else {
-                m_context->CSSetShader(m_csInstanceCull.Get(), nullptr, 0);
+                m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csInstanceCull.Get() : m_csInstanceCull.Get(), nullptr, 0);
             }
             m_context->DispatchIndirect(argsBuf, args::kP2InstanceCull);
             ++m_dispatchesLastFrame;
         }
 
-        // 2. Group cull (fixed: 1 thread group / chunk of 64 groups; BVH: 1 thread / (instance, root)).
+        // 2. Group cull (fixed: 1 thread group / chunk of 64 groups; hybrid BVH: GroupCullCS for small assets +
+        //    BvhTraverseCS for large assets >= m_gpuBvhMinClustersActive, with fail-closed overlap guard).
         if (!originals) {
-            BuildIndirectArgs(p2 ? ws::kP2Chunks : ws::kP1Chunks, m_config.chunkCapacity, bvhActive ? 64u : 1u, p2 ? args::kP2GroupCull : args::kP1GroupCull);
-            SetDispatchConstants(phase, {});
-            BindCullResources(false);
             if (bvhActive) {
-                m_context->CSSetShaderResources(12, 3, bvhSrvs);
+                SetDispatchConstants(phase, {});
+                BindCullResources(true);
+                ID3D11UnorderedAccessView* bvhArgsUav = m_bvhIndirectArgs.uav.Get();
                 ID3D11UnorderedAccessView* statUav = m_bvhStats.uav.Get();
+                m_context->CSSetUnorderedAccessViews(2, 1, &bvhArgsUav, nullptr);
                 m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
-                m_context->CSSetShader(m_csBvhTraverse.Get(), nullptr, 0);
-            } else {
+                m_context->CSSetShader(m_csBvhBuildArgs.Get(), nullptr, 0);
+                m_context->Dispatch(1, 1, 1);
+                ++m_dispatchesLastFrame;
+
+                // BindCullResources(false) unbinds both IndirectArgs (u6) and BvhIndirectArgs (u2) before DispatchIndirect.
+                BindCullResources(false);
                 m_context->CSSetShader(m_csGroupCull.Get(), nullptr, 0);
-            }
-            m_context->DispatchIndirect(argsBuf, p2 ? args::kP2GroupCull : args::kP1GroupCull);
-            ++m_dispatchesLastFrame;
-            if (bvhActive) {
+                m_context->DispatchIndirect(argsBuf, p2 ? args::kP2GroupCull : args::kP1GroupCull);
+                ++m_dispatchesLastFrame;
+
+                m_context->CSSetShaderResources(12, 3, bvhSrvs);
+                m_context->CSSetUnorderedAccessViews(7, 1, &statUav, nullptr);
+                m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csBvhTraverse.Get() : m_csBvhTraverse.Get(), nullptr, 0);
+                m_context->DispatchIndirect(m_bvhIndirectArgs.buffer.Get(), 0u);
+                ++m_dispatchesLastFrame;
                 m_context->CSSetShaderResources(12, 3, nullBvhSrvs);
+            } else {
+                BuildIndirectArgs(p2 ? ws::kP2Chunks : ws::kP1Chunks, m_config.chunkCapacity, 1u, p2 ? args::kP2GroupCull : args::kP1GroupCull);
+                SetDispatchConstants(phase, {});
+                BindCullResources(false);
+                m_context->CSSetShader(m_csGroupCull.Get(), nullptr, 0);
+                m_context->DispatchIndirect(argsBuf, p2 ? args::kP2GroupCull : args::kP1GroupCull);
+                ++m_dispatchesLastFrame;
             }
         }
 
         // 3. Cluster cull (one thread per candidate).
         const UINT coverage = m_indexedCoverage && !p2;
         BuildIndirectArgs(p2 ? ws::kP2Candidates : ws::kP1Candidates, m_config.candidateCapacity, 64u, p2 ? args::kP2ClusterCull : args::kP1ClusterCull);
+        std::uint32_t alpha[2]{};
         if (m_config.compactWorkBuffers) {
-            // The first window must finish all earlier opaque buckets before any
-            // alpha draw. Prefix in the same order as DrawWindow, even for scenes
-            // whose first material is foliage. Param0 is the window's start index.
             static_assert(kMaxMaterialBuckets == 64);
-            std::uint32_t alpha[2]{};
             for (std::uint32_t b = 0; b < m_bucketCount; ++b)
                 if (m_bucketClass[b] & kBucketAlphaTest) alpha[b >> 5] |= 1u << (b & 31u);
             SetDispatchConstants(phase, { 0u, alpha[0], alpha[1], coverage });
@@ -4627,17 +5487,35 @@ namespace snan::viewer
             SetDispatchConstants(phase, { 0u, 0u, 0u, coverage });
         }
         BindCullResources(false);
-        auto* cull = m_csClusterCull.Get();
-        if (m_softwareRaster && !p2) cull = coverage ? m_csCoverageCull.Get() : (m_softwareRasterMasked ? m_csHybridCullMasked.Get() : m_csHybridCull.Get());
+        auto* cull = m_wpoCutoffActive ? m_wpo.csClusterCull.Get() : m_csClusterCull.Get();
+        if (m_softwareRaster && !p2) {
+            cull = coverage
+                ? (m_wpoCutoffActive ? m_wpo.csCoverageCull.Get() : m_csCoverageCull.Get())
+                : (m_softwareRasterMasked
+                    ? (m_wpoCutoffActive ? m_wpo.csHybridCullMasked.Get() : m_csHybridCullMasked.Get())
+                    : (m_wpoCutoffActive ? m_wpo.csHybridCull.Get() : m_csHybridCull.Get()));
+        }
         m_context->CSSetShader(cull, nullptr, 0);
         m_context->DispatchIndirect(argsBuf, p2 ? args::kP2ClusterCull : args::kP1ClusterCull);
         ++m_dispatchesLastFrame;
 
         // 4. Bucket prefix -> draw args.
         BindCullResources(true);
-        m_context->CSSetShader(m_softwareRaster && !p2 ? m_csHybridPrefix.Get() : m_csBucketPrefix.Get(), nullptr, 0);
+        auto* prefixCs = m_csBucketPrefix.Get();
+        if (m_softwareRaster && !p2) {
+            prefixCs = m_softwareRasterMasked ? m_csHybridPrefixMasked.Get() : m_csHybridPrefix.Get();
+        }
+        m_context->CSSetShader(prefixCs, nullptr, 0);
         m_context->Dispatch(1, 1, 1);
         ++m_dispatchesLastFrame;
+
+        // 4b. Next-Gen M2: Demand-decode any uncached active clusters into Tier-2 LRU cache before EmitTrianglesCS / EmitCoveredCS / SwRasterCS.
+        if (m_stream.compressedVramPool) {
+            UnbindCompute();
+            EnsureActiveClustersDecoded(false, false, phase, m_softwareRaster && !p2 && !originals);
+            // Restore exact phase dispatch constants for EmitTrianglesCS / EmitCoveredCS (docs/SNAN_V2_FORMAT.md §4.3 step 7).
+            SetDispatchConstants(phase, { 0u, alpha[0], alpha[1], coverage });
+        }
 
         // 5. Indexed coverage emits the first window itself, including
         // the unfiltered fallback if a camera cut outgrew the window.
@@ -4820,7 +5698,9 @@ namespace snan::viewer
             }
             ID3D11SamplerState* boundSampler = !alphaPass && detailed ? detailed : m_samplerLinearWrap.Get();
             m_context->PSSetSamplers(0, 1, &boundSampler);
-            m_context->VSSetShader(lit && !inspect ? m_vsLit[alphaPass].Get() : m_vsDraw[alphaPass].Get(), nullptr, 0);
+            m_context->VSSetShader(lit && !inspect
+                ? (m_wpoCutoffActive ? m_wpo.vsLit[alphaPass].Get() : m_vsLit[alphaPass].Get())
+                : (m_wpoCutoffActive ? m_wpo.vsDraw[alphaPass].Get() : m_vsDraw[alphaPass].Get()), nullptr, 0);
             m_context->PSSetShader(t.photoDepthOnly ? nullptr : photo ? photo->ps[alphaPass].Get() :
                                    inspect ? m_psInspect[t.material][alphaPass].Get() :
                                    streamOpaquePass && t.material ? m_psStreamNativeMaterial.Get() :
@@ -4882,145 +5762,631 @@ namespace snan::viewer
         return bytes;
     }
 
-    bool D3D11NaniteRenderer::EnsureSoftwareMaskedRaster()
+    struct PreparedSwRasterShaders
     {
-        if (!m_swMaskedProbed) {
-            m_swMaskedProbed = true;
-            constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
-            const char* indexedVal = m_config.indexedObjects ? "1" : "0";
-            const char* grassStatsVal = m_config.collectGrassStats ? "1" : "0";
-            const auto indexWindows = std::to_string(m_config.compactIndexWindows);
-            auto logFailure = [](const wchar_t* file, const char* entry, HRESULT hr) {
-                std::fprintf(stderr, "[SkyrimNanite] Masked SW raster shader '%S' (%s) failed (hr=0x%08X); falling back to HW.\n",
-                    file, entry, static_cast<unsigned>(hr));
-            };
-            std::unordered_map<std::wstring, std::uint64_t> maskedHashes;
-            std::string maskedFingerprint;
-            if (!ScanShaderDirectory(m_shaderDir, false, maskedHashes, maskedFingerprint, nullptr)) {
-                maskedHashes.clear();
-                maskedFingerprint.clear();
-            }
-            auto& bytecodeCache = GetShaderBytecodeCache();
-            auto compile = [&](const wchar_t* file, const char* entry, const char* target,
-                               const std::vector<std::pair<const char*, const char*>>& macros,
-                               ShaderBytecodePtr& outBytes) -> bool {
-                outBytes.reset();
-                const bool canCache = !maskedFingerprint.empty() && file && maskedHashes.contains(file);
-                ShaderBytecodeKey key;
-                if (canCache) {
-                    key = MakeShaderCacheKey(maskedFingerprint, file, {}, entry, target, macros, flags);
-                    if ((outBytes = bytecodeCache.Find(key))) return true;
+        bool wantOpaqueNvapi = false;
+        bool wantMasked = false;
+        bool maskedReady = false;
+        bool streamedMaterials = false;
+        bool nvapiSupported = false;
+        std::uint64_t generation = 0u;
+        double compileMs = 0.0;
+        std::string maskedError;
+
+        ComPtr<ID3D11ComputeShader> csSwPacked;
+        ComPtr<ID3D11ComputeShader> csHybridCullMasked;
+        ComPtr<ID3D11ComputeShader> csHybridPrefixMasked;
+        ComPtr<ID3D11ComputeShader> csSwDepthMasked;
+        ComPtr<ID3D11ComputeShader> csSwPayloadMasked;
+        ComPtr<ID3D11ComputeShader> csSwPackedMasked;
+        ComPtr<ID3D11PixelShader> psVisResolveMasked[3];
+        ComPtr<ID3D11PixelShader> psStreamVisResolveMasked[3];
+        ComPtr<ID3D11PixelShader> psInspectResolveMasked[2];
+
+        // Bytecode fallback when device has D3D11_CREATE_DEVICE_SINGLETHREADED.
+        std::vector<std::uint8_t> bcSwPacked;
+        std::vector<std::uint8_t> bcHybridCullMasked;
+        std::vector<std::uint8_t> bcHybridPrefixMasked;
+        std::vector<std::uint8_t> bcSwDepthMasked;
+        std::vector<std::uint8_t> bcSwPayloadMasked;
+        std::vector<std::uint8_t> bcSwPackedMasked;
+        std::vector<std::uint8_t> bcVisResolveMasked[3];
+        std::vector<std::uint8_t> bcStreamVisResolveMasked[3];
+        std::vector<std::uint8_t> bcInspectResolveMasked[2];
+    };
+
+    void PreparedSwRasterShadersDeleter::operator()(PreparedSwRasterShaders* p) const noexcept
+    {
+        delete p;
+    }
+
+    PreparedSwRasterShadersPtr D3D11NaniteRenderer::PrepareSwRasterShadersOffThread(
+        ID3D11Device* device, const std::filesystem::path& shaderDir, const RendererConfig& cfg,
+        bool wantOpaqueNvapi, bool wantMasked, std::uint64_t generation, std::string* outError)
+    {
+        if (shaderDir.empty()) {
+            SetError(outError, "PrepareSwRasterShadersOffThread: empty shaderDir.");
+            return nullptr;
+        }
+        if (!wantOpaqueNvapi && !wantMasked) {
+            return nullptr;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        PreparedSwRasterShadersPtr out(new PreparedSwRasterShaders());
+        out->wantOpaqueNvapi = wantOpaqueNvapi;
+        out->wantMasked = wantMasked;
+        out->streamedMaterials = cfg.streamedMaterials;
+        out->generation = generation;
+
+        const bool mtDevice = device && ((device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0u);
+        const bool nvapiOk = device && QueryNvapiUint64AtomicSupported(device, nullptr);
+        out->nvapiSupported = nvapiOk;
+
+        constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        std::unordered_map<std::wstring, std::uint64_t> hashes;
+        std::string fingerprint;
+        if (!ScanShaderDirectory(shaderDir, false, hashes, fingerprint, nullptr)) {
+            hashes.clear();
+            fingerprint.clear();
+        }
+        auto& bytecodeCache = GetShaderBytecodeCache();
+        auto compile = [&](const wchar_t* file, const char* entry, const char* target,
+                           const std::vector<std::pair<const char*, const char*>>& macros,
+                           std::vector<std::uint8_t>& outBytes) -> bool {
+            outBytes.clear();
+            const bool canCache = !fingerprint.empty() && file && hashes.contains(file);
+            ShaderBytecodeKey key;
+            if (canCache) {
+                key = MakeShaderCacheKey(fingerprint, file, {}, entry, target, macros, flags);
+                if (auto cached = bytecodeCache.Find(key)) {
+                    outBytes = *cached;
+                    return true;
                 }
-                std::vector<D3D_SHADER_MACRO> d3dMacros;
-                d3dMacros.reserve(macros.size() + 1);
-                for (const auto& [k, v] : macros) d3dMacros.push_back({ k, v });
-                d3dMacros.push_back({ nullptr, nullptr });
-                ComPtr<ID3DBlob> blob;
-                ComPtr<ID3DBlob> errors;
-                const HRESULT hr = D3DCompileFromFile((m_shaderDir / file).c_str(), d3dMacros.data(),
-                    D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target, flags, 0,
-                    blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
-                if (FAILED(hr)) {
-                    logFailure(file, entry, hr);
-                    if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+            }
+            std::vector<D3D_SHADER_MACRO> d3dMacros;
+            d3dMacros.reserve(macros.size() + 1);
+            for (const auto& [k, v] : macros) d3dMacros.push_back({ k, v });
+            d3dMacros.push_back({ nullptr, nullptr });
+            ComPtr<ID3DBlob> blob;
+            ComPtr<ID3DBlob> errors;
+            const HRESULT hr = D3DCompileFromFile((shaderDir / file).c_str(), d3dMacros.data(),
+                D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target, flags, 0,
+                blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+            if (FAILED(hr)) {
+                std::string msg = "SW raster shader '" + WideToUtf8(file) + "' (" + entry + ") failed (" + HrToString(hr) + ")";
+                if (errors) {
+                    msg += ": ";
+                    msg.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+                    OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
+                }
+                SetError(outError, msg);
+                return false;
+            }
+            const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+            auto shared = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+            if (canCache) bytecodeCache.Store(std::move(key), shared);
+            outBytes = *shared;
+            return true;
+        };
+
+        auto finalizeCs = [&](std::vector<std::uint8_t>& bc, ComPtr<ID3D11ComputeShader>& dstCs,
+                              std::vector<std::uint8_t>& dstBc, const char* label) -> bool {
+            if (mtDevice) {
+                if (const HRESULT hr = device->CreateComputeShader(bc.data(), bc.size(), nullptr, dstCs.ReleaseAndGetAddressOf()); FAILED(hr)) {
+                    SetError(outError, std::string("CreateComputeShader failed for ") + label + " (" + HrToString(hr) + ")");
                     return false;
                 }
-                const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
-                auto bytes = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
-                if (canCache) bytecodeCache.Store(std::move(key), bytes);
-                outBytes = std::move(bytes);
-                return true;
+            } else {
+                dstBc = std::move(bc);
+            }
+            return true;
+        };
+        auto finalizePs = [&](std::vector<std::uint8_t>& bc, ComPtr<ID3D11PixelShader>& dstPs,
+                              std::vector<std::uint8_t>& dstBc, const char* label) -> bool {
+            if (mtDevice) {
+                if (const HRESULT hr = device->CreatePixelShader(bc.data(), bc.size(), nullptr, dstPs.ReleaseAndGetAddressOf()); FAILED(hr)) {
+                    SetError(outError, std::string("CreatePixelShader failed for ") + label + " (" + HrToString(hr) + ")");
+                    return false;
+                }
+            } else {
+                dstBc = std::move(bc);
+            }
+            return true;
+        };
+
+        // 1. Optional NVAPI 64-bit atomic opaque SW raster shader (never fails the bundle if unsupported).
+        if (nvapiOk && (wantOpaqueNvapi || wantMasked)) {
+            std::vector<std::uint8_t> bc;
+            if (compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", { { "SW_ATOMIC64", "1" } }, bc)) {
+                if (mtDevice) {
+                    out->csSwPacked = CreateNvapiComputeShader(device, bc);
+                } else {
+                    out->bcSwPacked = std::move(bc);
+                }
+            }
+        }
+
+        // 2. Full SW_MASKED dual-queue bundle (+ optional NVAPI 64-bit atomic masked shader).
+        // Keep opaque NVAPI results intact even if masked compilation fails (L4).
+        if (wantMasked) {
+            std::string maskedErr;
+            auto compileMasked = [&](const wchar_t* file, const char* entry, const char* target,
+                                     const std::vector<std::pair<const char*, const char*>>& macros,
+                                     std::vector<std::uint8_t>& outBytes) -> bool {
+                const bool ok = compile(file, entry, target, macros, outBytes);
+                if (!ok && outError && !outError->empty()) {
+                    maskedErr = *outError;
+                }
+                return ok;
             };
+            const char* indexedVal = cfg.indexedObjects ? "1" : "0";
+            const char* grassStatsVal = cfg.collectGrassStats ? "1" : "0";
+            const auto indexWindows = std::to_string(cfg.compactIndexWindows);
             auto addCsCommon = [&](std::vector<std::pair<const char*, const char*>>& macros) {
                 macros.emplace_back("NANITE_INDEXED", indexedVal);
                 macros.emplace_back("GRASS_STATS", grassStatsVal);
-                if (m_config.compactWorkBuffers) macros.emplace_back("NANITE_COMPACT_INDEX", indexWindows.c_str());
-                if (m_config.reuseGrass) macros.emplace_back("NANITE_REUSE", "1");
+                if (cfg.compactWorkBuffers) macros.emplace_back("NANITE_COMPACT_INDEX", indexWindows.c_str());
+                if (cfg.reuseGrass) macros.emplace_back("NANITE_REUSE", "1");
                 macros.emplace_back("SW_MASKED", "1");
             };
 
-            ComPtr<ID3D11ComputeShader> hybridCull, swDepth, swPayload;
-            ComPtr<ID3D11PixelShader> visResolve[3], streamVisResolve[3], inspectResolve[2];
-            ShaderBytecodePtr blob;
+            bool maskedOk = true;
+            std::vector<std::uint8_t> bc;
             std::vector<std::pair<const char*, const char*>> macros;
 
             addCsCommon(macros);
             macros.emplace_back("NANITE_HYBRID", "1");
-            if (!compile(L"NaniteCullCS.hlsl", "ClusterCullCS", "cs_5_0", macros, blob))
-                return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, hybridCull.GetAddressOf()); FAILED(hr)) {
-                logFailure(L"NaniteCullCS.hlsl", "ClusterCullCS", hr);
-                return false;
-            }
+            maskedOk = maskedOk && compileMasked(L"NaniteCullCS.hlsl", "ClusterCullCS", "cs_5_0", macros, bc) &&
+                       finalizeCs(bc, out->csHybridCullMasked, out->bcHybridCullMasked, "ClusterCullCS[SW_MASKED]");
+
+            maskedOk = maskedOk && compileMasked(L"NaniteCullCS.hlsl", "BucketPrefixCS", "cs_5_0", macros, bc) &&
+                       finalizeCs(bc, out->csHybridPrefixMasked, out->bcHybridPrefixMasked, "BucketPrefixCS[SW_MASKED]");
 
             macros.clear();
             addCsCommon(macros);
-            if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
-                return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, swDepth.GetAddressOf()); FAILED(hr)) {
-                logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
-                return false;
-            }
+            maskedOk = maskedOk && compileMasked(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, bc) &&
+                       finalizeCs(bc, out->csSwDepthMasked, out->bcSwDepthMasked, "SwRasterCS[SW_MASKED]");
 
             macros.emplace_back("SW_PAYLOAD", "1");
-            if (!compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, blob))
-                return false;
-            if (const HRESULT hr = m_device->CreateComputeShader(blob->data(), blob->size(), nullptr, swPayload.GetAddressOf()); FAILED(hr)) {
-                logFailure(L"NaniteSwRasterCS.hlsl", "SwRasterCS", hr);
-                return false;
+            maskedOk = maskedOk && compileMasked(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0", macros, bc) &&
+                       finalizeCs(bc, out->csSwPayloadMasked, out->bcSwPayloadMasked, "SwRasterCS[SW_MASKED,SW_PAYLOAD]");
+
+            if (maskedOk && nvapiOk) {
+                std::vector<std::uint8_t> nvBc;
+                if (compile(L"NaniteSwRasterCS.hlsl", "SwRasterCS", "cs_5_0",
+                            { { "SW_ATOMIC64", "1" }, { "SW_MASKED", "1" } }, nvBc)) {
+                    if (mtDevice) {
+                        out->csSwPackedMasked = CreateNvapiComputeShader(device, nvBc);
+                    } else {
+                        out->bcSwPackedMasked = std::move(nvBc);
+                    }
+                }
             }
 
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 3 && maskedOk; ++i) {
                 macros = {
                     { "NANITE_GBUFFER", i != 0 ? "1" : "0" },
                     { "NANITE_MATERIAL", i == 2 ? "1" : "0" },
                     { "SW_MASKED", "1" }
                 };
-                if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
-                    return false;
-                if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, visResolve[i].GetAddressOf()); FAILED(hr)) {
-                    logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
-                    return false;
-                }
-                if (m_config.streamedMaterials) {
+                maskedOk = maskedOk && compileMasked(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, bc) &&
+                           finalizePs(bc, out->psVisResolveMasked[i], out->bcVisResolveMasked[i], "VisResolvePS[SW_MASKED]");
+                if (maskedOk && cfg.streamedMaterials) {
                     macros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
-                    if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
-                        return false;
-                    if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, streamVisResolve[i].GetAddressOf()); FAILED(hr)) {
-                        logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
-                        return false;
-                    }
+                    maskedOk = maskedOk && compileMasked(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, bc) &&
+                               finalizePs(bc, out->psStreamVisResolveMasked[i], out->bcStreamVisResolveMasked[i], "VisResolvePS[SW_MASKED,STREAM]");
                 }
             }
-            for (int material = 0; material < 2; ++material) {
+            for (int material = 0; material < 2 && maskedOk; ++material) {
                 macros = {
                     { "NANITE_GBUFFER", "1" },
                     { "NANITE_MATERIAL", material != 0 ? "1" : "0" },
                     { "NANITE_INSPECT", "1" },
                     { "SW_MASKED", "1" }
                 };
-                if (!compile(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, blob))
+                maskedOk = maskedOk && compileMasked(L"NaniteVisResolve.hlsl", "VisResolvePS", "ps_5_0", macros, bc) &&
+                           finalizePs(bc, out->psInspectResolveMasked[material], out->bcInspectResolveMasked[material], "VisResolvePS[SW_MASKED,INSPECT]");
+            }
+            out->maskedReady = maskedOk;
+            if (!maskedOk) {
+                out->maskedError = maskedErr.empty() && outError ? *outError : maskedErr;
+                if (!wantOpaqueNvapi) {
+                    return nullptr;
+                }
+            }
+        }
+
+        out->compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return out;
+    }
+
+    bool D3D11NaniteRenderer::InstallPreparedSwRasterShaders(PreparedSwRasterShaders& prepared, std::string* outError)
+    {
+        if (!m_device) {
+            SetError(outError, "InstallPreparedSwRasterShaders called before device init.");
+            return false;
+        }
+        if (prepared.generation != m_shaderReloadGeneration) {
+            SetError(outError, "InstallPreparedSwRasterShaders: discarded stale shader generation.");
+            return false;
+        }
+        ID3D11Device* dev = m_device.Get();
+        auto takeCs = [&](ComPtr<ID3D11ComputeShader>& src, const std::vector<std::uint8_t>& bc,
+                          ComPtr<ID3D11ComputeShader>& dst) -> bool {
+            if (src) { dst = std::move(src); return true; }
+            return !bc.empty() && SUCCEEDED(dev->CreateComputeShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+        auto takePs = [&](ComPtr<ID3D11PixelShader>& src, const std::vector<std::uint8_t>& bc,
+                          ComPtr<ID3D11PixelShader>& dst) -> bool {
+            if (src) { dst = std::move(src); return true; }
+            return !bc.empty() && SUCCEEDED(dev->CreatePixelShader(bc.data(), bc.size(), nullptr, dst.ReleaseAndGetAddressOf()));
+        };
+
+        if (prepared.wantOpaqueNvapi || prepared.wantMasked) {
+            if (prepared.csSwPacked) {
+                m_csSwPacked = std::move(prepared.csSwPacked);
+            } else if (!prepared.bcSwPacked.empty()) {
+                m_csSwPacked = CreateNvapiComputeShader(dev, prepared.bcSwPacked);
+            }
+            m_nvapiProbed = true;
+        }
+
+        if (prepared.wantMasked) {
+            if (!prepared.maskedReady) {
+                m_swMaskedProbed = true;
+                m_swMaskedPending = false;
+                SetError(outError, prepared.maskedError.empty() ? "Masked SW raster bundle failed." : prepared.maskedError);
+                return false;
+            }
+            ComPtr<ID3D11ComputeShader> hybridCull, hybridPrefix, swDepth, swPayload, swPackedMasked;
+            ComPtr<ID3D11PixelShader> visResolve[3], streamVisResolve[3], inspectResolve[2];
+            if (!takeCs(prepared.csHybridCullMasked, prepared.bcHybridCullMasked, hybridCull) ||
+                !takeCs(prepared.csHybridPrefixMasked, prepared.bcHybridPrefixMasked, hybridPrefix) ||
+                !takeCs(prepared.csSwDepthMasked, prepared.bcSwDepthMasked, swDepth) ||
+                !takeCs(prepared.csSwPayloadMasked, prepared.bcSwPayloadMasked, swPayload)) {
+                SetError(outError, "InstallPreparedSwRasterShaders: failed to create masked compute shaders.");
+                return false;
+            }
+            if (prepared.csSwPackedMasked) {
+                swPackedMasked = std::move(prepared.csSwPackedMasked);
+            } else if (!prepared.bcSwPackedMasked.empty()) {
+                swPackedMasked = CreateNvapiComputeShader(dev, prepared.bcSwPackedMasked);
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (!takePs(prepared.psVisResolveMasked[i], prepared.bcVisResolveMasked[i], visResolve[i])) {
+                    SetError(outError, "InstallPreparedSwRasterShaders: failed to create masked VisResolvePS.");
                     return false;
-                if (const HRESULT hr = m_device->CreatePixelShader(blob->data(), blob->size(), nullptr, inspectResolve[material].GetAddressOf()); FAILED(hr)) {
-                    logFailure(L"NaniteVisResolve.hlsl", "VisResolvePS", hr);
+                }
+                if (m_config.streamedMaterials && prepared.streamedMaterials) {
+                    if (!takePs(prepared.psStreamVisResolveMasked[i], prepared.bcStreamVisResolveMasked[i], streamVisResolve[i])) {
+                        SetError(outError, "InstallPreparedSwRasterShaders: failed to create masked streamed VisResolvePS.");
+                        return false;
+                    }
+                }
+            }
+            for (int material = 0; material < 2; ++material) {
+                if (!takePs(prepared.psInspectResolveMasked[material], prepared.bcInspectResolveMasked[material], inspectResolve[material])) {
+                    SetError(outError, "InstallPreparedSwRasterShaders: failed to create masked inspect VisResolvePS.");
                     return false;
                 }
             }
 
             m_csHybridCullMasked = std::move(hybridCull);
+            m_csHybridPrefixMasked = std::move(hybridPrefix);
             m_csSwDepthMasked = std::move(swDepth);
             m_csSwPayloadMasked = std::move(swPayload);
+            m_csSwPackedMasked = std::move(swPackedMasked);
             for (int i = 0; i < 3; ++i) {
                 m_psVisResolveMasked[i] = std::move(visResolve[i]);
                 m_psStreamVisResolveMasked[i] = std::move(streamVisResolve[i]);
             }
-            for (int material = 0; material < 2; ++material) m_psInspectResolveMasked[material] = std::move(inspectResolve[material]);
+            for (int material = 0; material < 2; ++material) {
+                m_psInspectResolveMasked[material] = std::move(inspectResolve[material]);
+            }
+            m_swMaskedProbed = true;
+            m_nvapiMaskedProbed = true;
             m_swMaskedCompiled = true;
+            m_swMaskedPending = false;
         }
-        // TODO(4080-hw-verify): Masked mode stays on portable SM5 2-pass (moving opaque
-        // clusters off NVAPI) and disables sparse indexed coverage until NVAPI
-        // SW_ATOMIC64+SW_MASKED parity is verified on NVIDIA hardware.
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::EnsureSoftwareMaskedRaster()
+    {
+        if (m_swMaskedCompiled) {
+            return true;
+        }
+        if (!m_allowSyncSwRasterCompile) {
+            return false;
+        }
+        if (!m_swMaskedProbed) {
+            m_swMaskedProbed = true;
+            std::string err;
+            auto prepared = PrepareSwRasterShadersOffThread(
+                m_device.Get(), m_shaderDir, m_config, !m_nvapiProbed, true, m_shaderReloadGeneration, &err);
+            if (!prepared || !InstallPreparedSwRasterShaders(*prepared, &err)) {
+                std::fprintf(stderr, "[SkyrimNanite] Masked SW raster shader preparation failed (%s); falling back to HW.\n",
+                    err.c_str());
+                return false;
+            }
+        }
         return m_swMaskedCompiled;
+    }
+
+    bool D3D11NaniteRenderer::EnsureWpoCutoffShaders(bool needSw, bool needSwMasked, bool needPacked, bool needPackedMasked, bool needUnifiedVis)
+    {
+        if (m_wpo.failed || !m_device) return false;
+        const bool wantBase = !m_wpo.baseReady;
+        const bool wantSw = needSw && !m_wpo.swReady;
+        const bool wantSwMasked = needSwMasked && !m_wpo.swMaskedReady;
+        const bool wantPacked = needPacked && !m_wpo.swPackedProbed;
+        const bool wantPackedMasked = needPackedMasked && !m_wpo.swPackedMaskedProbed;
+        const bool wantUnified = needUnifiedVis && !m_wpo.unifiedVisReady;
+        if (!wantBase && !wantSw && !wantSwMasked && !wantPacked && !wantPackedMasked && !wantUnified) {
+            return true;
+        }
+
+        constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        const char* indexedVal = m_config.indexedObjects ? "1" : "0";
+        const char* grassStatsVal = m_config.collectGrassStats ? "1" : "0";
+        const auto indexWindows = std::to_string(m_config.compactIndexWindows);
+
+        std::unordered_map<std::wstring, std::uint64_t> hashes;
+        std::string fingerprint;
+        if (!ScanShaderDirectory(m_shaderDir, false, hashes, fingerprint, nullptr)) {
+            hashes.clear();
+            fingerprint.clear();
+        }
+
+        enum class WpoKind : std::uint8_t { CS, VS, PS };
+        struct WpoJob {
+            WpoKind kind;
+            const wchar_t* file;
+            const char* entry;
+            const char* target;
+            std::vector<std::pair<const char*, const char*>> macros;
+            ComPtr<ID3D11ComputeShader>* dstCs{};
+            ComPtr<ID3D11VertexShader>* dstVs{};
+            ComPtr<ID3D11PixelShader>* dstPs{};
+            ShaderBytecodePtr bytecode;
+            ShaderBytecodeKey cacheKey;
+            bool canCache{};
+            std::string error;
+        };
+        std::vector<WpoJob> jobs;
+        auto addCsCommon = [&](std::vector<std::pair<const char*, const char*>>& macros) {
+            macros.emplace_back("NANITE_INDEXED", indexedVal);
+            macros.emplace_back("GRASS_STATS", grassStatsVal);
+            if (m_config.compactWorkBuffers) macros.emplace_back("NANITE_COMPACT_INDEX", indexWindows.c_str());
+            if (m_config.reuseGrass) macros.emplace_back("NANITE_REUSE", "1");
+            macros.emplace_back("NANITE_WPO_CUTOFF", "1");
+        };
+        auto queueCs = [&](const wchar_t* file, const char* entry, std::vector<std::pair<const char*, const char*>> macros,
+                           ComPtr<ID3D11ComputeShader>& dst) {
+            jobs.push_back({ WpoKind::CS, file, entry, "cs_5_0", std::move(macros), std::addressof(dst), nullptr, nullptr });
+        };
+        auto queueVs = [&](const wchar_t* file, const char* entry, std::vector<std::pair<const char*, const char*>> macros,
+                           ComPtr<ID3D11VertexShader>& dst) {
+            jobs.push_back({ WpoKind::VS, file, entry, "vs_5_0", std::move(macros), nullptr, std::addressof(dst), nullptr });
+        };
+        auto queuePs = [&](const wchar_t* file, const char* entry, std::vector<std::pair<const char*, const char*>> macros,
+                           ComPtr<ID3D11PixelShader>& dst) {
+            jobs.push_back({ WpoKind::PS, file, entry, "ps_5_0", std::move(macros), nullptr, nullptr, std::addressof(dst) });
+        };
+
+        if (wantBase) {
+            for (int a = 0; a < 2; ++a) {
+                const char* av = a ? "1" : "0";
+                queueVs(L"NaniteDraw.hlsl", "VSMain",
+                    { { "NANITE_INDEXED", indexedVal }, { "NANITE_LIT_MAIN", "0" }, { "NANITE_ALPHA_TEST", av }, { "NANITE_WPO_CUTOFF", "1" } },
+                    m_wpo.vsDraw[a]);
+                queueVs(L"NaniteDraw.hlsl", "VSMain",
+                    { { "NANITE_INDEXED", indexedVal }, { "NANITE_LIT_MAIN", "1" }, { "NANITE_ALPHA_TEST", av }, { "NANITE_WPO_CUTOFF", "1" } },
+                    m_wpo.vsLit[a]);
+            }
+            std::vector<std::pair<const char*, const char*>> csMacros;
+            addCsCommon(csMacros);
+            queueCs(L"NaniteCullCS.hlsl", "InstanceCullCS", csMacros, m_wpo.csInstanceCull);
+            queueCs(L"NaniteCullCS.hlsl", "ClusterCullCS", csMacros, m_wpo.csClusterCull);
+            auto hybridMacros = csMacros;
+            hybridMacros.emplace_back("NANITE_HYBRID", "1");
+            queueCs(L"NaniteCullCS.hlsl", "ClusterCullCS", std::move(hybridMacros), m_wpo.csHybridCull);
+            if (m_config.indexedObjects) {
+                auto covMacros = csMacros;
+                covMacros.emplace_back("NANITE_INDEX_COVERAGE", "1");
+                queueCs(L"NaniteCullCS.hlsl", "ClusterCullCS", std::move(covMacros), m_wpo.csCoverageCull);
+            }
+            if (m_config.gpuBvhCull) {
+                const std::vector<std::pair<const char*, const char*>> bvhMacros{
+                    { "NANITE_INDEXED", indexedVal }, { "NANITE_WPO_CUTOFF", "1" }
+                };
+                queueCs(L"NaniteBvhCullCS.hlsl", "BvhInstanceCullCS", bvhMacros, m_wpo.csBvhInstanceCull);
+                queueCs(L"NaniteBvhCullCS.hlsl", "BvhTraverseCS", bvhMacros, m_wpo.csBvhTraverse);
+            }
+        }
+        if (wantSw) {
+            std::vector<std::pair<const char*, const char*>> csMacros;
+            addCsCommon(csMacros);
+            auto payMacros = csMacros;
+            payMacros.emplace_back("SW_PAYLOAD", "1");
+            queueCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", csMacros, m_wpo.csSwDepth);
+            queueCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", std::move(payMacros), m_wpo.csSwPayload);
+            if (m_config.indexedObjects) {
+                auto covMacros = csMacros;
+                covMacros.emplace_back("SW_COVERAGE", "1");
+                queueCs(L"NaniteSwRasterCS.hlsl", "EmitCoveredCS", std::move(covMacros), m_wpo.csEmitCovered);
+            }
+            for (int i = 0; i < 3; ++i) {
+                std::vector<std::pair<const char*, const char*>> psMacros{
+                    { "NANITE_GBUFFER", i != 0 ? "1" : "0" },
+                    { "NANITE_MATERIAL", i == 2 ? "1" : "0" },
+                    { "NANITE_WPO_CUTOFF", "1" }
+                };
+                queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS", psMacros, m_wpo.psVisResolve[i]);
+                if (m_config.streamedMaterials) {
+                    psMacros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
+                    queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS", std::move(psMacros), m_wpo.psStreamVisResolve[i]);
+                }
+            }
+            for (int mat = 0; mat < 2; ++mat) {
+                queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS",
+                    { { "NANITE_GBUFFER", "1" }, { "NANITE_MATERIAL", mat ? "1" : "0" },
+                      { "NANITE_INSPECT", "1" }, { "NANITE_WPO_CUTOFF", "1" } },
+                    m_wpo.psInspectResolve[mat]);
+            }
+        }
+        if (wantSwMasked) {
+            std::vector<std::pair<const char*, const char*>> csMacros;
+            addCsCommon(csMacros);
+            csMacros.emplace_back("SW_MASKED", "1");
+            auto hybMacros = csMacros;
+            hybMacros.emplace_back("NANITE_HYBRID", "1");
+            auto payMacros = csMacros;
+            payMacros.emplace_back("SW_PAYLOAD", "1");
+            queueCs(L"NaniteCullCS.hlsl", "ClusterCullCS", std::move(hybMacros), m_wpo.csHybridCullMasked);
+            queueCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", csMacros, m_wpo.csSwDepthMasked);
+            queueCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", std::move(payMacros), m_wpo.csSwPayloadMasked);
+            for (int i = 0; i < 3; ++i) {
+                std::vector<std::pair<const char*, const char*>> psMacros{
+                    { "NANITE_GBUFFER", i != 0 ? "1" : "0" },
+                    { "NANITE_MATERIAL", i == 2 ? "1" : "0" },
+                    { "SW_MASKED", "1" },
+                    { "NANITE_WPO_CUTOFF", "1" }
+                };
+                queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS", psMacros, m_wpo.psVisResolveMasked[i]);
+                if (m_config.streamedMaterials) {
+                    psMacros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
+                    queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS", std::move(psMacros), m_wpo.psStreamVisResolveMasked[i]);
+                }
+            }
+            for (int mat = 0; mat < 2; ++mat) {
+                queuePs(L"NaniteVisResolve.hlsl", "VisResolvePS",
+                    { { "NANITE_GBUFFER", "1" }, { "NANITE_MATERIAL", mat ? "1" : "0" },
+                      { "NANITE_INSPECT", "1" }, { "SW_MASKED", "1" }, { "NANITE_WPO_CUTOFF", "1" } },
+                    m_wpo.psInspectResolveMasked[mat]);
+            }
+        }
+        if (wantUnified) {
+            queueVs(L"NaniteVisWrite.hlsl", "VisWriteVS",
+                { { "NANITE_INDEXED", "1" }, { "NANITE_WPO_CUTOFF", "1" } }, m_wpo.vsVisWrite);
+            const char* binNames[4] = { "0", "1", "2", "3" };
+            for (int b = 0; b < 4; ++b) {
+                for (int mode = 0; mode < 3; ++mode) {
+                    std::vector<std::pair<const char*, const char*>> psMacros{
+                        { "NANITE_INDEXED", "1" },
+                        { "VIS_MATERIAL_BIN", binNames[b] },
+                        { "NANITE_GBUFFER", mode != 0 ? "1" : "0" },
+                        { "NANITE_MATERIAL", mode == 2 ? "1" : "0" },
+                        { "NANITE_WPO_CUTOFF", "1" }
+                    };
+                    queuePs(L"NaniteVisBinResolve.hlsl", "VisBinResolvePS", psMacros, m_wpo.psVisBinResolve[b][mode]);
+                    if (m_config.streamedMaterials) {
+                        psMacros.emplace_back("NANITE_STREAMED_MATERIALS", "1");
+                        queuePs(L"NaniteVisBinResolve.hlsl", "VisBinResolvePS", std::move(psMacros), m_wpo.psStreamVisBinResolve[b][mode]);
+                    }
+                }
+                for (int mat = 0; mat < 2; ++mat) {
+                    queuePs(L"NaniteVisBinResolve.hlsl", "VisBinResolvePS",
+                        { { "NANITE_INDEXED", "1" }, { "VIS_MATERIAL_BIN", binNames[b] },
+                          { "NANITE_GBUFFER", "1" }, { "NANITE_MATERIAL", mat ? "1" : "0" },
+                          { "NANITE_INSPECT", "1" }, { "NANITE_WPO_CUTOFF", "1" } },
+                        m_wpo.psVisBinInspect[b][mat]);
+                }
+            }
+        }
+
+        // Parallel compilation across up to 8 worker threads with process-local DXBC caching (same as CompileShaders).
+        auto& bytecodeCache = GetShaderBytecodeCache();
+        std::vector<std::size_t> missed;
+        missed.reserve(jobs.size());
+        for (std::size_t i = 0; i < jobs.size(); ++i) {
+            auto& j = jobs[i];
+            j.canCache = !fingerprint.empty() && j.file && hashes.contains(j.file);
+            if (j.canCache) {
+                j.cacheKey = MakeShaderCacheKey(fingerprint, j.file, {}, j.entry, j.target, j.macros, flags);
+                j.bytecode = bytecodeCache.Find(j.cacheKey);
+            }
+            if (!j.bytecode) missed.push_back(i);
+        }
+        std::atomic<std::size_t> nextMiss{ 0u };
+        const std::size_t workers = std::min<std::size_t>(
+            missed.size(), std::max<std::size_t>(1u, std::min<std::size_t>(8u, std::thread::hardware_concurrency())));
+        auto workerFn = [&]() {
+            for (;;) {
+                const std::size_t mi = nextMiss.fetch_add(1u, std::memory_order_relaxed);
+                if (mi >= missed.size()) break;
+                auto& j = jobs[missed[mi]];
+                std::vector<D3D_SHADER_MACRO> d3dMacros;
+                d3dMacros.reserve(j.macros.size() + 1);
+                for (const auto& [k, v] : j.macros) d3dMacros.push_back({ k, v });
+                d3dMacros.push_back({ nullptr, nullptr });
+                ComPtr<ID3DBlob> blob, errors;
+                const HRESULT hr = D3DCompileFromFile((m_shaderDir / j.file).c_str(), d3dMacros.data(),
+                    D3D_COMPILE_STANDARD_FILE_INCLUDE, j.entry, j.target, flags, 0,
+                    blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                if (FAILED(hr)) {
+                    j.error = WideToUtf8(j.file) + " [" + j.entry + "/" + j.target + "] " + HrToString(hr);
+                    if (errors) {
+                        j.error += ": ";
+                        j.error.append(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize());
+                    }
+                } else {
+                    const auto* ptr = static_cast<const std::uint8_t*>(blob->GetBufferPointer());
+                    auto bytes = std::make_shared<std::vector<std::uint8_t>>(ptr, ptr + blob->GetBufferSize());
+                    if (j.canCache) bytecodeCache.Store(j.cacheKey, bytes);
+                    j.bytecode = std::move(bytes);
+                }
+            }
+        };
+        if (workers == 1u) {
+            workerFn();
+        } else if (workers > 1u) {
+            std::vector<std::thread> pool;
+            pool.reserve(workers);
+            for (std::size_t w = 0; w < workers; ++w) pool.emplace_back(workerFn);
+            for (auto& t : pool) t.join();
+        }
+
+        for (auto& j : jobs) {
+            if (!j.error.empty() || !j.bytecode) {
+                spdlog::warn("[SkyrimNanite] WPO cutoff shader compile failed ({}); keeping base sway shaders.", j.error);
+                m_wpo.failed = true;
+                return false;
+            }
+            HRESULT hr = E_FAIL;
+            if (j.kind == WpoKind::CS)
+                hr = m_device->CreateComputeShader(j.bytecode->data(), j.bytecode->size(), nullptr, j.dstCs->ReleaseAndGetAddressOf());
+            else if (j.kind == WpoKind::VS)
+                hr = m_device->CreateVertexShader(j.bytecode->data(), j.bytecode->size(), nullptr, j.dstVs->ReleaseAndGetAddressOf());
+            else
+                hr = m_device->CreatePixelShader(j.bytecode->data(), j.bytecode->size(), nullptr, j.dstPs->ReleaseAndGetAddressOf());
+            if (FAILED(hr)) {
+                spdlog::warn("[SkyrimNanite] WPO cutoff shader create failed ({} hr=0x{:08X}); keeping base sway shaders.",
+                    j.entry, static_cast<unsigned>(hr));
+                m_wpo.failed = true;
+                return false;
+            }
+        }
+        if (wantBase) m_wpo.baseReady = true;
+        if (wantSw) m_wpo.swReady = true;
+        if (wantSwMasked) m_wpo.swMaskedReady = true;
+        if (wantUnified) m_wpo.unifiedVisReady = true;
+
+        if (wantPacked) {
+            m_wpo.swPackedProbed = true;
+            m_wpo.csSwPacked = TryCreatePackedRaster(m_device.Get(), m_shaderDir, false, true);
+            if (!m_wpo.csSwPacked) {
+                spdlog::warn("[SkyrimNanite] Packed NVAPI WPO cutoff shader unavailable; falling back to portable SM5 2-pass SW raster.");
+            }
+        }
+        if (wantPackedMasked) {
+            m_wpo.swPackedMaskedProbed = true;
+            m_wpo.csSwPackedMasked = TryCreatePackedRaster(m_device.Get(), m_shaderDir, true, true);
+            if (!m_wpo.csSwPackedMasked) {
+                spdlog::warn("[SkyrimNanite] Packed NVAPI masked WPO cutoff shader unavailable; falling back to portable SM5 2-pass SW raster.");
+            }
+        }
+        return true;
     }
 
     bool D3D11NaniteRenderer::EnsureSoftwareRaster(bool forceSm5, bool masked)
@@ -5031,13 +6397,20 @@ namespace snan::viewer
         if (m_config.survivorCapacity > (1u << 23)) return false;
         if (!m_swSurvivors.uav && !CreateStructuredBuffer(m_swSurvivors, 8u, 2u * m_config.survivorCapacity, nullptr, true, nullptr))
             return false;
-        if (!forceSm5 && !masked && !m_nvapiProbed) {
-            m_nvapiProbed = true;
-            m_csSwPacked = TryCreatePackedRaster(m_device.Get(), m_shaderDir);
+        if (!forceSm5 && m_allowSyncSwRasterCompile) {
+            if (!m_nvapiProbed) {
+                m_nvapiProbed = true;
+                m_csSwPacked = TryCreatePackedRaster(m_device.Get(), m_shaderDir, false);
+            }
+            if (masked && m_csSwPacked && !m_csSwPackedMasked && !m_nvapiMaskedProbed) {
+                m_nvapiMaskedProbed = true;
+                m_csSwPackedMasked = TryCreatePackedRaster(m_device.Get(), m_shaderDir, true);
+            }
         }
         const UINT pixels = m_width * m_height;
-        ComPtr<ID3D11ComputeShader>& packedShader = masked ? m_csSwPackedMasked : m_csSwPacked;
-        m_packedRaster = !forceSm5 && packedShader;
+        const bool havePacked = masked ? (m_csSwPacked != nullptr && m_csSwPackedMasked != nullptr)
+                                       : (m_csSwPacked != nullptr);
+        m_packedRaster = !forceSm5 && havePacked;
         if (m_packedRaster) {
             if (m_visPacked.uav || CreateRawBuffer(m_visPacked, pixels * 8u, true, true, false, nullptr)) {
                 if (m_visPayload.uav) {
@@ -5047,7 +6420,8 @@ namespace snan::viewer
                 return true;
             }
             m_visPacked = {};
-            packedShader.Reset();
+            m_csSwPacked.Reset();
+            m_csSwPackedMasked.Reset();
             m_packedRaster = false;
         }
         if (m_visPayload.uav) return true;
@@ -5074,7 +6448,7 @@ namespace snan::viewer
         m_context->CSSetConstantBuffers(0, 2, constants);
         m_context->CSSetShaderResources(0, 7, inputs);
         m_context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-        m_context->CSSetShader(m_csEmitCovered.Get(), nullptr, 0);
+        m_context->CSSetShader(m_wpoCutoffActive ? m_wpo.csEmitCovered.Get() : m_csEmitCovered.Get(), nullptr, 0);
         m_context->DispatchIndirect(m_workState.buffer.Get(), ws::kCoverageArgs);
         ++m_dispatchesLastFrame;
         UnbindCompute();
@@ -5082,14 +6456,9 @@ namespace snan::viewer
 
     void D3D11NaniteRenderer::RasterSoftware(const PassTargets& t, bool payload)
     {
-        if (m_softwareRasterMasked) {
-            const UINT matOpts = (t.composite && t.composite->finerNeedles) ? 8u : 0u;
-            SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
-                std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster), matOpts });
-        } else {
-            SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
-                std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster) });
-        }
+        const UINT matOpts = (t.composite && t.composite->finerNeedles) ? 8u : 0u;
+        SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
+            std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster), matOpts });
         ID3D11Buffer* constants[] = { m_frameCb.Get(), m_dispatchCb.Get() };
         ID3D11ShaderResourceView* inputs[12] = {
             m_swSurvivors.srv.Get(), m_clusters.srv.Get(), m_vertices.srv.Get(), m_triangles.srv.Get(),
@@ -5102,6 +6471,20 @@ namespace snan::viewer
         auto* output = m_packedRaster ? m_visPacked.uav.Get() : payload ? m_visPayload.uav.Get() : m_visDepth.uav.Get();
         m_context->CSSetConstantBuffers(0, 2, constants);
         m_context->CSSetShaderResources(0, m_softwareRasterMasked ? 12u : 9u, inputs);
+        m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+
+        // Pass A: opaque SW survivors ALWAYS stay on the lean opaque shader (1-pass NVAPI or 2-pass SM5).
+        auto* opaqueCs = m_packedRaster
+            ? (m_wpoCutoffActive ? m_wpo.csSwPacked.Get() : m_csSwPacked.Get())
+            : payload
+                ? (m_wpoCutoffActive ? m_wpo.csSwPayload.Get() : m_csSwPayload.Get())
+                : (m_wpoCutoffActive ? m_wpo.csSwDepth.Get() : m_csSwDepth.Get());
+        m_context->CSSetShader(opaqueCs, nullptr, 0);
+        m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSwDepth);
+        ++m_dispatchesLastFrame;
+
+        // Pass B: masked/foliage SW survivors write into the same visibility buffer (m_visPacked or m_visDepth/Payload)
+        // using the upper half of SwSurvivors[SurvivorCapacity .. 2*SurvivorCapacity - 1].
         if (m_softwareRasterMasked) {
             // Read back m_opaqueSamplers[0] through PS slot 0 so any upscaler mip-bias hook
             // applied on PSSetSamplers also reaches compute alpha testing.
@@ -5117,14 +6500,16 @@ namespace snan::viewer
             ID3D11SamplerState* alphaSingle = (m_opaqueDetail > 0u) ? baseAniso : m_samplerLinearWrap.Get();
             ID3D11SamplerState* samplers[3] = { m_samplerLinearWrap.Get(), alphaSingle, baseAniso };
             m_context->CSSetSamplers(0, 3, samplers);
+
+            auto* maskedCs = m_packedRaster
+                ? (m_wpoCutoffActive ? m_wpo.csSwPackedMasked.Get() : m_csSwPackedMasked.Get())
+                : payload
+                    ? (m_wpoCutoffActive ? m_wpo.csSwPayloadMasked.Get() : m_csSwPayloadMasked.Get())
+                    : (m_wpoCutoffActive ? m_wpo.csSwDepthMasked.Get() : m_csSwDepthMasked.Get());
+            m_context->CSSetShader(maskedCs, nullptr, 0);
+            m_context->DispatchIndirect(m_workState.buffer.Get(), ws::kSwMaskedArgs);
+            ++m_dispatchesLastFrame;
         }
-        m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
-        auto* cs = m_softwareRasterMasked
-            ? (m_packedRaster ? m_csSwPackedMasked.Get() : payload ? m_csSwPayloadMasked.Get() : m_csSwDepthMasked.Get())
-            : (m_packedRaster ? m_csSwPacked.Get() : payload ? m_csSwPayload.Get() : m_csSwDepth.Get());
-        m_context->CSSetShader(cs, nullptr, 0);
-        m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSwDepth);
-        ++m_dispatchesLastFrame;
         UnbindCompute();
         if (m_softwareRasterMasked) {
             ID3D11SamplerState* nullSamplers[3] = {};
@@ -5149,12 +6534,12 @@ namespace snan::viewer
         const bool useStreamMat = m_streamedMaterialsActive && !inspect &&
             (!m_softwareRasterMasked || m_psStreamVisResolveMasked[resolveMode] != nullptr);
         m_context->PSSetShader(m_softwareRasterMasked
-                               ? (inspect ? m_psInspectResolveMasked[t.material].Get()
-                                          : useStreamMat ? m_psStreamVisResolveMasked[resolveMode].Get()
-                                                         : m_psVisResolveMasked[resolveMode].Get())
-                               : (inspect ? m_psInspectResolve[t.material].Get()
-                                          : useStreamMat ? m_psStreamVisResolve[resolveMode].Get()
-                                                         : m_psVisResolve[resolveMode].Get()), nullptr, 0);
+                               ? (inspect ? (m_wpoCutoffActive ? m_wpo.psInspectResolveMasked[t.material].Get() : m_psInspectResolveMasked[t.material].Get())
+                                          : useStreamMat ? (m_wpoCutoffActive ? m_wpo.psStreamVisResolveMasked[resolveMode].Get() : m_psStreamVisResolveMasked[resolveMode].Get())
+                                                         : (m_wpoCutoffActive ? m_wpo.psVisResolveMasked[resolveMode].Get() : m_psVisResolveMasked[resolveMode].Get()))
+                               : (inspect ? (m_wpoCutoffActive ? m_wpo.psInspectResolve[t.material].Get() : m_psInspectResolve[t.material].Get())
+                                          : useStreamMat ? (m_wpoCutoffActive ? m_wpo.psStreamVisResolve[resolveMode].Get() : m_psStreamVisResolve[resolveMode].Get())
+                                                         : (m_wpoCutoffActive ? m_wpo.psVisResolve[resolveMode].Get() : m_psVisResolve[resolveMode].Get())), nullptr, 0);
         ID3D11ShaderResourceView* geometry[] = { m_swSurvivors.srv.Get(), m_clusters.srv.Get(),
             m_vertices.srv.Get(), m_triangles.srv.Get(), m_instances.srv.Get() };
         ID3D11ShaderResourceView* visibility[] = { m_materials.srv.Get(), m_cellMask.srv.Get(),
@@ -5426,7 +6811,7 @@ namespace snan::viewer
             SetDispatchConstants(phase, { w * split, (w + 1u) * split, compact ? 1u : 0u });
             ID3D11Buffer* psCbs[2] = { m_dispatchCb.Get(), m_drawCb.Get() };
             m_context->PSSetConstantBuffers(1, 2, psCbs);
-            m_context->VSSetShader(m_vsVisWrite.Get(), nullptr, 0);
+            m_context->VSSetShader(m_wpoCutoffActive ? m_wpo.vsVisWrite.Get() : m_vsVisWrite.Get(), nullptr, 0);
             m_context->PSSetShader(m_psVisWrite.Get(), nullptr, 0);
 
             const std::uint32_t drawTable = compact ? w : (phase - 1u);
@@ -5553,9 +6938,9 @@ namespace snan::viewer
         const int resolveMode = t.material ? 2 : (t.gbuffer ? 1 : 0);
         for (std::uint32_t b = 0; b < 4u; ++b) {
             SetDispatchConstants(phase, { UINT(t.frontCCW), b, maxTiles });
-            m_context->PSSetShader(inspect ? m_psVisBinInspect[b][t.material ? 1 : 0].Get()
-                                           : (useStreamMat ? m_psStreamVisBinResolve[b][resolveMode].Get()
-                                                           : m_psVisBinResolve[b][resolveMode].Get()), nullptr, 0);
+            m_context->PSSetShader(inspect ? (m_wpoCutoffActive ? m_wpo.psVisBinInspect[b][t.material ? 1 : 0].Get() : m_psVisBinInspect[b][t.material ? 1 : 0].Get())
+                                           : (useStreamMat ? (m_wpoCutoffActive ? m_wpo.psStreamVisBinResolve[b][resolveMode].Get() : m_psStreamVisBinResolve[b][resolveMode].Get())
+                                                           : (m_wpoCutoffActive ? m_wpo.psVisBinResolve[b][resolveMode].Get() : m_psVisBinResolve[b][resolveMode].Get())), nullptr, 0);
             m_context->DrawInstancedIndirect(m_visTileDrawArgs.buffer.Get(), b * 16u);
             ++m_drawCallsLastFrame;
         }
@@ -5589,15 +6974,16 @@ namespace snan::viewer
             // straddles a group boundary. Use a single level for odd axes.
             const bool pair = level + 1u < m_frame.hizMipCount && ((dstW | dstH) & 1u) == 0u;
             const bool scene = level == 0u && targets.sceneDepth;
-            const UINT flags = scene ? 1u : 0u;
-            SetDispatchConstants(flags, { srcW, srcH, dstW, dstH, reverseZ ? 1u : 0u,
+            const UINT flags = (scene ? 1u : 0u) | (reverseZ ? 8u : 0u);
+            const UINT corner = level ? 0u : UINT(targets.viewport.TopLeftX) | UINT(targets.viewport.TopLeftY) << 16u;
+            SetDispatchConstants(flags, { srcW, srcH, dstW, dstH, corner,
                 std::bit_cast<UINT>(targets.sceneDepthScale), std::bit_cast<UINT>(targets.sceneDepthOffset) });
             m_context->CSSetShader(pair ? m_csHiZPair.Get() : m_csHiZReduce.Get(), nullptr, 0);
             // Replace both UAV slots before reading the preceding level.
-            ID3D11UnorderedAccessView* outputs[] = { m_hizMipUavs[level].Get(),
-                                                    pair ? m_hizMipUavs[level + 1u].Get() : nullptr };
+            ID3D11UnorderedAccessView* outputs[] = { Hiz().mipUavs[level].Get(),
+                                                    pair ? Hiz().mipUavs[level + 1u].Get() : nullptr };
             m_context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-            ID3D11ShaderResourceView* inputs[] = { level ? m_hizMipSrvs[level - 1u].Get() : targets.depthSrv,
+            ID3D11ShaderResourceView* inputs[] = { level ? Hiz().mipSrvs[level - 1u].Get() : targets.depthSrv,
                                                   scene ? targets.sceneDepth : nullptr };
             m_context->CSSetShaderResources(0, 2, inputs);
             m_context->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
@@ -5632,12 +7018,16 @@ namespace snan::viewer
         m_drawCallsLastFrame = 0;
         m_dispatchesLastFrame = 0;
         // Culling and the depth pyramid must agree about sample locations. A fractional
-        // or offset viewport cannot use the integer projection of the private target.
+        // viewport cannot use the integer projection of the private target.
         const auto& vp = targets.viewport;
-        const bool privateView = targets.depthSrv && targets.depthSrv == m_depthSrv.Get() &&
-            vp.TopLeftX == 0 && vp.TopLeftY == 0 && vp.Width == float(m_viewW) &&
+        const auto whole = [](float corner, float size, std::uint32_t limit) {
+            return corner >= 0.f && corner == std::floor(corner) && corner + size <= float(limit);
+        };
+        const bool pixelView = targets.depthSrv && targets.depthSrv == m_depthSrv.Get() &&
+            whole(vp.TopLeftX, vp.Width, m_width) && whole(vp.TopLeftY, vp.Height, m_height) && vp.Width == float(m_viewW) &&
             vp.Height == float(m_viewH) && vp.MinDepth == 0 && vp.MaxDepth == 1;
-        useHiZ = useHiZ && privateView;
+        const bool privateView = pixelView && vp.TopLeftX == 0 && vp.TopLeftY == 0;
+        useHiZ = useHiZ && pixelView;
         // Only these three inspection palettes have a visibility-buffer counterpart.
         const auto mode = targets.inspect == DebugMode::Lit ? settings.debugMode : targets.inspect;
         const bool requested = settings.softwareRaster && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
@@ -5669,19 +7059,39 @@ namespace snan::viewer
             !m_frame.enableClipPlane && mode == DebugMode::Lit && m_sceneCommitted && m_instanceCount;
         m_streamedMaterialsActive = streamMatRequested && EnsureMaterialStreamCache() && m_materialStream->HasCatalog();
         m_gpuBvhActiveThisFrame = UsingGpuBvhCull() && settings.gpuBvhCull;
+        m_gpuBvhMinClustersActive = m_gpuBvhActiveThisFrame
+            ? std::max(m_config.gpuBvhMinClusters, settings.gpuBvhMinClusters) : 0u;
         const bool wantMasked = requested && settings.softwareRasterMasked && !m_unifiedVisBuffer;
         const bool maskedReady = wantMasked && EnsureSoftwareMaskedRaster();
         m_indexedCoverage = !m_unifiedVisBuffer && requested && !maskedReady && !m_config.visibilityOnly && m_config.indexedObjects &&
             mode == DebugMode::Lit && sparse;
-        m_softwareRaster = m_indexedCoverage || (requested && EnsureSoftwareRaster(settings.forceSm5Raster, maskedReady));
+        const bool wantWpoCutoff = (m_frame.treeWind.z > 0.0f && m_frame.treeSwayDisableDist > 1e-3f &&
+                                    m_sceneCommitted && m_instanceCount > 0u);
+        const bool wpoPackedUnavailable = wantWpoCutoff && !m_wpo.failed &&
+            ((m_wpo.swPackedProbed && !m_wpo.csSwPacked) ||
+             (maskedReady && m_wpo.swPackedMaskedProbed && !m_wpo.csSwPackedMasked));
+        const bool forceSm5Now = settings.forceSm5Raster || wpoPackedUnavailable;
+        m_softwareRaster = m_indexedCoverage || (requested && EnsureSoftwareRaster(forceSm5Now, maskedReady));
         m_softwareRasterMasked = m_softwareRaster && !m_indexedCoverage && maskedReady;
+        const bool needPackedWpo = m_softwareRaster && !m_indexedCoverage && m_packedRaster;
+        const bool needPackedMaskedWpo = needPackedWpo && m_softwareRasterMasked;
+        m_wpoCutoffActive = wantWpoCutoff &&
+            EnsureWpoCutoffShaders(m_softwareRaster, m_softwareRasterMasked, needPackedWpo, needPackedMaskedWpo, m_unifiedVisBuffer);
+        if (m_wpoCutoffActive && ((needPackedWpo && !m_wpo.csSwPacked) || (needPackedMaskedWpo && !m_wpo.csSwPackedMasked))) {
+            // First-frame packed NVAPI WPO probe failed: fall back cleanly to portable SM5 2-pass (later frames take forceSm5Now directly).
+            if (!EnsureSoftwareRaster(true, m_softwareRasterMasked)) {
+                m_softwareRaster = false;
+                m_softwareRasterMasked = false;
+                m_wpoCutoffActive = false;
+            }
+        }
         // With no history, initialize the first cull from this frame's
         // validated native depth and the cleared private DSV. prevViewProj
         // is the current matrix in this case. Private startup draws never
         // borrow scene depth because it still includes native distant LOD.
         const bool originals = targets.composite && targets.composite->fullGeometry && FullGeometryBatches();
         if (originals) useHiZ = false; // each batch contributes to the same untouched private depth
-        const bool sceneSeed = useHiZ && !m_prevHiZValid && targets.sceneDepth;
+        const bool sceneSeed = useHiZ && !Hiz().valid && targets.sceneDepth;
         auto cullSettings = settings;
         // The live palette has its own constant. Only unique corners require a
         // different index stream, and both use the lit foliage cut of Triangles.
@@ -5710,6 +7120,11 @@ namespace snan::viewer
         stamp(0);
 
         if (refreshSun) DrawDistantSun();
+        // Allocate main/reflection/prewarm/world-map pass epoch strictly AFTER DrawDistantSun finishes so
+        // passEpoch > sunEpoch (preventing unsigned age underflow in LRU eviction; docs/SNAN_V2_FORMAT.md §4.3).
+        if (m_stream.compressedVramPool) {
+            m_decodedCache.activePassEpoch = AllocateDecodedCacheEpoch();
+        }
         // Stays bound through land and grass.
         ID3D11ShaderResourceView* lightMap = m_frame.hasDistantSun ? m_distantSun.srv.Get() : nullptr;
         m_context->PSSetShaderResources(7, 1, &lightMap);
@@ -5761,17 +7176,35 @@ namespace snan::viewer
                 depth.rtvCount = 0;
                 depth.dsv = photo->opaqueDSV.Get();
                 for (const auto& batch : m_originalBatches) {
+                    if (m_stream.compressedVramPool) {
+                        m_decodedCache.activePassEpoch = AllocateDecodedCacheEpoch();
+                    }
                     RunCullPhase(1u, &batch);
                     DrawPhase(1u, settings, depth);
                     m_context->ClearUnorderedAccessViewUint(m_workState.uav.Get(), zeros);
                     m_context->ClearUnorderedAccessViewUint(m_indirectArgs.uav.Get(), zeros);
                 }
+                if (m_stream.compressedVramPool && m_decodedCache.surveyOverflowScratch) {
+                    constexpr UINT ovOff = kStatOverflowFlags * 4u;
+                    const D3D11_BOX ovBox{ ovOff, 0, 0, ovOff + 4u, 1, 1 };
+                    m_context->CopySubresourceRegion(m_decodedCache.surveyOverflowScratch.Get(), 0, 0, 0, 0,
+                                                     m_stats.buffer.Get(), 0, &ovBox);
+                }
                 clearStats();
+                if (m_stream.compressedVramPool && m_decodedCache.surveyOverflowScratch) {
+                    constexpr UINT ovOff = kStatOverflowFlags * 4u;
+                    const D3D11_BOX srcBox{ 0, 0, 0, 4u, 1, 1 };
+                    m_context->CopySubresourceRegion(m_stats.buffer.Get(), 0, ovOff, 0, 0,
+                                                     m_decodedCache.surveyOverflowScratch.Get(), 0, &srcBox);
+                }
             }
             // Only the indirect work queues are batch-local. Keep statistics,
             // color, normals and depth for the whole frame. Composite and do
             // the deferred water/fog work exactly once, as in the normal pass.
             for (const auto& batch : m_originalBatches) {
+                if (m_stream.compressedVramPool) {
+                    m_decodedCache.activePassEpoch = AllocateDecodedCacheEpoch();
+                }
                 if (batch.first) {
                     m_context->ClearUnorderedAccessViewUint(m_workState.uav.Get(), zeros);
                     m_context->ClearUnorderedAccessViewUint(m_indirectArgs.uav.Get(), zeros);
@@ -5826,7 +7259,7 @@ namespace snan::viewer
         }
         const auto terrainPhase = [&](bool rescue) {
             if (measureTerrain) m_virtualTerrain->BeginPhase(m_context.Get(), rescue);
-            const bool drawn = m_virtualTerrain->Draw(m_context.Get(), rescue, m_hizSrvAll.Get(), targets.rtvs,
+            const bool drawn = m_virtualTerrain->Draw(m_context.Get(), rescue, Hiz().srvAll.Get(), targets.rtvs,
                     targets.rtvCount, targets.dsv, targets.depthState, targets.viewport, m_frameCb.Get(),
                     m_frame, m_terrainBinding);
             if (measureTerrain) m_virtualTerrain->EndPhase(drawn);
@@ -5984,13 +7417,14 @@ namespace snan::viewer
                 const D3D11_BOX feedbackBox{ kStreamFeedbackBaseBytes, 0u, 0u, kStreamFeedbackBaseBytes + bytes, 1u, 1u };
                 m_context->CopySubresourceRegion(rb.staging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &feedbackBox);
                 rb.pending = true;
+                rb.eye = m_eye;
                 rb.frameIndex = m_frameIndex;
             }
         }
 
         if (updateHistory) {
-            m_prevViewProj = m_frame.viewProj;
-            m_prevHiZValid = useHiZ;
+            Hiz().viewProj = m_frame.viewProj;
+            Hiz().valid = useHiZ;
         }
         ++m_frameIndex;
         // A failed terrain submission must revoke ownership on the next traversal.
@@ -6009,8 +7443,9 @@ namespace snan::viewer
             }
         }
         if (settings.reverseZ != m_prevReverseZ) {
-            m_prevHiZValid = false;
+            ForgetHiZ();
         }
+        m_eye = 0;
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(settings.animationTimeSeconds);
         m_bvhRanLastFrame = false;
@@ -6118,7 +7553,9 @@ namespace snan::viewer
         m_nativeTiesActive = false;
         if (!p.isWaterReflection) {
             m_bvhRanLastFrame = false;
-            m_native.resolved = false;
+            m_native.eye = p.eyeIndex;
+            m_native.views[m_native.eye].resolved = false;
+            if (!m_native.eye) m_native.views[1].resolved = false;
             if (m_inspection.rtv && inspect == DebugMode::Lit) m_inspection = {};
         }
         if (!m_device || !m_external) {
@@ -6184,7 +7621,8 @@ namespace snan::viewer
         }
         UploadCellMaskIfDirty();
         UpdateAnimatedInstances(p.animationTimeSeconds);
-        if (!reflection) {
+        // Both eyes must pick their detail from the same resident geometry.
+        if (!reflection && p.eyeIndex == 0) {
             // Geometry streaming: never stalls (feedback ring polled with DO_NOT_WAIT, per-frame upload budget).
             BeginStreamingFrame();
             UpdatePrediction((prewarm || worldMap) ? nullptr : &p);
@@ -6200,11 +7638,16 @@ namespace snan::viewer
         } else {
             const std::uint32_t vw = std::clamp(scaled(static_cast<std::uint32_t>(p.viewport.Width)), 1u, m_width);
             const std::uint32_t vh = std::clamp(scaled(static_cast<std::uint32_t>(p.viewport.Height)), 1u, m_height);
-            if (vw != m_mainViewW || vh != m_mainViewH) {
-                m_prevHiZValid = false;   // the pyramid's logical footprint changed (dynamic resolution)
+            m_eye = p.eyeIndex;
+            // The second pyramid only exists in VR.
+            if (m_eye && p.enableHiZ && (Hiz().width < vw || Hiz().height < vh) && FAILED(CreateHiZ(Hiz(), vw, vh))) Hiz() = {};
+            if (vw != Hiz().viewW || vh != Hiz().viewH) {
+                Hiz().valid = false;   // the pyramid's logical footprint changed (dynamic resolution)
+                Hiz().viewW = vw;
+                Hiz().viewH = vh;
             }
-            m_mainViewW = m_viewW = vw;
-            m_mainViewH = m_viewH = vh;
+            m_viewW = vw;
+            m_viewH = vh;
         }
         RenderSettings settings;
         settings.reverseZ = !reflection;
@@ -6214,13 +7657,15 @@ namespace snan::viewer
         settings.unifiedVisBuffer = p.unifiedVisBuffer;
         settings.streamedMaterials = p.streamedMaterials;
         settings.gpuBvhCull = p.gpuBvhCull;
-        settings.enableHiZ = p.enableHiZ && !reflection && originAtZero;
+        settings.gpuBvhMinClusters = p.gpuBvhMinClusters;
+        settings.enableHiZ = p.enableHiZ && !reflection && Hiz().tex;
         settings.enableBackfaceCone = p.enableBackfaceCone;
         settings.errorThresholdPx = reflection ? std::max(6.0f, p.errorThresholdPx * 3.0f) : p.errorThresholdPx;
         settings.debugMode = p.debugMode;
         settings.isWorldMap = worldMap;
         settings.enableGrass = p.enableGrass && !reflection && !worldMap;
         settings.treeWind = worldMap ? XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f } : p.treeWind;
+        settings.treeSwayDisableDistance = worldMap ? 0.0f : p.treeSwayDisableDistance;
         settings.enableDistantFx = p.enableDistantFx && !worldMap;
 
         const float zNear = p.zNear;
@@ -6269,7 +7714,9 @@ namespace snan::viewer
         f.enableClipPlane = (reflection && p.hasClipPlane) ? 1u : 0u;
         f.clipPlane = p.clipPlane;
         f.windowGlow = { p.windowGlowColor.x, p.windowGlowColor.y, p.windowGlowColor.z, p.nativeShadowRange };
-        f.treeWind = p.treeWind;
+        f.treeWind = settings.treeWind;
+        f.treeSwayDisableDist = (worldMap || !std::isfinite(p.treeSwayDisableDistance) || p.treeSwayDisableDistance <= 0.0f)
+            ? 0.0f : p.treeSwayDisableDistance;
         f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.objectColorAdjust = { m_objectBrightness, m_objectSaturation, 0.f, 0.f };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_activeXorInstances.empty() && m_objectDissolve.empty() ? 0u :
@@ -6343,7 +7790,8 @@ namespace snan::viewer
             t.rtvs[t.rtvCount] = m_inspection.rtv.Get();
         }
         const bool grass = GrassActive(settings);
-        if (grass) {
+        // Astride a cell border, two eyes with a window each would reload it every frame.
+        if (grass && (!p.eyeIndex || !m_grass.windowValid)) {
             UpdateGrassWindow(p.cameraWorldPos);
         }
         t.composite = prewarm ? nullptr : &p;
@@ -6360,11 +7808,13 @@ namespace snan::viewer
         if (!ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass)))
             return false;
         if (t.material) {
-            m_native.frame = m_frame;
-            m_native.viewport = p.viewport;
-            m_native.viewW = m_viewW;
-            m_native.viewH = m_viewH;
-            m_native.grass = grass && !nativeGrass;
+            auto& drawn = m_native.views[m_native.eye];
+            drawn.frame = m_frame;
+            drawn.viewport = p.viewport;
+            drawn.width = m_viewW;
+            drawn.height = m_viewH;
+            drawn.grass = grass && !nativeGrass;
+            drawn.frontCCW = m_lastFrontCCW;
         }
         return true;
     }
@@ -6652,6 +8102,23 @@ namespace snan::viewer
 
     void D3D11NaniteRenderer::ShadeDistantColor(const ExternalRenderParams& p)
     {
+        const bool nearShadows = p.nativeNearShadows && p.nativeNearShadows->active &&
+                                 p.nativeNearShadows->primarySrv && p.nativeNearShadows->cascadeCount > 0u &&
+                                 m_psScreenShadeNear && m_nearShadowCb && m_samplerShadowCmp;
+        bool nearBound = false;
+        if (nearShadows) {
+            const float strength = ComputeNearShadowStrength(
+                p.screenShadow, p.enbShadingActive, p.sunDir, p.sunColor, p.skyAmbient, p.groundAmbient);
+            NativeNearShadowCB ncb{};
+            FillNativeNearShadowCB(*p.nativeNearShadows, strength, ncb);
+            D3D11_MAPPED_SUBRESOURCE nm{};
+            if (ncb.cascadeCount > 0u &&
+                SUCCEEDED(m_context->Map(m_nearShadowCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &nm))) {
+                std::memcpy(nm.pData, &ncb, sizeof(ncb));
+                m_context->Unmap(m_nearShadowCb.Get(), 0);
+                nearBound = true;
+            }
+        }
         ID3D11RenderTargetView* target = m_distantColorRtv.Get();
         const D3D11_VIEWPORT vp{0.f, 0.f, float(m_viewW), float(m_viewH), 0.f, 1.f};
         m_context->OMSetRenderTargets(1, &target, nullptr);
@@ -6662,8 +8129,19 @@ namespace snan::viewer
         m_context->IASetInputLayout(nullptr);
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
-        m_context->PSSetShader(m_psScreenShade.Get(), nullptr, 0);
+        m_context->PSSetShader(nearBound ? m_psScreenShadeNear.Get() : m_psScreenShade.Get(), nullptr, 0);
         m_context->PSSetConstantBuffers(0, 1, m_compositeCb.GetAddressOf());
+        if (nearBound) {
+            m_context->PSSetConstantBuffers(1, 1, m_nearShadowCb.GetAddressOf());
+            ID3D11ShaderResourceView* normalSrv = m_distantNormalSrv.Get();
+            m_context->PSSetShaderResources(1, 1, &normalSrv);
+            const auto& ns = *p.nativeNearShadows;
+            ID3D11ShaderResourceView* shadowSrvs[2]{};
+            shadowSrvs[ns.isTextureArray ? 1u : 0u] = ns.primarySrv;
+            m_context->PSSetShaderResources(8, 2, shadowSrvs);
+            ID3D11SamplerState* cmp = m_samplerShadowCmp.Get();
+            m_context->PSSetSamplers(1, 1, &cmp);
+        }
         ID3D11ShaderResourceView* inputs[3] = {m_depthSrv.Get(), nullptr, p.skyrimDepthSRV};
         m_context->PSSetShaderResources(2, 3, inputs);
         m_context->PSSetShaderResources(7, 1, m_distantSun.srv.GetAddressOf());
@@ -6671,6 +8149,16 @@ namespace snan::viewer
         ID3D11ShaderResourceView* empty[3]{};
         m_context->PSSetShaderResources(2, 3, empty);
         m_context->PSSetShaderResources(7, 1, empty);
+        if (nearBound) {
+            ID3D11Buffer* noCb = nullptr;
+            ID3D11ShaderResourceView* noNormal = nullptr;
+            ID3D11ShaderResourceView* noShadows[2]{};
+            ID3D11SamplerState* noCmp = nullptr;
+            m_context->PSSetConstantBuffers(1, 1, &noCb);
+            m_context->PSSetShaderResources(1, 1, &noNormal);
+            m_context->PSSetShaderResources(8, 2, noShadows);
+            m_context->PSSetSamplers(1, 1, &noCmp);
+        }
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
@@ -6740,7 +8228,12 @@ namespace snan::viewer
         c.maxDepth = reversed ? 1.f : 1.f - kSkyDepthMargin;
         c.minDepth = reversed ? kSkyDepthMargin : 0.f;
         double sceneA{}, sceneB{}, privateA{}, privateB{};
-        const bool shade = (p.screenShadow > 0.f || p.screenOcclusion > 0.f) && !p.isWaterReflection && !p.isWorldMap && !m_native.overlays &&
+        const bool wantNearShade = p.nativeNearShadows && p.nativeNearShadows->active &&
+                                   p.nativeNearShadows->primarySrv && p.nativeNearShadows->cascadeCount > 0u &&
+                                   ComputeNearShadowStrength(p.screenShadow, p.enbShadingActive, p.sunDir, p.sunColor,
+                                                             p.skyAmbient, p.groundAmbient) > 0.f &&
+                                   m_psScreenShadeNear && m_nearShadowCb && m_samplerShadowCmp;
+        const bool shade = (p.screenShadow > 0.f || p.screenOcclusion > 0.f || wantNearShade) && !p.isWaterReflection && !p.isWorldMap && !m_native.overlays &&
                            m_psScreenShade && m_bsMultiply && c.sourceScale[0] == 1.f && c.sourceScale[1] == 1.f &&
                            p.viewport.TopLeftX == 0.f && p.viewport.TopLeftY == 0.f &&
                            p.viewport.Width == float(m_viewW) && p.viewport.Height == float(m_viewH) &&
@@ -7244,10 +8737,12 @@ namespace snan::viewer
         const auto buffers = [&](std::uint64_t& bytes, std::initializer_list<const GpuBuffer*> list) {
             for (const auto* b : list) resource(bytes, b->buffer.Get());
         };
-        buffers(use.geometry, { &m_vertices, &m_triangles });
+        buffers(use.geometry, { &m_vertices, &m_triangles,
+                                &m_decodedCache.compressedVramWords, &m_decodedCache.compressedClusterMeta,
+                                &m_decodedCache.compressedCanopies });
         buffers(use.scene, { &m_clusters, &m_groups, &m_assets, &m_levels, &m_sortedGroups, &m_instances, &m_instanceBounds,
-                             &m_materials, &m_cellMask, &m_residency, &m_streamUploadCmds, &m_streamUploadData,
-                             &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta, &m_bvhStats });
+                             &m_materials, &m_cellMask, &m_residency, &m_streamUploadCmds, &m_streamBitstreamCmds, &m_streamUploadData,
+                             &m_bvhNodes, &m_bvhRoots, &m_assetBvhMeta, &m_bvhIndirectArgs, &m_bvhStats });
         for (auto* v : { m_diffuseAtlasSrv.Get(), m_overflowAtlasSrv.Get() }) view(use.diffuse, v);
         if (m_materialStream) use.diffuse += m_materialStream->BankAllocatedBytes();
         for (auto* v : { m_normalAtlasSrv.Get(), m_normalOverflowSrv.Get() }) view(use.normals, v);
@@ -7257,10 +8752,16 @@ namespace snan::viewer
         resource(use.grass, m_grassIndexBuffer.Get());
         view(use.grass, m_grass.lodTexture.Get());
         buffers(use.work, { &m_workState, &m_stats, &m_candidates, &m_clusterScratch, &m_phase2Instances, &m_indirectArgs,
-                            &m_visibleTris, &m_swSurvivors });
+                            &m_visibleTris, &m_swSurvivors,
+                            &m_decodedCache.clusterCacheSlot, &m_decodedCache.clusterTouchStamp,
+                            &m_decodedCache.slotOwner, &m_decodedCache.slotLastUsedEpoch,
+                            &m_decodedCache.missList, &m_decodedCache.victimSlots,
+                            &m_decodedCache.decodeCmds, &m_decodedCache.cacheState,
+                            &m_decodedCache.indirectArgs });
+        resource(use.work, m_decodedCache.surveyOverflowScratch.Get());
 
         for (ID3D11Resource* r : std::initializer_list<ID3D11Resource*>{ m_colorTex.Get(), m_distantColorTex.Get(), m_distantNormalTex.Get(),
-                                                                         m_depthTex.Get(), m_hizTex.Get(), m_beforeFog.Get(), m_unifiedVisIdTex.Get() })
+                                                                         m_depthTex.Get(), m_hiz[0].tex.Get(), m_hiz[1].tex.Get(), m_beforeFog.Get(), m_unifiedVisIdTex.Get() })
             resource(use.targets, r);
         buffers(use.targets, { &m_visDepth, &m_visPayload, &m_visPacked, &m_visTileLists, &m_visTileCounts, &m_visTileDrawArgs });
         for (auto* v : { m_inspection.srv.Get(), m_ownedSrv.Get(), m_fogBackdropSrv.Get(), m_packedMaskSrv.Get(), m_cellHistory.srv.Get() })
@@ -7514,6 +9015,12 @@ namespace snan::viewer
 
     GpuPassTimings D3D11NaniteRenderer::ReadbackLastFrameTimings()
     {
+        if (m_stream.bitstream) {
+            ResolveBitstreamTimings(true);
+        }
+        if (m_stream.compressedVramPool) {
+            ResolveDecodedCacheReadbacks(true);
+        }
         if (m_frameIndex == 0 || m_querySlots[m_lastSlot].retired) {
             return {};
         }
@@ -7617,6 +9124,9 @@ namespace snan::viewer
         if (m_context && m_stream.mappedCmds) {
             m_context->Unmap(m_streamUploadCmds.buffer.Get(), 0);
         }
+        if (m_context && m_stream.mappedBitstreamCmds) {
+            m_context->Unmap(m_streamBitstreamCmds.buffer.Get(), 0);
+        }
         if (m_diskLoader && m_config.nonblockingReadback)
             DiskPageLoader::Retire(std::move(m_diskLoader));
         else
@@ -7627,16 +9137,882 @@ namespace snan::viewer
         m_stream.poolBytesSetting = pool;
         m_stream.budgetBytesSetting = budget;
         m_streamUploadCmds = GpuBuffer{};
+        m_streamBitstreamCmds = GpuBuffer{};
         m_streamUploadData = GpuBuffer{};
+        m_bitstreamTiming = {};
+        m_bitstreamTimingCursor = 0;
+        m_bitstreamTimingLastFrame = 0;
+        ResetDecodedCacheSceneResources();
         m_streamStats = GeometryStreamingStats{};
+    }
+
+    void D3D11NaniteRenderer::ResetDecodedCacheSceneResources()
+    {
+        m_decodedCache.compressedVramWords = {};
+        m_decodedCache.compressedClusterMeta = {};
+        m_decodedCache.compressedCanopies = {};
+        m_decodedCache.clusterCacheSlot = {};
+        m_decodedCache.clusterTouchStamp = {};
+        m_decodedCache.slotOwner = {};
+        m_decodedCache.slotLastUsedEpoch = {};
+        m_decodedCache.missList = {};
+        m_decodedCache.victimSlots = {};
+        m_decodedCache.decodeCmds = {};
+        m_decodedCache.cacheState = {};
+        m_decodedCache.indirectArgs = {};
+        m_decodedCache.surveyOverflowScratch.Reset();
+        m_decodedCache.totalClusters = 0u;
+        m_decodedCache.slotVertices = 0u;
+        m_decodedCache.slotTriangles = 0u;
+        m_decodedCache.totalSlots = 0u;
+        m_decodedCache.usableSlots = 0u;
+        m_decodedCache.maxMisses = 0u;
+        m_decodedCache.totalPoolVertices = 0u;
+        m_decodedCache.totalPoolTriangles = 0u;
+        m_decodedCache.epoch = 0u;
+        m_decodedCache.activePassEpoch = 0u;
+        m_decodedCache.clockOffset = 0u;
+        m_decodedCache.tier1PinnedWords = 0u;
+        m_decodedCache.tier1PoolWords = 0u;
+        m_decodedCache.tier1TotalWords = 0u;
+        m_decodedCache.decodedCacheBytes = 0ull;
+        m_decodedCache.readbackRing = {};
+        m_decodedCache.readbackCursor = 0u;
+        m_decodedCache.lastTimingFrame = 0u;
+    }
+
+    std::uint32_t D3D11NaniteRenderer::AllocateDecodedCacheEpoch()
+    {
+        if (m_decodedCache.epoch == 0xFFFFFFFFu) {
+            if (m_context) {
+                const UINT zeros[4] = { 0u, 0u, 0u, 0u };
+                if (m_decodedCache.clusterTouchStamp.uav) {
+                    m_context->ClearUnorderedAccessViewUint(m_decodedCache.clusterTouchStamp.uav.Get(), zeros);
+                }
+                if (m_decodedCache.slotLastUsedEpoch.uav) {
+                    m_context->ClearUnorderedAccessViewUint(m_decodedCache.slotLastUsedEpoch.uav.Get(), zeros);
+                }
+            }
+            m_decodedCache.epoch = 1u;
+            return 1u;
+        }
+        return ++m_decodedCache.epoch;
+    }
+
+    void D3D11NaniteRenderer::UpdateDecodedCacheCB(const DecodedCacheConstants& c)
+    {
+        if (!m_context || !m_decodedCache.cb) return;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(m_context->Map(m_decodedCache.cb.Get(), 0u, D3D11_MAP_WRITE_DISCARD, 0u, &mapped))) {
+            std::memcpy(mapped.pData, &c, sizeof(c));
+            m_context->Unmap(m_decodedCache.cb.Get(), 0u);
+        }
+    }
+
+    void D3D11NaniteRenderer::ResolveDecodedCacheReadbacks(bool blocking)
+    {
+        if (!m_context || !m_stream.compressedVramPool) return;
+        const std::size_t n = m_decodedCache.readbackRing.size();
+        for (std::size_t k = 0; k < n; ++k) {
+            auto& slot = m_decodedCache.readbackRing[(m_decodedCache.readbackCursor + k) % n];
+            if (!slot.pending) continue;
+
+            if (slot.hasTimestamps && slot.disjoint && slot.start && slot.end) {
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+                HRESULT hr = S_FALSE;
+                do {
+                    hr = m_context->GetData(slot.disjoint.Get(), &dj, sizeof(dj), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                } while (blocking && hr == S_FALSE);
+                if (hr != S_OK) continue;
+                std::uint64_t t0 = 0, t1 = 0;
+                HRESULT hr0 = S_FALSE, hr1 = S_FALSE;
+                do {
+                    hr0 = m_context->GetData(slot.start.Get(), &t0, sizeof(t0), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                } while (blocking && hr0 == S_FALSE);
+                if (hr0 != S_OK) continue;
+                do {
+                    hr1 = m_context->GetData(slot.end.Get(), &t1, sizeof(t1), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                } while (blocking && hr1 == S_FALSE);
+                if (hr1 != S_OK) continue;
+
+                if (!slot.retired && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
+                    const double ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
+                    if (slot.frameIndex > m_decodedCache.lastTimingFrame) {
+                        m_decodedCache.lastTimingFrame = slot.frameIndex;
+                        m_streamStats.decodedCacheDecodeGpuMsLastFrame = ms;
+                    } else if (slot.frameIndex == m_decodedCache.lastTimingFrame) {
+                        m_streamStats.decodedCacheDecodeGpuMsLastFrame += ms;
+                    }
+                    m_streamStats.decodedCacheDecodeGpuMsPeak = std::max(
+                        m_streamStats.decodedCacheDecodeGpuMsPeak, m_streamStats.decodedCacheDecodeGpuMsLastFrame);
+                }
+            }
+
+            if (slot.stateStaging) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                const HRESULT hr = m_context->Map(slot.stateStaging.Get(), 0u, D3D11_MAP_READ,
+                                                  blocking ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
+                if (SUCCEEDED(hr)) {
+                    if (!slot.retired) {
+                        const auto* words = static_cast<const std::uint32_t*>(mapped.pData);
+                        // CacheState words [5..9]: cumulative Hits, Misses, Evictions, Overflows, SlotsUsed.
+                        m_streamStats.decodedCacheHits = words[5];
+                        m_streamStats.decodedCacheMisses = words[6];
+                        m_streamStats.decodedCacheEvictions = words[7];
+                        m_streamStats.decodedCacheOverflows = words[8];
+                        m_streamStats.decodedCacheSlotsUsed = words[9];
+                    }
+                    m_context->Unmap(slot.stateStaging.Get(), 0u);
+                }
+            }
+            slot.pending = false;
+            slot.retired = false;
+        }
+    }
+
+    void D3D11NaniteRenderer::FlushDecodedCacheStatsForTests()
+    {
+        if (!m_context || !m_stream.compressedVramPool || !m_decodedCache.cacheState.buffer) return;
+        ResolveDecodedCacheReadbacks(true);
+        if (m_decodedCache.readbackRing[0].stateStaging) {
+            m_context->CopyResource(m_decodedCache.readbackRing[0].stateStaging.Get(),
+                                    m_decodedCache.cacheState.buffer.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(m_context->Map(m_decodedCache.readbackRing[0].stateStaging.Get(), 0u,
+                                         D3D11_MAP_READ, 0u, &mapped))) {
+                const auto* words = static_cast<const std::uint32_t*>(mapped.pData);
+                m_streamStats.decodedCacheHits = words[5];
+                m_streamStats.decodedCacheMisses = words[6];
+                m_streamStats.decodedCacheEvictions = words[7];
+                m_streamStats.decodedCacheOverflows = words[8];
+                m_streamStats.decodedCacheSlotsUsed = words[9];
+                m_context->Unmap(m_decodedCache.readbackRing[0].stateStaging.Get(), 0u);
+            }
+        }
+        RefreshStreamingStats();
+    }
+
+    void D3D11NaniteRenderer::EnsureActiveClustersDecoded(bool isSun, bool isSunDag, std::uint32_t phase, bool includeSwSurvivors)
+    {
+        auto& dc = m_decodedCache;
+        if (!m_context || !m_stream.compressedVramPool || !m_csBitstreamDecode || !dc.ShadersReady() ||
+            !dc.compressedVramWords.srv || dc.totalClusters == 0u || dc.usableSlots == 0u) {
+            return;
+        }
+        if (dc.activePassEpoch == 0u) {
+            dc.activePassEpoch = AllocateDecodedCacheEpoch();
+        }
+        ResolveDecodedCacheReadbacks(false);
+
+        DecodedCacheTimingSlot* ts = nullptr;
+        for (std::size_t k = 0; k < dc.readbackRing.size(); ++k) {
+            auto& cand = dc.readbackRing[(dc.readbackCursor + k) % dc.readbackRing.size()];
+            if (!cand.pending && cand.stateStaging) {
+                ts = &cand;
+                dc.readbackCursor = static_cast<std::uint32_t>((dc.readbackCursor + k + 1u) % dc.readbackRing.size());
+                break;
+            }
+        }
+        const bool recordTs = ts && m_config.enableTimestamps && ts->disjoint && ts->start && ts->end;
+        if (recordTs) {
+            m_context->Begin(ts->disjoint.Get());
+            m_context->End(ts->start.Get());
+        }
+
+        dc.clockOffset = (dc.clockOffset + 997u) % dc.usableSlots;
+
+        DecodedCacheConstants c{};
+        c.currentEpoch = dc.activePassEpoch;
+        c.totalClusters = dc.totalClusters;
+        c.usableSlots = dc.usableSlots;
+        c.maxMisses = dc.maxMisses;
+        c.slotVertices = dc.slotVertices;
+        c.slotTriangles = dc.slotTriangles;
+        c.totalPoolVertices = dc.totalPoolVertices;
+        c.totalPoolTriangles = dc.totalPoolTriangles;
+        c.clockOffset = dc.clockOffset;
+        c.passFlags = (isSun ? 1u : 0u) | (isSunDag ? 2u : 0u);
+        UpdateDecodedCacheCB(c);
+
+        ID3D11Buffer* dcCb = dc.cb.Get();
+        m_context->CSSetConstantBuffers(4, 1, &dcCb);
+
+        ID3D11ShaderResourceView* nullSrvs[8] = {};
+        ID3D11UnorderedAccessView* nullUavs[8] = {};
+
+        // Step 1: Reset per-pass transient counters in CacheState.
+        ID3D11UnorderedAccessView* resetUav = dc.cacheState.uav.Get();
+        m_context->CSSetUnorderedAccessViews(0, 1, &resetUav, nullptr);
+        m_context->CSSetShader(dc.csResetPass.Get(), nullptr, 0);
+        m_context->Dispatch(1, 1, 1);
+        m_context->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+
+        // Step 2: Collect unique active clusters from each survivor source.
+        auto collectSource = [&](ID3D11UnorderedAccessView* countUav, std::uint32_t countByteOffset,
+                                 std::uint32_t countCap, ID3D11ShaderResourceView* survivorsSrv, bool isU4) {
+            if (!countUav || !survivorsSrv || countCap == 0u) return;
+            c.countByteOffset = countByteOffset;
+            c.countCap = countCap;
+            UpdateDecodedCacheCB(c);
+
+            ID3D11UnorderedAccessView* buildUavs[3] = {
+                dc.cacheState.uav.Get(), countUav, dc.indirectArgs.uav.Get()
+            };
+            m_context->CSSetUnorderedAccessViews(0, 3, buildUavs, nullptr);
+            m_context->CSSetShader(dc.csBuildCollectArgs.Get(), nullptr, 0);
+            m_context->Dispatch(1, 1, 1);
+            m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+
+            ID3D11ShaderResourceView* colSrvs[2] = { survivorsSrv, dc.clusterCacheSlot.srv.Get() };
+            ID3D11UnorderedAccessView* colUavs[6] = {
+                dc.clusterTouchStamp.uav.Get(), dc.slotLastUsedEpoch.uav.Get(),
+                dc.missList.uav.Get(), dc.cacheState.uav.Get(),
+                m_clusters.uav.Get(), m_stats.uav.Get()
+            };
+            m_context->CSSetShaderResources(0, 2, colSrvs);
+            m_context->CSSetUnorderedAccessViews(0, 6, colUavs, nullptr);
+            m_context->CSSetShader(isU4 ? dc.csCollectU4.Get() : dc.csCollectU2.Get(), nullptr, 0);
+            m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 0u);
+            m_context->CSSetShaderResources(0, 2, nullSrvs);
+            m_context->CSSetUnorderedAccessViews(0, 6, nullUavs, nullptr);
+        };
+
+        if (isSun) {
+            if (isSunDag) {
+                // SunSurvivors in m_candidates (uint2), count in WorkState[4] (SDAG_WS_TOTAL_SURVIVORS).
+                collectSource(m_workState.uav.Get(), 4u, m_config.candidateCapacity * 2u, m_candidates.srv.Get(), false);
+            } else {
+                // Legacy SunChunks in m_candidates (uint2), clamped post-CSSunArgs count in SunArgs[4].
+                const std::uint32_t chunkLimit = std::min(m_config.candidateCapacity * 2u, 524288u);
+                collectSource(m_indirectArgs.uav.Get(), 4u, chunkLimit, m_candidates.srv.Get(), false);
+            }
+        } else {
+            const std::uint32_t survOffset = (phase == 2u) ? 20u : 16u;
+            collectSource(m_workState.uav.Get(), survOffset, m_config.survivorCapacity, m_clusterScratch.srv.Get(), true);
+            if (includeSwSurvivors && m_swSurvivors.srv) {
+                collectSource(m_workState.uav.Get(), 32u, m_config.survivorCapacity * 2u, m_swSurvivors.srv.Get(), false);
+            }
+        }
+
+        // Step 3: Build indirect args for Scan / Prefix / Assign (0 groups on 0 misses).
+        ID3D11UnorderedAccessView* scanArgsUavs[2] = { dc.cacheState.uav.Get(), dc.indirectArgs.uav.Get() };
+        m_context->CSSetUnorderedAccessViews(0, 2, scanArgsUavs, nullptr);
+        m_context->CSSetShader(dc.csBuildScanArgs.Get(), nullptr, 0);
+        m_context->Dispatch(1, 1, 1);
+        m_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+
+        // Step 4: 6-bucket age-ordered LRU victim scan (Count -> Prefix -> Gather).
+        ID3D11ShaderResourceView* evictSrvs[2] = { dc.slotOwner.srv.Get(), dc.slotLastUsedEpoch.srv.Get() };
+        ID3D11UnorderedAccessView* countUav = dc.cacheState.uav.Get();
+        m_context->CSSetShaderResources(0, 2, evictSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 1, &countUav, nullptr);
+        m_context->CSSetShader(dc.csCountVictims.Get(), nullptr, 0);
+        m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 12u);
+
+        m_context->CSSetShader(dc.csPrefixVictims.Get(), nullptr, 0);
+        m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 24u);
+
+        ID3D11UnorderedAccessView* gatherUavs[2] = { dc.cacheState.uav.Get(), dc.victimSlots.uav.Get() };
+        m_context->CSSetUnorderedAccessViews(0, 2, gatherUavs, nullptr);
+        m_context->CSSetShader(dc.csGatherVictims.Get(), nullptr, 0);
+        m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 12u);
+        m_context->CSSetShaderResources(0, 2, nullSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+
+        // Step 5: Assign victim slots to missed clusters & emit 64 B BitstreamDecodeCmds.
+        ID3D11ShaderResourceView* assignSrvs[4] = {
+            dc.missList.srv.Get(), dc.victimSlots.srv.Get(),
+            dc.compressedClusterMeta.srv.Get(), dc.compressedCanopies.srv.Get()
+        };
+        ID3D11UnorderedAccessView* assignUavs[7] = {
+            dc.clusterCacheSlot.uav.Get(), dc.slotOwner.uav.Get(), dc.slotLastUsedEpoch.uav.Get(),
+            m_clusters.uav.Get(), dc.decodeCmds.uav.Get(), dc.cacheState.uav.Get(), m_stats.uav.Get()
+        };
+        m_context->CSSetShaderResources(0, 4, assignSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 7, assignUavs, nullptr);
+        m_context->CSSetShader(dc.csAssign.Get(), nullptr, 0);
+        m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 36u);
+        m_context->CSSetShaderResources(0, 4, nullSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 7, nullUavs, nullptr);
+
+        // Step 6: Build exact 1D DecodeIndirectArgs (+ fail-closed sun overflow zeroing).
+        ID3D11UnorderedAccessView* decArgsUavs[3] = {
+            dc.cacheState.uav.Get(), dc.indirectArgs.uav.Get(), m_indirectArgs.uav.Get()
+        };
+        m_context->CSSetUnorderedAccessViews(0, 3, decArgsUavs, nullptr);
+        m_context->CSSetShader(dc.csBuildDecodeArgs.Get(), nullptr, 0);
+        m_context->Dispatch(1, 1, 1);
+        m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+
+        // Step 7: Decode cache misses into Tier-2 active-cut decoded cache via NaniteBitstreamDecodeCS.
+        SetDispatchConstants(0u, { dc.maxMisses });
+        ID3D11Buffer* decCbs[2] = { m_frameCb.Get(), m_dispatchCb.Get() };
+        m_context->CSSetConstantBuffers(0, 2, decCbs);
+        ID3D11ShaderResourceView* decSrvs[2] = { dc.decodeCmds.srv.Get(), dc.compressedVramWords.srv.Get() };
+        ID3D11UnorderedAccessView* decUavs[3] = { m_vertices.uav.Get(), m_triangles.uav.Get(), m_clusters.uav.Get() };
+        m_context->CSSetShaderResources(0, 2, decSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 3, decUavs, nullptr);
+        m_context->CSSetShader(m_csBitstreamDecode.Get(), nullptr, 0);
+        m_context->DispatchIndirect(dc.indirectArgs.buffer.Get(), 48u);
+
+        m_context->CSSetShaderResources(0, 2, nullSrvs);
+        m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+        m_context->CSSetShader(nullptr, nullptr, 0);
+        ID3D11Buffer* nullCb = nullptr;
+        m_context->CSSetConstantBuffers(4, 1, &nullCb);
+
+        if (ts) {
+            if (recordTs) {
+                m_context->End(ts->end.Get());
+                m_context->End(ts->disjoint.Get());
+            }
+            m_context->CopyResource(ts->stateStaging.Get(), dc.cacheState.buffer.Get());
+            ts->pending = true;
+            ts->retired = false;
+            ts->hasTimestamps = recordTs;
+            ts->frameIndex = m_frameIndex;
+        }
+        m_dispatchesLastFrame += 10u;
+    }
+
+    bool D3D11NaniteRenderer::BuildCompressedVramResources(bool streamingMode,
+        std::vector<SnanGpuVertex>& vertices, std::vector<std::uint32_t>& triangles,
+        std::vector<SnanGpuCluster>& clusters, const std::vector<SnanGpuGroup>& groups,
+        const std::vector<NaniteAssetGpu>& assets, std::vector<SnanDiskSource> assetDisk,
+        std::vector<TreeCanopy> canopies, std::vector<PreEncodedBitstreamAsset> preBitstream,
+        std::string* outError, bool* outAllocFailed)
+    {
+        if (outAllocFailed) *outAllocFailed = false;
+        StreamingState& st = m_stream;
+        auto& dc = m_decodedCache;
+
+        const auto groupCount = static_cast<std::uint32_t>(groups.size());
+        const auto clusterCount = static_cast<std::uint32_t>(clusters.size());
+        const auto assetCount = static_cast<std::uint32_t>(assets.size());
+        if (assetCount >= (1u << 20u)) {
+            m_compressedVramFallbackReason = "asset count exceeds 20-bit CompressedClusterMeta limit";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+
+        assetDisk.resize(assetCount);
+        canopies.resize(assetCount);
+        preBitstream.resize(assetCount);
+        st.assetDisk = std::move(assetDisk);
+        st.canopies = std::move(canopies);
+        st.compressedVramPool = true;
+        st.bitstream = true;
+        st.compact = false;
+
+        std::uint32_t diskAssets = 0u;
+        for (const auto& d : st.assetDisk) diskAssets += d.Valid() ? 1u : 0u;
+        st.anyDisk = streamingMode && diskAssets > 0u;
+        st.allDisk = streamingMode && !assets.empty() && diskAssets == assets.size();
+
+        st.groups.assign(groupCount, StreamGroup{});
+        st.clusters.assign(clusterCount, StreamCluster{});
+        st.assetBitstream.assign(assetCount, 1u);
+        st.assetPosExp.assign(assetCount, 0);
+        st.assetGroupOffset.assign(assetCount, 0u);
+        st.clusterLod.assign(clusterCount, 0u);
+        st.bitstreamClusterOffset.assign(clusterCount, 0xFFFFFFFFu);
+        st.bitstreamClusterWords.assign(clusterCount, 0u);
+        for (std::uint32_t c = 0u; c < clusterCount; ++c) {
+            st.clusterLod[c] = UnpackClusterLodLevel(clusters[c].packedMeta);
+        }
+        for (std::uint32_t a = 0u; a < assetCount; ++a) {
+            st.assetGroupOffset[a] = assets[a].groupOffset;
+            st.assetPosExp[a] = st.assetDisk[a].isSnanV2 ? st.assetDisk[a].snanV2PosExp : preBitstream[a].posExp;
+        }
+
+        // Build parent DAG edges (identical to BuildStreamingState).
+        std::vector<std::uint64_t> pairs;
+        pairs.reserve(clusterCount);
+        for (std::uint32_t c = 0u; c < clusterCount; ++c) {
+            const SnanGpuCluster& cl = clusters[c];
+            if (cl.refinedGroup >= 0 && static_cast<std::uint32_t>(cl.refinedGroup) < groupCount && cl.parentGroup < groupCount) {
+                pairs.push_back((static_cast<std::uint64_t>(cl.refinedGroup) << 32u) | cl.parentGroup);
+            }
+        }
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        st.edges.resize(pairs.size());
+        for (std::size_t i = 0; i < pairs.size(); ++i) {
+            const auto child = static_cast<std::uint32_t>(pairs[i] >> 32u);
+            StreamGroup& g = st.groups[child];
+            if (g.parentCount == 0u) g.parentOffset = static_cast<std::uint32_t>(i);
+            ++g.parentCount;
+            st.edges[i] = static_cast<std::uint32_t>(pairs[i] & 0xFFFFFFFFull);
+        }
+        for (std::uint32_t a = 0u; a < assetCount; ++a) {
+            const std::uint32_t end = std::min(assets[a].groupOffset + assets[a].groupCount, groupCount);
+            for (std::uint32_t g = assets[a].groupOffset; g < end; ++g) {
+                st.groups[g].asset = a;
+            }
+        }
+
+        // Gather per-cluster dimensions, pinned SNBC words, and non-pinned in-memory SNBC words.
+        std::uint32_t maxV = 1u, maxT = 1u, maxGroupClusters = 0u;
+        std::uint64_t streamableClusters = 0ull;
+        std::uint32_t maxNonPinnedBlocks = 0u;
+        bool anyUnknownDiskSizes = false;
+
+        std::vector<std::uint32_t> pinnedWords;
+        std::vector<std::array<std::uint32_t, 2>> metaInit(std::max<std::size_t>(clusterCount, 1u), { 0xFFFFFFFFu, 0u });
+        std::vector<std::uint32_t> knownNonPinnedBlocks;
+
+        for (std::uint32_t gi = 0u; gi < groupCount; ++gi) {
+            StreamGroup& g = st.groups[gi];
+            const SnanGpuGroup& src = groups[gi];
+            g.clusterOffset = std::min(src.clusterOffset, clusterCount);
+            g.clusterCount = std::min(src.clusterCount, clusterCount - g.clusterOffset);
+            g.depth = src.depth & ~(DistantSun::keptGroup | DistantSun::leafGroup);
+            g.pinned = !streamingMode || g.parentCount == 0u || ((src.depth & DistantSun::keptGroup) != 0u);
+            const SnanDiskSource& disk = st.assetDisk[g.asset];
+            g.disk = !g.pinned && disk.Valid();
+            const std::uint32_t cBase = assets[g.asset].clusterOffset;
+
+            std::uint64_t rawBytes = 0ull;
+            for (std::uint32_t c = g.clusterOffset; c < g.clusterOffset + g.clusterCount; ++c) {
+                const SnanGpuCluster& cl = clusters[c];
+                StreamCluster& sc = st.clusters[c];
+                sc.srcVertex = cl.vertexOffset;
+                sc.srcTriangle = cl.triangleOffset;
+                sc.packedCounts = cl.packedCounts;
+                const std::uint32_t vc = UnpackClusterVertexCount(cl.packedCounts);
+                const std::uint32_t tc = UnpackClusterTriangleCount(cl.packedCounts);
+                maxV = std::max(maxV, vc);
+                maxT = std::max(maxT, tc);
+                rawBytes += static_cast<std::uint64_t>(vc) * sizeof(SnanGpuVertex) + static_cast<std::uint64_t>(tc) * 4ull;
+
+                const std::uint32_t lc = c - cBase;
+                if (g.pinned) {
+                    std::span<const std::uint32_t> rec;
+                    if (disk.isSnanV2) {
+                        if (lc >= disk.snbcClusterSpans.size()) {
+                            SetError(outError, "CompressedVramPool: .snan v2 pinned cluster span out of bounds.");
+                            return false;
+                        }
+                        const auto& cs = disk.snbcClusterSpans[lc];
+                        if (cs.wordCount < kBitstreamFixedClusterHeaderWords || cs.wordCount > 4095u ||
+                            static_cast<std::uint64_t>(cs.wordOffset) + cs.wordCount > disk.snbcPinnedWords.size()) {
+                            SetError(outError, "CompressedVramPool: .snan v2 pinned word span out of bounds.");
+                            return false;
+                        }
+                        rec = std::span<const std::uint32_t>(disk.snbcPinnedWords).subspan(cs.wordOffset, cs.wordCount);
+                    } else {
+                        const auto& pe = preBitstream[g.asset];
+                        if (!pe.enabled || lc >= pe.clusterOffset.size() || pe.clusterOffset[lc] == 0xFFFFFFFFu) {
+                            SetError(outError, "CompressedVramPool: missing pre-encoded SNBC record for pinned cluster.");
+                            return false;
+                        }
+                        const std::uint32_t off = pe.clusterOffset[lc];
+                        const std::uint32_t wc = pe.clusterWords[lc];
+                        if (wc < kBitstreamFixedClusterHeaderWords || wc > 4095u ||
+                            static_cast<std::uint64_t>(off) + wc > pe.words.size()) {
+                            SetError(outError, "CompressedVramPool: pre-encoded pinned SNBC word span out of bounds.");
+                            return false;
+                        }
+                        rec = std::span<const std::uint32_t>(pe.words).subspan(off, wc);
+                    }
+                    const auto dstOff = static_cast<std::uint32_t>(pinnedWords.size());
+                    const auto wc = static_cast<std::uint32_t>(rec.size());
+                    if (pinnedWords.size() + wc > 0x3FFFFFFFull) {
+                        SetError(outError, "CompressedVramPool: Tier-1 pinned compressed buffer exceeds 4 GiB.");
+                        return false;
+                    }
+                    pinnedWords.insert(pinnedWords.end(), rec.begin(), rec.end());
+                    metaInit[c] = { dstOff, (wc & 0xFFFu) | (g.asset << 12u) };
+                } else {
+                    if (g.disk) {
+                        if (disk.isSnanV2) {
+                            if (lc >= disk.snbcClusterSpans.size()) {
+                                SetError(outError, "CompressedVramPool: .snan v2 non-pinned cluster span out of bounds.");
+                                return false;
+                            }
+                            const std::uint32_t wc = disk.snbcClusterSpans[lc].wordCount;
+                            if (wc < kBitstreamFixedClusterHeaderWords || wc > 4095u) {
+                                SetError(outError, "CompressedVramPool: .snan v2 non-pinned word count out of bounds.");
+                                return false;
+                            }
+                            const std::uint32_t blks = (wc + kTier1BlockWords - 1u) / kTier1BlockWords;
+                            maxNonPinnedBlocks = std::max(maxNonPinnedBlocks, blks);
+                            knownNonPinnedBlocks.push_back(blks);
+                        } else {
+                            if (static_cast<std::uint64_t>(sc.srcVertex) + vc > disk.fileVertexCount ||
+                                static_cast<std::uint64_t>(sc.srcTriangle) + tc > disk.fileTriangleCount) {
+                                SetError(outError, "CompressedVramPool: disk cluster references outside .snan v1 sections.");
+                                return false;
+                            }
+                            anyUnknownDiskSizes = true;
+                        }
+                    } else {
+                        const auto& pe = preBitstream[g.asset];
+                        if (!pe.enabled || lc >= pe.clusterOffset.size() || pe.clusterOffset[lc] == 0xFFFFFFFFu) {
+                            SetError(outError, "CompressedVramPool: missing in-memory SNBC record for non-pinned cluster.");
+                            return false;
+                        }
+                        const std::uint32_t off = pe.clusterOffset[lc];
+                        const std::uint32_t wc = pe.clusterWords[lc];
+                        if (wc < kBitstreamFixedClusterHeaderWords || wc > 4095u ||
+                            static_cast<std::uint64_t>(off) + wc > pe.words.size()) {
+                            SetError(outError, "CompressedVramPool: in-memory SNBC word span out of bounds.");
+                            return false;
+                        }
+                        const auto cpuOff = static_cast<std::uint32_t>(st.bitstreamWords.size());
+                        st.bitstreamWords.insert(st.bitstreamWords.end(),
+                                                 pe.words.begin() + off, pe.words.begin() + off + wc);
+                        st.bitstreamClusterOffset[c] = cpuOff;
+                        st.bitstreamClusterWords[c] = wc;
+                        const std::uint32_t blks = (wc + kTier1BlockWords - 1u) / kTier1BlockWords;
+                        maxNonPinnedBlocks = std::max(maxNonPinnedBlocks, blks);
+                        knownNonPinnedBlocks.push_back(blks);
+                    }
+                }
+            }
+            g.uploadBytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(rawBytes, 0xFFFFFFFFull));
+            if (!g.pinned) {
+                maxGroupClusters = std::max(maxGroupClusters, g.clusterCount);
+                streamableClusters += g.clusterCount;
+            }
+        }
+
+        // Release CPU copies of pinned .snan v2 words and raw vertices/triangles immediately (0 B duplicate RAM).
+        for (auto& d : st.assetDisk) {
+            std::vector<std::uint32_t>().swap(d.snbcPinnedWords);
+        }
+        std::vector<SnanGpuVertex>().swap(st.vertices);
+        std::vector<std::uint32_t>().swap(st.triangles);
+        std::vector<SnanGpuVertex>().swap(vertices);
+        std::vector<std::uint32_t>().swap(triangles);
+
+        // Pad Tier-1 pinned word count to a 4-word (16 B) block boundary.
+        while ((pinnedWords.size() % kTier1BlockWords) != 0u) {
+            pinnedWords.push_back(0u);
+        }
+        if (pinnedWords.empty()) {
+            pinnedWords.resize(kTier1BlockWords, 0u);
+        }
+        dc.tier1PinnedWords = static_cast<std::uint32_t>(pinnedWords.size());
+        st.pinnedBytes = static_cast<std::uint64_t>(dc.tier1PinnedWords) * 4ull;
+
+        // Tier-1 non-root compressed VRAM pool allocator (16-byte / 4-word blocks).
+        dc.tier1PoolWords = 0u;
+        st.tier1PoolBytes = 0ull;
+        if (streamingMode && streamableClusters > 0ull) {
+            if (anyUnknownDiskSizes) {
+                const std::uint32_t v1WorstBlks = (maxV <= 64u && maxT <= 128u)
+                    ? 256u
+                    : std::min<std::uint32_t>(1024u, (10u + maxV * 8u + maxT + 3u) / 4u);
+                maxNonPinnedBlocks = std::max(maxNonPinnedBlocks, v1WorstBlks);
+            }
+            const std::uint32_t itemCap = std::clamp(maxNonPinnedBlocks, 64u, 1024u);
+            const std::uint32_t pageBlocks = std::max(512u, CompactPoolAllocator::RoundUpClassSize(itemCap));
+            CompactPoolAllocator probe;
+            probe.Initialize(0u, pageBlocks, itemCap);
+            const std::uint64_t pageBytes = static_cast<std::uint64_t>(pageBlocks) * kTier1BlockWords * 4ull;
+            const std::uint32_t maxCls = probe.ClassForCount(itemCap);
+            const std::uint32_t minPerPage = std::max(1u, probe.ClassCapacity(maxCls));
+            const std::uint64_t floorClusters = 4ull * maxGroupClusters;
+            const std::uint64_t floorPages = std::max<std::uint64_t>(1ull, (floorClusters + minPerPage - 1ull) / minPerPage);
+            std::uint64_t capPages = 0ull;
+            if (!anyUnknownDiskSizes) {
+                std::array<std::uint64_t, CompactPoolAllocator::kAllClasses.size() + 1u> clsCounts{};
+                for (const std::uint32_t b : knownNonPinnedBlocks) {
+                    const std::uint32_t cls = probe.ClassForCount(std::max(1u, b));
+                    if (cls != CompactPoolAllocator::kNoClass) ++clsCounts[cls];
+                }
+                for (std::size_t cls = 0; cls < clsCounts.size(); ++cls) {
+                    if (clsCounts[cls] > 0ull) {
+                        const std::uint32_t perPage = std::max(1u, probe.ClassCapacity(static_cast<std::uint32_t>(cls)));
+                        capPages += (clsCounts[cls] + perPage - 1ull) / perPage;
+                    }
+                }
+            } else {
+                capPages = std::max<std::uint64_t>(floorPages, st.poolBytesSetting / std::max<std::uint64_t>(1ull, pageBytes));
+            }
+            const std::uint64_t targetPages = std::clamp<std::uint64_t>(
+                pageBytes ? (st.poolBytesSetting / pageBytes) : 0ull,
+                floorPages, std::max(floorPages, capPages));
+            const std::uint64_t poolBlocks = targetPages * pageBlocks;
+            if (poolBlocks > 0xFFFFFFFFull || (static_cast<std::uint64_t>(dc.tier1PinnedWords) + poolBlocks * kTier1BlockWords) * 4ull > 0xFFFFFFFFull) {
+                m_compressedVramFallbackReason = "Tier-1 compressed VRAM pool exceeds 4 GiB D3D11 buffer limit";
+                if (outAllocFailed) *outAllocFailed = true;
+                return false;
+            }
+            st.tier1Alloc.Initialize(static_cast<std::uint32_t>(poolBlocks), pageBlocks, itemCap);
+            st.tier1Handles.assign(clusterCount, CompactAllocHandle{});
+            dc.tier1PoolWords = st.tier1Alloc.CapacityUnits() * kTier1BlockWords;
+            st.tier1PoolBytes = static_cast<std::uint64_t>(dc.tier1PoolWords) * 4ull;
+        } else {
+            st.tier1Handles.clear();
+        }
+        dc.tier1TotalWords = dc.tier1PinnedWords + dc.tier1PoolWords;
+
+        // Tier-2 Decoded Active-Cut GPU LRU Cache sizing (slot 0 = permanently zeroed sentinel).
+        const std::uint64_t slotBytes = static_cast<std::uint64_t>(maxV) * sizeof(SnanGpuVertex) +
+                                        static_cast<std::uint64_t>(maxT) * 4ull;
+        const std::uint64_t cacheBudgetBytes = static_cast<std::uint64_t>(std::clamp(m_config.decodedCacheMB, 8u, 256u)) << 20u;
+        std::uint32_t totalSlots = static_cast<std::uint32_t>(
+            std::clamp<std::uint64_t>(slotBytes ? (cacheBudgetBytes / slotBytes) : 2ull, 2ull, 65536ull));
+        if (m_forceDecodedCacheUsableSlotsForTests > 0u) {
+            totalSlots = std::min<std::uint32_t>(m_forceDecodedCacheUsableSlotsForTests, 65535u) + 1u;
+        } else if (clusterCount > 0u) {
+            totalSlots = std::min<std::uint32_t>(totalSlots, clusterCount + 1u);
+        }
+        totalSlots = std::max(totalSlots, 2u);
+
+        const std::uint32_t usableSlots = totalSlots - 1u;
+        const std::uint32_t maxMisses = std::min(usableSlots, 65535u);
+        const std::uint64_t poolV64 = static_cast<std::uint64_t>(totalSlots) * maxV;
+        const std::uint64_t poolT64 = static_cast<std::uint64_t>(totalSlots) * maxT;
+        if (poolV64 * sizeof(SnanGpuVertex) > 0xFFFFFFFFull || poolT64 * 4ull > 0xFFFFFFFFull) {
+            m_compressedVramFallbackReason = "Tier-2 decoded cache exceeds 4 GiB D3D11 buffer limit";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+
+        dc.totalClusters = clusterCount;
+        dc.slotVertices = maxV;
+        dc.slotTriangles = maxT;
+        dc.totalSlots = totalSlots;
+        dc.usableSlots = usableSlots;
+        dc.maxMisses = maxMisses;
+        dc.totalPoolVertices = static_cast<std::uint32_t>(poolV64);
+        dc.totalPoolTriangles = static_cast<std::uint32_t>(poolT64);
+        dc.decodedCacheBytes = poolV64 * sizeof(SnanGpuVertex) + poolT64 * 4ull;
+
+        // Every cluster initially points at sentinel slot 0 until decoded on demand.
+        for (auto& cl : clusters) {
+            cl.vertexOffset = 0u;
+            cl.triangleOffset = 0u;
+        }
+
+        // Create Tier-2 decoded vertex & triangle pools (sentinel slot 0 zeroed; full init on background upload).
+        const bool needInitialData = (m_uploadOwner != nullptr) || !m_context;
+        std::vector<SnanGpuVertex> zeroV;
+        std::vector<std::uint32_t> zeroT;
+        if (needInitialData) {
+            zeroV.assign(dc.totalPoolVertices, SnanGpuVertex{});
+            zeroT.assign(dc.totalPoolTriangles, 0u);
+        }
+        if (!CreateStructuredBuffer(m_vertices, sizeof(SnanGpuVertex), dc.totalPoolVertices,
+                                    needInitialData ? zeroV.data() : nullptr, true, outError) ||
+            !CreateStructuredBuffer(m_triangles, 4u, dc.totalPoolTriangles,
+                                    needInitialData ? zeroT.data() : nullptr, true, outError)) {
+            m_compressedVramFallbackReason = "failed to allocate Tier-2 decoded cache buffers";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+        if (!needInitialData) {
+            std::vector<SnanGpuVertex> sentinelV(maxV, SnanGpuVertex{});
+            std::vector<std::uint32_t> sentinelT(maxT, 0u);
+            const D3D11_BOX vBox{ 0u, 0u, 0u, maxV * static_cast<UINT>(sizeof(SnanGpuVertex)), 1u, 1u };
+            const D3D11_BOX tBox{ 0u, 0u, 0u, maxT * 4u, 1u, 1u };
+            m_context->UpdateSubresource(m_vertices.buffer.Get(), 0, &vBox, sentinelV.data(), 0, 0);
+            m_context->UpdateSubresource(m_triangles.buffer.Get(), 0, &tBox, sentinelT.data(), 0, 0);
+        }
+
+        // Create Tier-1 compressed VRAM word buffer + metadata + canopies.
+        const bool tier1FullInit = needInitialData || dc.tier1PoolWords == 0u;
+        if (tier1FullInit) {
+            pinnedWords.resize(dc.tier1TotalWords, 0u);
+        }
+        if (!CreateStructuredBuffer(dc.compressedVramWords, 4u, dc.tier1TotalWords,
+                                    tier1FullInit ? pinnedWords.data() : nullptr, streamingMode, outError)) {
+            m_compressedVramFallbackReason = "failed to allocate Tier-1 compressed VRAM buffer";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+        if (!tier1FullInit && dc.tier1PinnedWords > 0u) {
+            const D3D11_BOX pBox{ 0u, 0u, 0u, dc.tier1PinnedWords * 4u, 1u, 1u };
+            m_context->UpdateSubresource(dc.compressedVramWords.buffer.Get(), 0, &pBox, pinnedWords.data(), 0, 0);
+        }
+        std::vector<std::uint32_t>().swap(pinnedWords);
+
+        std::vector<std::array<float, 4>> canopyInit(std::max<std::size_t>(assetCount, 1u) * 2u, { 0.f, 0.f, 0.f, 0.f });
+        for (std::uint32_t a = 0u; a < assetCount; ++a) {
+            const TreeCanopy& cp = st.canopies[a];
+            if (cp.density > 0.f) {
+                canopyInit[static_cast<std::size_t>(a) * 2u + 0u] = { cp.center[0], cp.center[1], cp.center[2], cp.density };
+                canopyInit[static_cast<std::size_t>(a) * 2u + 1u] = { cp.inverse[0], cp.inverse[1], cp.inverse[2], 0.f };
+            }
+        }
+        if (!CreateStructuredBuffer(dc.compressedClusterMeta, 8u, std::max(clusterCount, 1u), metaInit.data(), streamingMode, outError) ||
+            !CreateStructuredBuffer(dc.compressedCanopies, 16u, static_cast<std::uint32_t>(canopyInit.size()), canopyInit.data(), false, outError)) {
+            m_compressedVramFallbackReason = "failed to allocate Tier-1 compressed metadata buffers";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+
+        // Create Tier-2 cache state & metadata buffers (explicit initial data for background uploads).
+        std::vector<std::uint32_t> zeroClusters(std::max(clusterCount, 1u), 0u);
+        std::vector<std::uint32_t> freeOwners(totalSlots, 0xFFFFFFFFu);
+        std::vector<std::uint32_t> zeroSlots(totalSlots, 0u);
+        if (!CreateStructuredBuffer(dc.clusterCacheSlot, 4u, std::max(clusterCount, 1u), zeroClusters.data(), true, outError) ||
+            !CreateStructuredBuffer(dc.clusterTouchStamp, 4u, std::max(clusterCount, 1u), zeroClusters.data(), true, outError) ||
+            !CreateStructuredBuffer(dc.slotOwner, 4u, totalSlots, freeOwners.data(), true, outError) ||
+            !CreateStructuredBuffer(dc.slotLastUsedEpoch, 4u, totalSlots, zeroSlots.data(), true, outError) ||
+            !CreateStructuredBuffer(dc.missList, 4u, std::max(maxMisses, 1u), nullptr, true, outError) ||
+            !CreateStructuredBuffer(dc.victimSlots, 4u, std::max(maxMisses, 1u), nullptr, true, outError) ||
+            !CreateStructuredBuffer(dc.decodeCmds, sizeof(BitstreamDecodeCmdGpu), std::max(maxMisses, 1u), nullptr, true, outError) ||
+            !CreateRawBuffer(dc.cacheState, 144u, true, false, false, outError) ||
+            !CreateRawBuffer(dc.indirectArgs, 64u, true, false, true, outError)) {
+            m_compressedVramFallbackReason = "failed to allocate Tier-2 decoded cache metadata buffers";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+
+        {
+            D3D11_BUFFER_DESC sd{};
+            sd.ByteWidth = 16u;
+            sd.Usage = D3D11_USAGE_DEFAULT;
+            sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const std::uint32_t zero4[4] = {};
+            const D3D11_SUBRESOURCE_DATA init{ zero4, 0u, 0u };
+            if (FAILED(m_device->CreateBuffer(&sd, &init, dc.surveyOverflowScratch.ReleaseAndGetAddressOf()))) {
+                m_compressedVramFallbackReason = "failed to allocate survey overflow scratch buffer";
+                if (outAllocFailed) *outAllocFailed = true;
+                return false;
+            }
+        }
+
+        // Readback & timing ring (device-safe creation, works on background upload threads).
+        D3D11_BUFFER_DESC stg{};
+        stg.ByteWidth = 144u;
+        stg.Usage = D3D11_USAGE_STAGING;
+        stg.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+        D3D11_QUERY_DESC qt{};
+        qt.Query = D3D11_QUERY_TIMESTAMP;
+        for (auto& slot : dc.readbackRing) {
+            slot = DecodedCacheTimingSlot{};
+            if (FAILED(m_device->CreateBuffer(&stg, nullptr, slot.stateStaging.ReleaseAndGetAddressOf()))) {
+                m_compressedVramFallbackReason = "failed to allocate decoded cache staging buffer";
+                if (outAllocFailed) *outAllocFailed = true;
+                return false;
+            }
+            if (m_config.enableTimestamps) {
+                (void)m_device->CreateQuery(&qd, slot.disjoint.GetAddressOf());
+                (void)m_device->CreateQuery(&qt, slot.start.GetAddressOf());
+                (void)m_device->CreateQuery(&qt, slot.end.GetAddressOf());
+            }
+        }
+        dc.readbackCursor = 0u;
+        dc.lastTimingFrame = 0u;
+
+        if (!streamingMode) {
+            if (!CreateStructuredBuffer(m_residency, 4u, 0u, &kZeroWord, false, outError) ||
+                !CreateRawBuffer(m_stats, kStatCount * 4u, true, false, false, outError)) {
+                return false;
+            }
+            st.enabled = false;
+            RefreshStreamingStats();
+            return true;
+        }
+
+        // Streaming residency, feedback readback, disk loader, and dynamic Tier-1 upload buffers.
+        if (st.anyDisk) {
+            st.diskState.assign(groupCount, kDiskNone);
+            st.diskCacheCapBytes = std::max<std::uint64_t>(64ull << 20u, 8ull * st.budgetBytesSetting);
+            m_diskLoader = std::make_unique<DiskPageLoader>(m_diskStore, 64u, 4u);
+        }
+
+        st.groupWords = std::max((groupCount + 31u) / 32u, 1u);
+        st.assetWords = std::max((assetCount + 31u) / 32u, 1u);
+        st.residencyBits.assign(static_cast<std::size_t>(st.groupWords) + st.assetWords, 0u);
+        st.assetGroupCount.assign(assetCount, 0u);
+        st.assetResidentGroups.assign(assetCount, 0u);
+        st.requestStamp.assign(groupCount, 0u);
+        for (std::uint32_t gi = 0u; gi < groupCount; ++gi) {
+            StreamGroup& g = st.groups[gi];
+            ++st.assetGroupCount[g.asset];
+            if (g.pinned) {
+                g.resident = true;
+                st.residencyBits[gi >> 5u] |= 1u << (gi & 31u);
+                ++st.assetResidentGroups[g.asset];
+                ++st.residentCount;
+                ++st.pinnedCount;
+                for (std::uint32_t e = g.parentOffset; e < g.parentOffset + g.parentCount; ++e) {
+                    ++st.groups[st.edges[e]].residentChildren;
+                }
+            }
+        }
+        for (std::uint32_t a = 0u; a < assetCount; ++a) {
+            if (st.assetResidentGroups[a] == st.assetGroupCount[a]) {
+                st.residencyBits[st.groupWords + (a >> 5u)] |= 1u << (a & 31u);
+            }
+        }
+        if (!CreateStructuredBuffer(m_residency, 4u, static_cast<std::uint32_t>(st.residencyBits.size()),
+                                    st.residencyBits.data(), false, outError) ||
+            !CreateRawBuffer(m_stats, kStreamFeedbackBaseBytes + st.groupWords * 16u, true, false, false, outError)) {
+            return false;
+        }
+        for (auto& rb : st.readback) {
+            D3D11_BUFFER_DESC sd{};
+            sd.ByteWidth = (st.groupWords * 16u + 15u) & ~15u;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(m_device->CreateBuffer(&sd, nullptr, rb.staging.ReleaseAndGetAddressOf()))) {
+                SetError(outError, "Failed to create streaming feedback staging buffer.");
+                return false;
+            }
+        }
+
+        std::uint32_t maxGroupBytes = 16384u;
+        for (const StreamGroup& g : st.groups) {
+            if (!g.pinned) {
+                maxGroupBytes = std::max<std::uint32_t>(maxGroupBytes, std::max<std::uint32_t>((g.uploadBytes + 1u) / 2u, 16384u));
+            }
+        }
+        const std::uint64_t budgetForStaging = std::clamp<std::uint64_t>((st.budgetBytesSetting + 1u) / 2u, 256ull << 10u, 32ull << 20u);
+        const std::uint64_t dataBytes = std::max<std::uint64_t>(budgetForStaging, 2ull * maxGroupBytes + 16384ull);
+        st.uploadDataCapacityWords = static_cast<std::uint32_t>(dataBytes / 4u);
+        st.uploadCmdCapacity = static_cast<std::uint32_t>(dataBytes / 512u) + 256u;
+
+        auto makeDynamic = [&](GpuBuffer& out, std::uint32_t stride, std::uint32_t count) -> bool {
+            out = GpuBuffer{};
+            D3D11_BUFFER_DESC d{};
+            d.ByteWidth = stride * count;
+            d.Usage = D3D11_USAGE_DYNAMIC;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+            d.StructureByteStride = stride;
+            HRESULT hr = m_device->CreateBuffer(&d, nullptr, out.buffer.ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+                sv.Format = DXGI_FORMAT_UNKNOWN;
+                sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                sv.Buffer.FirstElement = 0;
+                sv.Buffer.NumElements = count;
+                hr = m_device->CreateShaderResourceView(out.buffer.Get(), &sv, out.srv.ReleaseAndGetAddressOf());
+            }
+            return SUCCEEDED(hr);
+        };
+        if (!makeDynamic(m_streamUploadData, 4u, st.uploadDataCapacityWords) ||
+            !makeDynamic(m_streamUploadCmds, 16u, st.uploadCmdCapacity)) {
+            m_compressedVramFallbackReason = "failed to create Tier-1 dynamic upload buffers";
+            if (outAllocFailed) *outAllocFailed = true;
+            return false;
+        }
+
+        st.enabled = true;
+        RefreshStreamingStats();
+        return true;
     }
 
     bool D3D11NaniteRenderer::BuildStreamingState(std::vector<SnanGpuVertex>& vertices, std::vector<std::uint32_t>& triangles,
         std::vector<SnanGpuCluster>& clusters, const std::vector<SnanGpuGroup>& groups, const std::vector<NaniteAssetGpu>& assets,
-        std::vector<SnanDiskSource> assetDisk, std::vector<TreeCanopy> canopies, std::string* outError)
+        std::vector<SnanDiskSource> assetDisk, std::vector<TreeCanopy> canopies,
+        std::vector<PreEncodedBitstreamAsset> preBitstream, std::string* outError, bool* outBitstreamAllocFailed)
     {
+        if (outBitstreamAllocFailed) *outBitstreamAllocFailed = false;
         StreamingState& st = m_stream;
         assetDisk.resize(assets.size());
+        preBitstream.resize(assets.size());
         st.assetDisk = std::move(assetDisk);
         st.canopies = std::move(canopies);
         std::uint32_t diskAssets = 0;
@@ -7648,14 +10024,55 @@ namespace snan::viewer
         const auto groupCount = static_cast<std::uint32_t>(groups.size());
         const auto clusterCount = static_cast<std::uint32_t>(clusters.size());
         const auto assetCount = static_cast<std::uint32_t>(assets.size());
+
+        bool anyBitstream = false;
+        for (const auto& pe : preBitstream) {
+            if (pe.enabled) {
+                anyBitstream = true;
+                break;
+            }
+        }
+        st.bitstream = anyBitstream && m_csBitstreamDecode != nullptr;
+        // Spec §4.3: NaniteBitstreamCompression automatically activates CompactStreamingPool segregated slab packing.
+        const bool useCompact = m_config.compactStreamingPool || st.bitstream;
         st.groups.assign(groupCount, StreamGroup{});
         st.clusters.assign(clusterCount, StreamCluster{});
-        if (m_config.compactStreamingPool) {
+        if (useCompact) {
             st.compactVHandles.assign(clusterCount, CompactAllocHandle{});
             st.compactTHandles.assign(clusterCount, CompactAllocHandle{});
         } else {
             st.compactVHandles.clear();
             st.compactTHandles.clear();
+        }
+        if (st.bitstream) {
+            st.assetBitstream.assign(assetCount, 0u);
+            st.assetPosExp.assign(assetCount, 0);
+            st.clusterLod.assign(clusterCount, 0u);
+            st.bitstreamClusterOffset.assign(clusterCount, 0xFFFFFFFFu);
+            st.bitstreamClusterWords.assign(clusterCount, 0u);
+            for (std::uint32_t c = 0; c < clusterCount; ++c) {
+                st.clusterLod[c] = UnpackClusterLodLevel(clusters[c].packedMeta);
+            }
+            for (std::uint32_t a = 0; a < assetCount; ++a) {
+                if (!preBitstream[a].enabled) continue;
+                st.assetBitstream[a] = 1u;
+                st.assetPosExp[a] = preBitstream[a].posExp;
+                if (!preBitstream[a].words.empty()) {
+                    const std::uint32_t wordBase = static_cast<std::uint32_t>(st.bitstreamWords.size());
+                    st.bitstreamWords.insert(st.bitstreamWords.end(),
+                                             preBitstream[a].words.begin(), preBitstream[a].words.end());
+                    const std::uint32_t cBase = assets[a].clusterOffset;
+                    const std::uint32_t cCount = std::min<std::uint32_t>(
+                        assets[a].clusterCount, static_cast<std::uint32_t>(preBitstream[a].clusterOffset.size()));
+                    for (std::uint32_t lc = 0; lc < cCount; ++lc) {
+                        const std::uint32_t off = preBitstream[a].clusterOffset[lc];
+                        if (off != 0xFFFFFFFFu && cBase + lc < clusterCount) {
+                            st.bitstreamClusterOffset[cBase + lc] = wordBase + off;
+                            st.bitstreamClusterWords[cBase + lc] = preBitstream[a].clusterWords[lc];
+                        }
+                    }
+                }
+            }
         }
 
         // Parent edges: cluster c (in group P) simplified from group R -> P is a parent of R.
@@ -7680,7 +10097,9 @@ namespace snan::viewer
             st.edges[i] = static_cast<std::uint32_t>(pairs[i] & 0xFFFFFFFFull);
         }
 
+        st.assetGroupOffset.assign(assetCount, 0u);
         for (std::uint32_t a = 0; a < assetCount; ++a) {
+            st.assetGroupOffset[a] = assets[a].groupOffset;
             const std::uint32_t end = std::min(assets[a].groupOffset + assets[a].groupCount, groupCount);
             for (std::uint32_t g = assets[a].groupOffset; g < end; ++g) {
                 st.groups[g].asset = a;
@@ -7731,7 +10150,7 @@ namespace snan::viewer
             }
         }
 
-        st.compact = m_config.compactStreamingPool;
+        st.compact = useCompact;
         st.slotVertices = maxV;
         st.slotTriangles = maxT;
         std::uint64_t totalVerts = 0u;
@@ -7878,9 +10297,21 @@ namespace snan::viewer
             m_context->UpdateSubresource(m_triangles.buffer.Get(), 0, &box, pinnedT.data(), 0, 0);
         }
 
-        // CPU backing store keeps every in-memory cluster (pinned data is a small duplicate; avoids a re-pack copy).
-        // Disk-backed scenes keep nothing: pinned roots never leave the GPU and every other group is read from disk.
-        if (st.allDisk) {
+        // CPU backing store: keep default-OFF behavior bit-identical (free only when st.allDisk).
+        // When st.bitstream is active, also free raw CPU vertices/triangles if every non-disk streamable asset compressed cleanly.
+        bool freeRawCpuBacking = st.allDisk;
+        if (!freeRawCpuBacking && st.bitstream) {
+            bool needRawCpuBacking = false;
+            for (std::uint32_t gi = 0; gi < groupCount; ++gi) {
+                const StreamGroup& g = st.groups[gi];
+                if (!g.pinned && !g.disk && !st.assetBitstream[g.asset]) {
+                    needRawCpuBacking = true;
+                    break;
+                }
+            }
+            freeRawCpuBacking = !needRawCpuBacking;
+        }
+        if (freeRawCpuBacking) {
             std::vector<SnanGpuVertex>().swap(st.vertices);
             std::vector<std::uint32_t>().swap(st.triangles);
             std::vector<SnanGpuVertex>().swap(vertices);
@@ -7947,17 +10378,33 @@ namespace snan::viewer
             }
         }
 
-        // Dynamic upload buffers (one Map(WRITE_DISCARD) + one scatter dispatch per batch).
+        // Dynamic upload buffers (one Map(WRITE_DISCARD) + one scatter/transcode dispatch per batch).
         std::uint32_t maxGroupBytes = 0;
+        bool allStreamableBitstream = st.bitstream;
         for (const StreamGroup& g : st.groups) {
             if (!g.pinned) {
-                maxGroupBytes = std::max(maxGroupBytes, g.uploadBytes);
+                const bool gBs = st.bitstream && st.assetBitstream[g.asset] != 0u;
+                allStreamableBitstream &= gBs;
+                std::uint32_t effBytes = g.uploadBytes;
+                if (gBs && !g.disk) {
+                    std::uint64_t compBytes = 0;
+                    for (std::uint32_t c = g.clusterOffset; c < g.clusterOffset + g.clusterCount; ++c) {
+                        compBytes += static_cast<std::uint64_t>(st.bitstreamClusterWords[c]) * 4ull;
+                    }
+                    effBytes = static_cast<std::uint32_t>(std::min<std::uint64_t>(compBytes, 0xFFFFFFFFull));
+                } else if (gBs && g.disk) {
+                    effBytes = std::max<std::uint32_t>((g.uploadBytes + 1u) / 2u, 16384u);
+                }
+                maxGroupBytes = std::max(maxGroupBytes, effBytes);
             }
         }
-        const std::uint64_t dataBytes = std::max<std::uint64_t>(std::clamp<std::uint64_t>(st.budgetBytesSetting, 256ull << 10u, 64ull << 20u),
-            2ull * maxGroupBytes + 4096u);
+        const std::uint64_t budgetForStaging = allStreamableBitstream
+            ? std::clamp<std::uint64_t>((st.budgetBytesSetting + 1u) / 2u, 256ull << 10u, 32ull << 20u)
+            : std::clamp<std::uint64_t>(st.budgetBytesSetting, 256ull << 10u, 64ull << 20u);
+        const std::uint64_t stagingPad = st.bitstream ? 16384ull : 4096ull;
+        const std::uint64_t dataBytes = std::max<std::uint64_t>(budgetForStaging, 2ull * maxGroupBytes + stagingPad);
         st.uploadDataCapacityWords = static_cast<std::uint32_t>(dataBytes / 4u);
-        st.uploadCmdCapacity = static_cast<std::uint32_t>(dataBytes / 512u) + 256u;
+        const std::uint32_t cmdCap = static_cast<std::uint32_t>(dataBytes / 512u) + 256u;
         auto makeDynamic = [&](GpuBuffer& out, std::uint32_t stride, std::uint32_t count) -> bool {
             out = GpuBuffer{};
             D3D11_BUFFER_DESC d{};
@@ -7982,11 +10429,122 @@ namespace snan::viewer
             }
             return true;
         };
-        if (!makeDynamic(m_streamUploadData, 4u, st.uploadDataCapacityWords) || !makeDynamic(m_streamUploadCmds, 16u, st.uploadCmdCapacity)) {
+        if (!makeDynamic(m_streamUploadData, 4u, st.uploadDataCapacityWords)) {
             return false;
+        }
+        if (st.bitstream) {
+            st.bitstreamUploadCmdCapacity = cmdCap;
+            if (m_forceBitstreamBufferAllocFailForTests ||
+                !makeDynamic(m_streamBitstreamCmds, sizeof(BitstreamDecodeCmdGpu), st.bitstreamUploadCmdCapacity)) {
+                m_bitstreamFallbackReason = m_forceBitstreamBufferAllocFailForTests
+                    ? "forced bitstream command buffer allocation failure (test)"
+                    : "failed to allocate bitstream decode command buffer";
+                spdlog::warn("[NaniteBitstream] {}; falling back to uncompressed streaming with unsnapped roots.", m_bitstreamFallbackReason);
+                if (outBitstreamAllocFailed) *outBitstreamAllocFailed = true;
+                return false;
+            }
+            if (!allStreamableBitstream) {
+                st.uploadCmdCapacity = cmdCap;
+                if (!makeDynamic(m_streamUploadCmds, 16u, st.uploadCmdCapacity)) {
+                    return false;
+                }
+            }
+            if (m_config.enableTimestamps) {
+                D3D11_QUERY_DESC qd{};
+                qd.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+                D3D11_QUERY_DESC qt{};
+                qt.Query = D3D11_QUERY_TIMESTAMP;
+                for (auto& slot : m_bitstreamTiming) {
+                    slot = BitstreamTimingSlot{};
+                    (void)m_device->CreateQuery(&qd, slot.disjoint.GetAddressOf());
+                    (void)m_device->CreateQuery(&qt, slot.start.GetAddressOf());
+                    (void)m_device->CreateQuery(&qt, slot.end.GetAddressOf());
+                }
+                m_bitstreamTimingCursor = 0;
+                m_bitstreamTimingLastFrame = 0;
+            }
+        } else {
+            st.uploadCmdCapacity = cmdCap;
+            if (!makeDynamic(m_streamUploadCmds, 16u, st.uploadCmdCapacity)) {
+                return false;
+            }
         }
         st.enabled = true;
         return true;
+    }
+
+    bool D3D11NaniteRenderer::EnsureScatterCmdBuffer()
+    {
+        if (m_streamUploadCmds.buffer && m_streamUploadCmds.srv && m_stream.uploadCmdCapacity > 0u) {
+            return true;
+        }
+        const std::uint32_t cap = std::max<std::uint32_t>(m_stream.bitstreamUploadCmdCapacity, 256u);
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth = 16u * cap;
+        d.Usage = D3D11_USAGE_DYNAMIC;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        d.StructureByteStride = 16u;
+        GpuBuffer buf{};
+        if (FAILED(m_device->CreateBuffer(&d, nullptr, buf.buffer.ReleaseAndGetAddressOf()))) {
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Format = DXGI_FORMAT_UNKNOWN;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        sv.Buffer.FirstElement = 0;
+        sv.Buffer.NumElements = cap;
+        if (FAILED(m_device->CreateShaderResourceView(buf.buffer.Get(), &sv, buf.srv.ReleaseAndGetAddressOf()))) {
+            return false;
+        }
+        m_streamUploadCmds = std::move(buf);
+        m_stream.uploadCmdCapacity = cap;
+        return true;
+    }
+
+    void D3D11NaniteRenderer::ResolveBitstreamTimings(bool blocking)
+    {
+        if (!m_context || !m_stream.bitstream || !m_config.enableTimestamps) {
+            return;
+        }
+        // Resolve in oldest-first FIFO order so per-frame peaks stay exact across multi-batch frames.
+        const std::size_t n = m_bitstreamTiming.size();
+        for (std::size_t k = 0; k < n; ++k) {
+            auto& slot = m_bitstreamTiming[(m_bitstreamTimingCursor + k) % n];
+            if (!slot.pending || !slot.disjoint || !slot.start || !slot.end) continue;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            HRESULT hr = S_FALSE;
+            do {
+                hr = m_context->GetData(slot.disjoint.Get(), &dj, sizeof(dj), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            } while (blocking && hr == S_FALSE);
+            if (hr != S_OK) continue;
+            std::uint64_t t0 = 0, t1 = 0;
+            HRESULT hr0 = S_FALSE, hr1 = S_FALSE;
+            do {
+                hr0 = m_context->GetData(slot.start.Get(), &t0, sizeof(t0), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            } while (blocking && hr0 == S_FALSE);
+            if (hr0 != S_OK) continue;
+            do {
+                hr1 = m_context->GetData(slot.end.Get(), &t1, sizeof(t1), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            } while (blocking && hr1 == S_FALSE);
+            if (hr1 != S_OK) continue;
+
+            slot.pending = false;
+            if (!slot.retired && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
+                const double ms = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
+                m_streamStats.bitstreamTranscodeGpuMsTotal += ms;
+                if (slot.frameIndex > m_bitstreamTimingLastFrame) {
+                    m_bitstreamTimingLastFrame = slot.frameIndex;
+                    m_streamStats.bitstreamTranscodeGpuMsLastFrame = ms;
+                } else if (slot.frameIndex == m_bitstreamTimingLastFrame) {
+                    m_streamStats.bitstreamTranscodeGpuMsLastFrame += ms;
+                }
+                m_streamStats.bitstreamTranscodeGpuMsPeak = std::max(
+                    m_streamStats.bitstreamTranscodeGpuMsPeak, m_streamStats.bitstreamTranscodeGpuMsLastFrame);
+            }
+            slot.retired = false;
+        }
     }
 
     void D3D11NaniteRenderer::UpdatePrediction(const ExternalRenderParams* view)
@@ -8058,6 +10616,9 @@ namespace snan::viewer
         CollectStreamingFeedback(blocking);
         ProcessStreamingRequests(unlimitedBudget, blocking);
         UploadResidencyIfDirty();
+        if (m_stream.bitstream) {
+            ResolveBitstreamTimings(blocking);
+        }
         m_streamStats.cpuMsThisFrame += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         RefreshStreamingStats();
     }
@@ -8088,6 +10649,57 @@ namespace snan::viewer
         }
         const StreamGroup& gr = st.groups[g];
         const SnanDiskSource& disk = st.assetDisk[gr.asset];
+        if (disk.isSnanV2) {
+            if (gr.clusterCount == 0u || gr.asset >= st.assetGroupOffset.size()) {
+                st.diskState[g] = kDiskFailed;
+                return false;
+            }
+            const std::uint32_t localGroup = g - st.assetGroupOffset[gr.asset];
+            if (localGroup >= disk.snbcGroupSpans.size()) {
+                st.diskState[g] = kDiskFailed;
+                return false;
+            }
+            const SnanV2SnbcGroupSpan& gs = disk.snbcGroupSpans[localGroup];
+            if (gs.wordCount == 0u || gs.clusterCount != gr.clusterCount ||
+                static_cast<std::uint64_t>(gs.clusterOffset) + gs.clusterCount > disk.snbcClusterSpans.size()) {
+                st.diskState[g] = kDiskFailed;
+                return false;
+            }
+            DiskPageLoader::Request req;
+            req.group = g;
+            req.isSnanV2Snbc = true;
+            req.encodeBitstream = st.bitstream && gr.asset < st.assetBitstream.size() && st.assetBitstream[gr.asset] != 0u;
+            req.posExp = disk.snanV2PosExp;
+            req.canopy = st.canopies[gr.asset];
+            req.ref.snanFileIndex = disk.fileIndex;
+            req.vertexBegin = st.clusters[gr.clusterOffset].srcVertex;
+            req.triangleBegin = st.clusters[gr.clusterOffset].srcTriangle;
+            req.snbcGroupFileOffset = disk.snbcPayloadFileOffset + static_cast<std::uint64_t>(gs.wordOffset) * 4ull;
+            req.snbcGroupWordCount = gs.wordCount;
+            req.snbcClusterWordCounts.reserve(gs.clusterCount);
+            req.snbcClusterPackedCounts.reserve(gs.clusterCount);
+            std::uint32_t cursor = 0u;
+            for (std::uint32_t lc = 0u; lc < gs.clusterCount; ++lc) {
+                const SnanV2SnbcClusterSpan& cs = disk.snbcClusterSpans[gs.clusterOffset + lc];
+                if (cs.wordOffset < gs.wordOffset || cs.wordOffset - gs.wordOffset != cursor ||
+                    cursor + cs.wordCount > gs.wordCount) {
+                    st.diskState[g] = kDiskFailed;
+                    return false;
+                }
+                req.snbcClusterWordCounts.push_back(cs.wordCount);
+                req.snbcClusterPackedCounts.push_back(st.clusters[gr.clusterOffset + lc].packedCounts);
+                cursor += cs.wordCount;
+            }
+            if (cursor != gs.wordCount) {
+                st.diskState[g] = kDiskFailed;
+                return false;
+            }
+            st.diskInFlightBytes += static_cast<std::uint64_t>(gs.wordCount) * 4ull;
+            ++st.diskInFlight;
+            st.diskState[g] = kDiskInFlight;
+            m_diskLoader->Submit(std::move(req));
+            return true;
+        }
         // Covering ranges of every cluster of the group (contiguous in cooked files; gaps are read and ignored).
         std::uint32_t vBegin = 0xFFFFFFFFu, vEnd = 0, tBegin = 0xFFFFFFFFu, tEnd = 0;
         for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
@@ -8111,13 +10723,21 @@ namespace snan::viewer
         req.ref.triangleCount = tEnd - tBegin;
         req.vertexBegin = vBegin;
         req.triangleBegin = tBegin;
+        req.encodeBitstream = st.bitstream && gr.asset < st.assetBitstream.size() && st.assetBitstream[gr.asset] != 0u;
+        req.posExp = req.encodeBitstream ? st.assetPosExp[gr.asset] : 0;
         req.clusterSpans.reserve(static_cast<std::size_t>(gr.clusterCount) * 4u);
+        if (req.encodeBitstream) {
+            req.clusterLods.reserve(gr.clusterCount);
+        }
         for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
             const StreamCluster& sc = st.clusters[c];
             req.clusterSpans.push_back(sc.srcVertex - vBegin);
             req.clusterSpans.push_back(UnpackClusterVertexCount(sc.packedCounts));
             req.clusterSpans.push_back(sc.srcTriangle - tBegin);
             req.clusterSpans.push_back(UnpackClusterTriangleCount(sc.packedCounts));
+            if (req.encodeBitstream) {
+                req.clusterLods.push_back(c < st.clusterLod.size() ? st.clusterLod[c] : 0u);
+            }
         }
         st.diskInFlightBytes += static_cast<std::uint64_t>(req.ref.vertexCount) * sizeof(SnanGpuVertex) +
                                 static_cast<std::uint64_t>(req.ref.triangleCount) * 4u;
@@ -8143,7 +10763,11 @@ namespace snan::viewer
                 continue;
             }
             if (!r.ok) {
-                ++m_streamStats.diskReadErrors;
+                if (r.encodeRejected) {
+                    ++m_streamStats.bitstreamEncodeErrors;
+                } else {
+                    ++m_streamStats.diskReadErrors;
+                }
                 st.diskState[r.group] = kDiskFailed;   // the resident ancestor keeps rendering (crack-free)
                 continue;
             }
@@ -8160,6 +10784,8 @@ namespace snan::viewer
             payload.vertexWords = r.vertexWords;
             payload.triangleBegin = r.triangleBegin;
             payload.readyFrame = m_frameIndex;
+            payload.bitstream = r.bitstream;
+            payload.clusterOffsets = std::move(r.clusterOffsets);
             st.diskReadyBytes += payload.words.size() * 4u;
             st.diskReady[r.group] = std::move(payload);
             st.diskReadyOrder.emplace_back(r.group, m_frameIndex);
@@ -8253,7 +10879,7 @@ namespace snan::viewer
                         if (gr.speculative && rb.frameIndex >= gr.lastUsed) {
                             gr.speculative = false;
                             st.speculativeSlots -= gr.clusterCount;
-                            if (st.compact) {
+                            if (st.compact || st.compressedVramPool) {
                                 st.speculativeBytes = st.speculativeBytes >= gr.uploadBytes ? (st.speculativeBytes - gr.uploadBytes) : 0ull;
                             }
                             ++m_streamStats.totalPrefetchHits;
@@ -8294,6 +10920,7 @@ namespace snan::viewer
             m_streamStats.prefetchRequests = static_cast<std::uint32_t>(st.predicted.size());
             m_context->Unmap(rb.staging.Get(), 0);
             st.lastFeedbackFrame = st.haveFeedback ? std::max(st.lastFeedbackFrame, rb.frameIndex) : rb.frameIndex;
+            st.eyeFeedback[rb.eye] = rb.frameIndex;
             st.haveFeedback = true;
             ++m_streamStats.feedbackReadbacks;
         }
@@ -8367,6 +10994,28 @@ namespace snan::viewer
 
         std::vector<std::uint32_t> closureVerts;
         std::vector<std::uint32_t> closureTris;
+        std::vector<std::uint32_t> closureTier1Blocks;
+        auto gatherTier1Blocks = [&]() {
+            closureTier1Blocks.clear();
+            for (const std::uint32_t x : closure) {
+                const StreamGroup& gx = st.groups[x];
+                if (gx.disk) {
+                    const auto it = st.diskReady.find(x);
+                    if (it != st.diskReady.end() && it->second.bitstream &&
+                        it->second.clusterOffsets.size() == static_cast<std::size_t>(gx.clusterCount) + 1u) {
+                        for (std::uint32_t lc = 0u; lc < gx.clusterCount; ++lc) {
+                            const std::uint32_t wc = it->second.clusterOffsets[lc + 1u] - it->second.clusterOffsets[lc];
+                            closureTier1Blocks.push_back((wc + kTier1BlockWords - 1u) / kTier1BlockWords);
+                        }
+                    }
+                } else {
+                    for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                        const std::uint32_t wc = st.bitstreamClusterWords[c];
+                        closureTier1Blocks.push_back((wc + kTier1BlockWords - 1u) / kTier1BlockWords);
+                    }
+                }
+            }
+        };
         auto canEverFit = [](const CompactPoolAllocator& alloc, std::span<const std::uint32_t> counts) -> bool {
             std::array<std::uint32_t, CompactPoolAllocator::kAllClasses.size() + 1u> need{};
             for (const std::uint32_t c : counts) {
@@ -8385,11 +11034,83 @@ namespace snan::viewer
             return pages <= alloc.TotalPages();
         };
 
+        auto groupPcieUploadBytes = [&](std::uint32_t x) -> std::uint64_t {
+            const StreamGroup& gx = st.groups[x];
+            if (st.bitstream && gx.asset < st.assetBitstream.size() && st.assetBitstream[gx.asset] != 0u) {
+                if (gx.disk) {
+                    const auto it = st.diskReady.find(x);
+                    if (it != st.diskReady.end() && it->second.bitstream) {
+                        return static_cast<std::uint64_t>(it->second.words.size()) * 4ull +
+                               static_cast<std::uint64_t>(gx.clusterCount) * sizeof(BitstreamDecodeCmdGpu);
+                    }
+                } else {
+                    std::uint64_t compBytes = 0ull;
+                    for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                        compBytes += static_cast<std::uint64_t>(st.bitstreamClusterWords[c]) * 4ull +
+                                     sizeof(BitstreamDecodeCmdGpu);
+                    }
+                    return compBytes;
+                }
+            }
+            return gx.uploadBytes;
+        };
+
+        auto validateClosureBitstream = [&]() -> bool {
+            if (!st.bitstream) return true;
+            for (const std::uint32_t x : closure) {
+                const StreamGroup& gx = st.groups[x];
+                if (gx.asset >= st.assetBitstream.size() || !st.assetBitstream[gx.asset]) continue;
+                if (gx.disk) {
+                    const auto it = st.diskReady.find(x);
+                    bool valid = (it != st.diskReady.end() && it->second.bitstream &&
+                                  it->second.clusterOffsets.size() == static_cast<std::size_t>(gx.clusterCount) + 1u);
+                    if (valid) {
+                        const auto& p = it->second;
+                        for (std::uint32_t lc = 0; lc < gx.clusterCount; ++lc) {
+                            const std::uint32_t c = gx.clusterOffset + lc;
+                            const std::uint32_t off = p.clusterOffsets[lc];
+                            const std::uint32_t end = p.clusterOffsets[lc + 1u];
+                            const std::uint32_t vc = UnpackClusterVertexCount(st.clusters[c].packedCounts);
+                            const std::uint32_t tc = UnpackClusterTriangleCount(st.clusters[c].packedCounts);
+                            if (end < off || end > p.words.size() ||
+                                end - off < kBitstreamFixedClusterHeaderWords ||
+                                (p.words[off] & 0xFFu) != vc ||
+                                ((p.words[off] >> 8u) & 0xFFu) != tc ||
+                                (p.words[off + 9u] >> 16u) != (end - off)) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!valid) {
+                        if (it != st.diskReady.end()) {
+                            st.diskReadyBytes = st.diskReadyBytes >= it->second.words.size() * 4ull
+                                ? (st.diskReadyBytes - it->second.words.size() * 4ull) : 0ull;
+                            st.diskReady.erase(it);
+                        }
+                        st.diskState[x] = kDiskFailed;
+                        return false;
+                    }
+                } else {
+                    for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                        const std::uint32_t off = st.bitstreamClusterOffset[c];
+                        const std::uint32_t wc = st.bitstreamClusterWords[c];
+                        if (off == 0xFFFFFFFFu || wc < kBitstreamFixedClusterHeaderWords ||
+                            static_cast<std::size_t>(off) + wc > st.bitstreamWords.size()) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
         std::vector<std::uint32_t> deferred;
         constexpr std::uint32_t kMaxCompactBlockedSkip = 16u;
         for (int pass = 0; pass < 2; ++pass) {
             deferred.clear();
             bool exhaustedCold = false;
+            CompactColdBudget coldBudget{};
             std::uint32_t compactBlockedSkipped = 0u;
             std::size_t i = 0;
             for (; i < st.pending.size(); ++i) {
@@ -8408,7 +11129,6 @@ namespace snan::viewer
                 }
                 for (const std::uint32_t x : closure) {
                     const StreamGroup& gx = st.groups[x];
-                    bytes += gx.uploadBytes;
                     slotsNeeded += gx.clusterCount;
                     if (st.compact) {
                         for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
@@ -8417,8 +11137,10 @@ namespace snan::viewer
                         }
                     }
                 }
-                if (st.compact ? (!canEverFit(st.vertexAlloc, closureVerts) || !canEverFit(st.triangleAlloc, closureTris))
-                               : (slotsNeeded > st.slotCount)) {
+                if (st.compressedVramPool) {
+                    // Tier-1 compressed block fit is validated after disk payloads arrive (exact word counts).
+                } else if (st.compact ? (!canEverFit(st.vertexAlloc, closureVerts) || !canEverFit(st.triangleAlloc, closureTris))
+                                      : (slotsNeeded > st.slotCount)) {
                     ++m_streamStats.tooLargeThisFrame;
                     continue;   // can never fit this pool: the resident ancestor keeps rendering (crack-free)
                 }
@@ -8436,6 +11158,19 @@ namespace snan::viewer
                         continue;
                     }
                 }
+                if (!validateClosureBitstream()) {
+                    continue;   // fail-closed Layer 1: keep coarser resident cut, never set residency bit
+                }
+                if (st.compressedVramPool) {
+                    gatherTier1Blocks();
+                    if (!canEverFit(st.tier1Alloc, closureTier1Blocks)) {
+                        ++m_streamStats.tooLargeThisFrame;
+                        continue;
+                    }
+                }
+                for (const std::uint32_t x : closure) {
+                    bytes += groupPcieUploadBytes(x);
+                }
                 if (st.uploadedBytesThisFrame > 0 && st.uploadedBytesThisFrame + bytes > budget) {
                     m_streamStats.budgetBlockedThisFrame = true;
                     break;      // per-frame budget spent: continue next frame
@@ -8444,16 +11179,44 @@ namespace snan::viewer
                 for (const std::uint32_t x : closure) {
                     const StreamGroup& gx = st.groups[x];
                     for (std::uint32_t e = gx.parentOffset; e < gx.parentOffset + gx.parentCount; ++e) {
-                        if (st.groups[st.edges[e]].resident) {
-                            TouchGroup(st.edges[e], now);
+                        const std::uint32_t pe = st.edges[e];
+                        const StreamGroup& gp = st.groups[pe];
+                        if (gp.resident) {
+                            if (st.compact && coldBudget.computed && !gp.pinned && st.IsCold(gp.lastUsed, m_config.stereoFeedback)) {
+                                for (std::uint32_t c = gp.clusterOffset; c < gp.clusterOffset + gp.clusterCount; ++c) {
+                                    const std::uint64_t vu = st.vertexAlloc.HandleSlottedUnits(st.compactVHandles[c]);
+                                    const std::uint64_t tu = st.triangleAlloc.HandleSlottedUnits(st.compactTHandles[c]);
+                                    coldBudget.coldVUnits = coldBudget.coldVUnits >= vu ? (coldBudget.coldVUnits - vu) : 0ull;
+                                    coldBudget.coldTUnits = coldBudget.coldTUnits >= tu ? (coldBudget.coldTUnits - tu) : 0ull;
+                                }
+                            }
+                            TouchGroup(pe, now);
                         }
                     }
                 }
-                if (st.compact) {
+                if (st.compressedVramPool) {
+                    const auto bNeed = st.tier1Alloc.ComputeNeed(closureTier1Blocks);
+                    const bool fitsNow = st.tier1Alloc.CanAllocate(bNeed);
+                    if (!fitsNow && (exhaustedCold || !EvictForTier1Closure(bNeed, exhaustedCold))) {
+                        m_streamStats.poolBlockedThisFrame = true;
+                        deferred.push_back(g);
+                        if (++compactBlockedSkipped >= kMaxCompactBlockedSkip) {
+                            ++i;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!AllocateClosureTier1(closure)) {
+                        m_streamStats.poolBlockedThisFrame = true;
+                        deferred.push_back(g);
+                        ++i;
+                        break;
+                    }
+                } else if (st.compact) {
                     const auto vNeed = st.vertexAlloc.ComputeNeed(closureVerts);
                     const auto tNeed = st.triangleAlloc.ComputeNeed(closureTris);
                     const bool fitsNow = st.vertexAlloc.CanAllocate(vNeed) && st.triangleAlloc.CanAllocate(tNeed);
-                    if (!fitsNow && (exhaustedCold || !EvictForClosure(vNeed, tNeed, exhaustedCold))) {
+                    if (!fitsNow && (exhaustedCold || !EvictForClosure(vNeed, tNeed, coldBudget, exhaustedCold))) {
                         m_streamStats.poolBlockedThisFrame = true;
                         deferred.push_back(g);
                         if (++compactBlockedSkipped >= kMaxCompactBlockedSkip) {
@@ -8472,10 +11235,30 @@ namespace snan::viewer
                     m_streamStats.poolBlockedThisFrame = true;
                     break;      // pool saturated by geometry in use: keep the cut, retry when something cools down
                 }
-                for (const std::uint32_t x : closure) {
-                    MakeGroupResident(x);
+                for (std::size_t ci = 0; ci < closure.size(); ++ci) {
+                    const std::uint32_t x = closure[ci];
+                    const std::uint64_t xPcieBytes = groupPcieUploadBytes(x); // capture before MakeGroupResident consumes diskReady
+                    if (!MakeGroupResident(x)) {
+                        if (st.compressedVramPool) {
+                            for (std::size_t rem = ci + 1u; rem < closure.size(); ++rem) {
+                                const StreamGroup& grRem = st.groups[closure[rem]];
+                                for (std::uint32_t c = grRem.clusterOffset; c < grRem.clusterOffset + grRem.clusterCount; ++c) {
+                                    st.tier1Alloc.Free(st.tier1Handles[c]);
+                                }
+                            }
+                        } else if (st.compact) {
+                            for (std::size_t rem = ci + 1u; rem < closure.size(); ++rem) {
+                                const StreamGroup& grRem = st.groups[closure[rem]];
+                                for (std::uint32_t c = grRem.clusterOffset; c < grRem.clusterOffset + grRem.clusterCount; ++c) {
+                                    st.vertexAlloc.Free(st.compactVHandles[c]);
+                                    st.triangleAlloc.Free(st.compactTHandles[c]);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    st.uploadedBytesThisFrame += xPcieBytes;
                 }
-                st.uploadedBytesThisFrame += bytes;
             }
             // Read-ahead for the requests the upload budget postponed: their payloads load while this frame renders.
             if (st.anyDisk) {
@@ -8521,13 +11304,14 @@ namespace snan::viewer
             st.predicted.resize(count);
             for (const auto g : st.predicted) {
                 if (!left || !spare) break;
-                if (!st.compact && (st.freeSlots.size() <= reserve || st.speculativeSlots >= limit)) break;
+                if (!st.compact && !st.compressedVramPool && (st.freeSlots.size() <= reserve || st.speculativeSlots >= limit)) break;
                 if (st.groups[g].resident) continue;
                 ++st.visitEpoch;
                 closure.clear();
                 visit(visit, g);
                 if (closure.size() > left) continue;
-                std::uint64_t bytes = 0;
+                std::uint64_t poolBytes = 0;
+                std::uint64_t pcieBytes = 0;
                 std::uint32_t slots = 0;
                 bool failed = false;
                 if (st.compact) {
@@ -8536,7 +11320,8 @@ namespace snan::viewer
                 }
                 for (const auto x : closure) {
                     const StreamGroup& gx = st.groups[x];
-                    bytes += gx.uploadBytes;
+                    poolBytes += gx.uploadBytes;
+                    pcieBytes += groupPcieUploadBytes(x);
                     slots += gx.clusterCount;
                     failed |= gx.disk && st.diskState[x] == kDiskFailed;
                     if (st.compact) {
@@ -8546,14 +11331,31 @@ namespace snan::viewer
                         }
                     }
                 }
-                if (failed || bytes > spare) continue;
-                if (st.compact) {
+                if (failed || pcieBytes > spare) continue;
+                if (st.compressedVramPool) {
+                    const std::uint64_t byteReserve = (st.tier1PoolBytes + 7ull) / 8ull;
+                    const std::uint64_t usedBytes = static_cast<std::uint64_t>(st.tier1Alloc.UsedSlottedUnits()) * kTier1BlockWords * 4ull;
+                    const std::uint64_t freeBytes = st.tier1PoolBytes > usedBytes ? (st.tier1PoolBytes - usedBytes) : 0ull;
+                    std::uint64_t estCompBytes = 0ull;
+                    for (const auto x : closure) {
+                        const StreamGroup& gx = st.groups[x];
+                        if (gx.disk && st.diskState[x] != kDiskReady) {
+                            estCompBytes += std::max<std::uint64_t>(gx.uploadBytes / 3ull, 256ull);
+                        } else {
+                            estCompBytes += groupPcieUploadBytes(x);
+                        }
+                    }
+                    const std::uint64_t specLimitBytes = std::max<std::uint64_t>(5120ull, byteReserve * 3ull);
+                    if (estCompBytes + byteReserve > freeBytes || st.speculativeBytes + poolBytes > specLimitBytes) {
+                        continue;
+                    }
+                } else if (st.compact) {
                     const std::uint64_t byteReserve = (st.compactPoolBytes + 7ull) / 8ull;
                     const std::uint64_t usedBytes = static_cast<std::uint64_t>(st.vertexAlloc.UsedSlottedUnits()) * sizeof(SnanGpuVertex) +
                                                     static_cast<std::uint64_t>(st.triangleAlloc.UsedSlottedUnits()) * 4ull;
                     const std::uint64_t freeBytes = st.compactPoolBytes > usedBytes ? (st.compactPoolBytes - usedBytes) : 0ull;
                     const std::uint64_t specLimitBytes = std::max<std::uint64_t>(5120ull, byteReserve);
-                    if (bytes + byteReserve > freeBytes || st.speculativeBytes + bytes > specLimitBytes ||
+                    if (poolBytes + byteReserve > freeBytes || st.speculativeBytes + poolBytes > specLimitBytes ||
                         !st.vertexAlloc.CanAllocate(closureVerts) || !st.triangleAlloc.CanAllocate(closureTris)) {
                         continue;
                     }
@@ -8561,14 +11363,46 @@ namespace snan::viewer
                     continue;
                 }
                 if (st.anyDisk && closureOnDisk(false) &&
-                    (st.diskInFlight + closure.size() > 128u || st.diskInFlightBytes + bytes > (4u << 20u) ||
-                     st.diskReadyBytes + st.diskInFlightBytes + bytes > st.diskCacheCapBytes / 2u)) continue;
-                spare -= bytes;
+                    (st.diskInFlight + closure.size() > 128u || st.diskInFlightBytes + poolBytes > (4u << 20u) ||
+                     st.diskReadyBytes + st.diskInFlightBytes + poolBytes > st.diskCacheCapBytes / 2u)) continue;
+                if (st.anyDisk && closureOnDisk(true)) {
+                    spare -= pcieBytes;
+                    left -= static_cast<std::uint32_t>(closure.size());
+                    continue;
+                }
+                if (!validateClosureBitstream()) continue;
+                if (st.compressedVramPool) {
+                    gatherTier1Blocks();
+                    if (!st.tier1Alloc.CanAllocate(closureTier1Blocks) || !AllocateClosureTier1(closure)) continue;
+                } else if (st.compact && !AllocateClosureCompact(closure)) {
+                    continue;
+                }
+                spare -= pcieBytes;
                 left -= static_cast<std::uint32_t>(closure.size());
-                if (st.anyDisk && closureOnDisk(true)) continue;
-                if (st.compact && !AllocateClosureCompact(closure)) continue;
-                for (const auto x : closure) MakeGroupResident(x, true);
-                st.uploadedBytesThisFrame += bytes;
+                for (std::size_t ci = 0; ci < closure.size(); ++ci) {
+                    const std::uint32_t x = closure[ci];
+                    const std::uint64_t xPcieBytes = groupPcieUploadBytes(x); // capture before MakeGroupResident consumes diskReady
+                    if (!MakeGroupResident(x, true)) {
+                        if (st.compressedVramPool) {
+                            for (std::size_t rem = ci + 1u; rem < closure.size(); ++rem) {
+                                const StreamGroup& grRem = st.groups[closure[rem]];
+                                for (std::uint32_t c = grRem.clusterOffset; c < grRem.clusterOffset + grRem.clusterCount; ++c) {
+                                    st.tier1Alloc.Free(st.tier1Handles[c]);
+                                }
+                            }
+                        } else if (st.compact) {
+                            for (std::size_t rem = ci + 1u; rem < closure.size(); ++rem) {
+                                const StreamGroup& grRem = st.groups[closure[rem]];
+                                for (std::uint32_t c = grRem.clusterOffset; c < grRem.clusterOffset + grRem.clusterCount; ++c) {
+                                    st.vertexAlloc.Free(st.compactVHandles[c]);
+                                    st.triangleAlloc.Free(st.compactTHandles[c]);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    st.uploadedBytesThisFrame += xPcieBytes;
+                }
             }
         }
         // No retry of obsolete hints. The GPU refreshes them while useful.
@@ -8589,7 +11423,7 @@ namespace snan::viewer
             while (x != kNoGroup && st.freeSlots.size() < slotsNeeded) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
                     EvictGroup(x);
                 }
                 x = prev;
@@ -8600,6 +11434,7 @@ namespace snan::viewer
 
     bool D3D11NaniteRenderer::EvictForClosure(const CompactPoolAllocator::ClassNeed& vNeed,
                                               const CompactPoolAllocator::ClassNeed& tNeed,
+                                              CompactColdBudget& coldBudget,
                                               bool& exhaustedCold)
     {
         StreamingState& st = m_stream;
@@ -8613,14 +11448,115 @@ namespace snan::viewer
         if (fits()) {
             return true;
         }
-        for (int sweep = 0; sweep < 2; ++sweep) {
+
+        // Compute total evictable cold capacity ONCE per ProcessStreamingRequests pass (M1) and maintain
+        // it incrementally as groups warm or evict, avoiding repeated full-LRU walks under saturation.
+        if (!coldBudget.computed) {
+            coldBudget.computed = true;
+            coldBudget.coldVUnits = 0ull;
+            coldBudget.coldTUnits = 0ull;
+            for (std::uint32_t x = st.lruTail; x != kNoGroup; x = st.groups[x].lruPrev) {
+                const StreamGroup& gx = st.groups[x];
+                if (gx.resident && !gx.pinned && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
+                    for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                        coldBudget.coldVUnits += st.vertexAlloc.HandleSlottedUnits(st.compactVHandles[c]);
+                        coldBudget.coldTUnits += st.triangleAlloc.HandleSlottedUnits(st.compactTHandles[c]);
+                    }
+                }
+            }
+        }
+        if (coldBudget.coldVUnits == 0ull && coldBudget.coldTUnits == 0ull) {
+            exhaustedCold = true;
+            return false;
+        }
+        const std::uint64_t availV = static_cast<std::uint64_t>(st.vertexAlloc.CapacityUnits() - st.vertexAlloc.UsedSlottedUnits()) + coldBudget.coldVUnits;
+        const std::uint64_t availT = static_cast<std::uint64_t>(st.triangleAlloc.CapacityUnits() - st.triangleAlloc.UsedSlottedUnits()) + coldBudget.coldTUnits;
+        if (availV < st.vertexAlloc.TotalNeededSlottedUnits(vNeed) ||
+            availT < st.triangleAlloc.TotalNeededSlottedUnits(tNeed)) {
+            // Keep exhaustedCold=false so smaller closures in the queue can still evict cold groups.
+            return false;
+        }
+
+        auto evictTracked = [&](std::uint32_t gIdx) {
+            const StreamGroup& gr = st.groups[gIdx];
+            for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                const std::uint64_t vu = st.vertexAlloc.HandleSlottedUnits(st.compactVHandles[c]);
+                const std::uint64_t tu = st.triangleAlloc.HandleSlottedUnits(st.compactTHandles[c]);
+                coldBudget.coldVUnits = coldBudget.coldVUnits >= vu ? (coldBudget.coldVUnits - vu) : 0ull;
+                coldBudget.coldTUnits = coldBudget.coldTUnits >= tu ? (coldBudget.coldTUnits - tu) : 0ull;
+            }
+            EvictGroup(gIdx);
+        };
+
+        auto groupRelievesDeficit = [&](const StreamGroup& gx, std::uint32_t vDeficitMask, std::uint32_t tDeficitMask) -> bool {
+            const std::uint32_t vMinCls = vDeficitMask != 0u ? static_cast<std::uint32_t>(std::countr_zero(vDeficitMask)) : 32u;
+            const std::uint32_t tMinCls = tDeficitMask != 0u ? static_cast<std::uint32_t>(std::countr_zero(tDeficitMask)) : 32u;
+            for (std::uint32_t c = gx.clusterOffset; c < gx.clusterOffset + gx.clusterCount; ++c) {
+                if (vDeficitMask != 0u) {
+                    const CompactAllocHandle& vh = st.compactVHandles[c];
+                    const std::uint8_t cls = st.vertexAlloc.HandleClass(vh);
+                    if (cls != CompactPoolAllocator::kNoClass) {
+                        if (cls >= vMinCls) return true;
+                        std::uint32_t samePage = 0u;
+                        for (std::uint32_t c2 = gx.clusterOffset; c2 < gx.clusterOffset + gx.clusterCount; ++c2) {
+                            if (st.compactVHandles[c2].page == vh.page) ++samePage;
+                        }
+                        if (st.vertexAlloc.HandleFreesWholePage(vh, samePage)) return true;
+                    }
+                }
+                if (tDeficitMask != 0u) {
+                    const CompactAllocHandle& th = st.compactTHandles[c];
+                    const std::uint8_t cls = st.triangleAlloc.HandleClass(th);
+                    if (cls != CompactPoolAllocator::kNoClass) {
+                        if (cls >= tMinCls) return true;
+                        std::uint32_t samePage = 0u;
+                        for (std::uint32_t c2 = gx.clusterOffset; c2 < gx.clusterOffset + gx.clusterCount; ++c2) {
+                            if (st.compactTHandles[c2].page == th.page) ++samePage;
+                        }
+                        if (st.triangleAlloc.HandleFreesWholePage(th, samePage)) return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        // Stage 1: monotonicity-preserving targeted cold pass prioritizing victims that free a needed/borrowable
+        // size-class slot or empty a whole slab page (reusable by any size class).
+        std::uint32_t vDeficitMask = st.vertexAlloc.ComputeDeficitClassMask(vNeed);
+        std::uint32_t tDeficitMask = st.triangleAlloc.ComputeDeficitClassMask(tNeed);
+        for (std::uint32_t sweep = 0u; sweep < kMaxDagLevels; ++sweep) {
             std::uint32_t x = st.lruTail;
             bool evictedAny = false;
             while (x != kNoGroup) {
                 const StreamGroup& gx = st.groups[x];
                 const std::uint32_t prev = gx.lruPrev;
-                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && gx.lastUsed < st.lastFeedbackFrame) {
-                    EvictGroup(x);
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback) &&
+                    groupRelievesDeficit(gx, vDeficitMask, tDeficitMask)) {
+                    evictTracked(x);
+                    evictedAny = true;
+                    if (fits()) {
+                        return true;
+                    }
+                    vDeficitMask = st.vertexAlloc.ComputeDeficitClassMask(vNeed);
+                    tDeficitMask = st.triangleAlloc.ComputeDeficitClassMask(tNeed);
+                }
+                x = prev;
+            }
+            if (!evictedAny) {
+                break;
+            }
+        }
+
+        // Stage 2: general cold LRU fallback sweeping up to kMaxDagLevels (32) so deep cold DAG ancestors
+        // (depth 4..8 in Tamriel) are never stranded while freeing mixed pages across classes.
+        for (std::uint32_t sweep = 0u; sweep < kMaxDagLevels; ++sweep) {
+            std::uint32_t x = st.lruTail;
+            bool evictedAny = false;
+            while (x != kNoGroup) {
+                const StreamGroup& gx = st.groups[x];
+                const std::uint32_t prev = gx.lruPrev;
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
+                    evictTracked(x);
                     evictedAny = true;
                     if (fits()) {
                         return true;
@@ -8683,13 +11619,87 @@ namespace snan::viewer
         return true;
     }
 
+    bool D3D11NaniteRenderer::EvictForTier1Closure(const CompactPoolAllocator::ClassNeed& bNeed, bool& exhaustedCold)
+    {
+        StreamingState& st = m_stream;
+        if (!st.haveFeedback) {
+            exhaustedCold = true;
+            return false;
+        }
+        if (st.tier1Alloc.CanAllocate(bNeed)) {
+            return true;
+        }
+        for (int sweep = 0; sweep < 2; ++sweep) {
+            std::uint32_t x = st.lruTail;
+            bool evictedAny = false;
+            while (x != kNoGroup) {
+                const StreamGroup& gx = st.groups[x];
+                const std::uint32_t prev = gx.lruPrev;
+                if (gx.resident && !gx.pinned && gx.residentChildren == 0 && st.IsCold(gx.lastUsed, m_config.stereoFeedback)) {
+                    EvictGroup(x);
+                    evictedAny = true;
+                    if (st.tier1Alloc.CanAllocate(bNeed)) {
+                        return true;
+                    }
+                }
+                x = prev;
+            }
+            if (!evictedAny) break;
+        }
+        exhaustedCold = true;
+        return false;
+    }
+
+    bool D3D11NaniteRenderer::AllocateClosureTier1(std::span<const std::uint32_t> closure)
+    {
+        StreamingState& st = m_stream;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> byBlocks;
+        for (const std::uint32_t g : closure) {
+            const StreamGroup& gr = st.groups[g];
+            const DiskPayload* payload = nullptr;
+            if (gr.disk) {
+                const auto it = st.diskReady.find(g);
+                if (it != st.diskReady.end() && it->second.bitstream) payload = &it->second;
+            }
+            for (std::uint32_t lc = 0u; lc < gr.clusterCount; ++lc) {
+                const std::uint32_t c = gr.clusterOffset + lc;
+                std::uint32_t wc = 0u;
+                if (payload && lc + 1u < payload->clusterOffsets.size()) {
+                    wc = payload->clusterOffsets[lc + 1u] - payload->clusterOffsets[lc];
+                } else if (!gr.disk && c < st.bitstreamClusterWords.size()) {
+                    wc = st.bitstreamClusterWords[c];
+                }
+                const std::uint32_t blks = wc ? ((wc + kTier1BlockWords - 1u) / kTier1BlockWords) : 0u;
+                byBlocks.emplace_back(blks, c);
+            }
+        }
+        std::sort(byBlocks.begin(), byBlocks.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        bool ok = true;
+        for (const auto& [blks, c] : byBlocks) {
+            if (!st.tier1Alloc.Allocate(blks, st.tier1Handles[c])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (const auto& [blks, c] : byBlocks) {
+                (void)blks;
+                st.tier1Alloc.Free(st.tier1Handles[c]);
+            }
+            return false;
+        }
+        return true;
+    }
+
     void D3D11NaniteRenderer::EvictGroup(std::uint32_t g)
     {
         StreamingState& st = m_stream;
         StreamGroup& gr = st.groups[g];
         for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
             StreamCluster& sc = st.clusters[c];
-            if (st.compact) {
+            if (st.compressedVramPool) {
+                st.tier1Alloc.Free(st.tier1Handles[c]);
+            } else if (st.compact) {
                 st.vertexAlloc.Free(st.compactVHandles[c]);
                 st.triangleAlloc.Free(st.compactTHandles[c]);
             } else if (sc.slot != 0xFFFFFFFFu) {
@@ -8699,7 +11709,7 @@ namespace snan::viewer
         }
         if (gr.speculative) {
             st.speculativeSlots -= gr.clusterCount;
-            if (st.compact) {
+            if (st.compact || st.compressedVramPool) {
                 st.speculativeBytes = st.speculativeBytes >= gr.uploadBytes ? (st.speculativeBytes - gr.uploadBytes) : 0ull;
             }
             gr.speculative = false;
@@ -8722,7 +11732,7 @@ namespace snan::viewer
         ++m_streamStats.totalEvicted;
     }
 
-    void D3D11NaniteRenderer::MakeGroupResident(std::uint32_t g, bool speculative)
+    bool D3D11NaniteRenderer::MakeGroupResident(std::uint32_t g, bool speculative)
     {
         StreamingState& st = m_stream;
         StreamGroup& gr = st.groups[g];
@@ -8732,25 +11742,64 @@ namespace snan::viewer
             payloadIt = st.diskReady.find(g);
             payload = payloadIt != st.diskReady.end() ? &payloadIt->second : nullptr;
         }
-        if (st.compact) {
+        bool allUploaded = true;
+        if (st.compressedVramPool) {
+            for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                assert(st.tier1Handles[c].Valid());
+                if (!QueueClusterUpload(c, gr.asset, c - gr.clusterOffset, payload)) {
+                    allUploaded = false;
+                    break;
+                }
+            }
+            if (!allUploaded) {
+                for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                    st.tier1Alloc.Free(st.tier1Handles[c]);
+                }
+            }
+        } else if (st.compact) {
             for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
                 assert(st.compactVHandles[c].Valid() && st.compactTHandles[c].Valid());
-                QueueClusterUpload(c, payload);
+                if (!QueueClusterUpload(c, gr.asset, c - gr.clusterOffset, payload)) {
+                    allUploaded = false;
+                    break;
+                }
+            }
+            if (!allUploaded) {
+                for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
+                    st.vertexAlloc.Free(st.compactVHandles[c]);
+                    st.triangleAlloc.Free(st.compactTHandles[c]);
+                }
             }
         } else {
+            std::uint32_t allocatedEnd = gr.clusterOffset;
             for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
                 st.clusters[c].slot = st.freeSlots.back();
                 st.freeSlots.pop_back();
-                QueueClusterUpload(c, payload);
+                allocatedEnd = c + 1u;
+                if (!QueueClusterUpload(c, gr.asset, c - gr.clusterOffset, payload)) {
+                    allUploaded = false;
+                    break;
+                }
+            }
+            if (!allUploaded) {
+                for (std::uint32_t c = gr.clusterOffset; c < allocatedEnd; ++c) {
+                    if (st.clusters[c].slot != 0xFFFFFFFFu) {
+                        st.freeSlots.push_back(st.clusters[c].slot);
+                        st.clusters[c].slot = 0xFFFFFFFFu;
+                    }
+                }
             }
         }
         if (gr.disk) {
-            // The payload now lives in the upload batch / GPU pool: free the CPU copy (re-read from disk after eviction).
+            // The payload now lives in the upload batch / GPU pool (or failed upload): free the CPU copy so retry is clean.
             if (payloadIt != st.diskReady.end()) {
                 st.diskReadyBytes -= payloadIt->second.words.size() * 4u;
                 st.diskReady.erase(payloadIt);
             }
             st.diskState[g] = kDiskNone;
+        }
+        if (!allUploaded) {
+            return false;
         }
         gr.resident = true;
         SetResidentBit(g, true);
@@ -8767,7 +11816,7 @@ namespace snan::viewer
             else st.lruHead = g;
             st.lruTail = g;
             st.speculativeSlots += gr.clusterCount;
-            if (st.compact) st.speculativeBytes += gr.uploadBytes;
+            if (st.compact || st.compressedVramPool) st.speculativeBytes += gr.uploadBytes;
             ++m_streamStats.prefetchedThisFrame;
             ++m_streamStats.totalPrefetched;
         } else {
@@ -8779,14 +11828,203 @@ namespace snan::viewer
         ++st.residentCount;
         ++m_streamStats.streamedInThisFrame;
         ++m_streamStats.totalStreamedIn;
+        return true;
     }
 
-    void D3D11NaniteRenderer::QueueClusterUpload(std::uint32_t clusterIndex, const DiskPayload* payload)
+    bool D3D11NaniteRenderer::QueueClusterUpload(std::uint32_t clusterIndex, std::uint32_t assetIndex,
+                                                  std::uint32_t localClusterIndex, const DiskPayload* payload)
     {
         StreamingState& st = m_stream;
         const StreamCluster& sc = st.clusters[clusterIndex];
         const std::uint32_t vc = UnpackClusterVertexCount(sc.packedCounts);
         const std::uint32_t tc = UnpackClusterTriangleCount(sc.packedCounts);
+        if (st.compressedVramPool) {
+            std::span<const std::uint32_t> bsRec;
+            if (payload && payload->bitstream && localClusterIndex + 1u < payload->clusterOffsets.size()) {
+                const std::uint32_t off = payload->clusterOffsets[localClusterIndex];
+                const std::uint32_t end = payload->clusterOffsets[localClusterIndex + 1u];
+                if (end >= off && end <= payload->words.size()) {
+                    bsRec = std::span<const std::uint32_t>(payload->words).subspan(off, end - off);
+                }
+            } else if (!payload && clusterIndex < st.bitstreamClusterOffset.size()) {
+                const std::uint32_t off = st.bitstreamClusterOffset[clusterIndex];
+                const std::uint32_t wc = st.bitstreamClusterWords[clusterIndex];
+                if (off != 0xFFFFFFFFu && static_cast<std::size_t>(off) + wc <= st.bitstreamWords.size()) {
+                    bsRec = std::span<const std::uint32_t>(st.bitstreamWords).subspan(off, wc);
+                }
+            }
+            const auto recWords = static_cast<std::uint32_t>(bsRec.size());
+            const CompactAllocHandle& h = st.tier1Handles[clusterIndex];
+            const std::uint32_t dstWordOff = m_decodedCache.tier1PinnedWords + h.offset * kTier1BlockWords;
+            const bool validRec = !bsRec.empty() && recWords >= kBitstreamFixedClusterHeaderWords &&
+                                  recWords <= 4095u && recWords <= st.uploadDataCapacityWords &&
+                                  (bsRec[0] & 0xFFu) == vc && ((bsRec[0] >> 8u) & 0xFFu) == tc &&
+                                  (bsRec[9] >> 16u) == recWords &&
+                                  h.Valid() && dstWordOff <= m_decodedCache.tier1TotalWords &&
+                                  recWords <= m_decodedCache.tier1TotalWords - dstWordOff;
+            if (!validRec || !m_decodedCache.csCompressedUpload || !m_streamUploadCmds.buffer) {
+                return false;
+            }
+            if (st.batchMode != UploadBatchMode::None && st.batchMode != UploadBatchMode::CompressedTier1) {
+                DispatchStreamUploads();
+            }
+            if (st.batchCmds >= st.uploadCmdCapacity || st.batchWords + recWords > st.uploadDataCapacityWords) {
+                DispatchStreamUploads();
+            }
+            if (!st.mappedData) {
+                D3D11_MAPPED_SUBRESOURCE md{}, mc{};
+                if (FAILED(m_context->Map(m_streamUploadData.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &md))) {
+                    return false;
+                }
+                if (FAILED(m_context->Map(m_streamUploadCmds.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
+                    m_context->Unmap(m_streamUploadData.buffer.Get(), 0);
+                    return false;
+                }
+                st.mappedData = static_cast<std::uint32_t*>(md.pData);
+                st.mappedCmds = static_cast<std::uint32_t*>(mc.pData);
+                st.batchMode = UploadBatchMode::CompressedTier1;
+                st.batchCmds = 0u;
+                st.batchWords = 0u;
+            }
+            std::uint32_t* cmd = st.mappedCmds + static_cast<std::size_t>(st.batchCmds) * 4u;
+            cmd[0] = clusterIndex;
+            cmd[1] = dstWordOff;
+            cmd[2] = st.batchWords;
+            cmd[3] = (recWords & 0xFFFu) | (assetIndex << 12u);
+            std::memcpy(st.mappedData + st.batchWords, bsRec.data(), static_cast<std::size_t>(recWords) * 4u);
+            st.batchWords += recWords;
+            ++st.batchCmds;
+
+            m_streamStats.bitstreamCompressedUploadBytes += static_cast<std::uint64_t>(recWords) * 4ull + 16ull;
+            m_streamStats.bitstreamUncompressedUploadBytes += static_cast<std::uint64_t>(vc) * sizeof(SnanGpuVertex) +
+                                                              static_cast<std::uint64_t>(tc) * 4ull + 16ull;
+            ++m_streamStats.bitstreamTranscodedClusters;
+            m_streamStats.bitstreamTranscodedTriangles += tc;
+            return true;
+        }
+        const std::uint32_t dstVOff = st.pinnedVertices + (st.compact ? st.compactVHandles[clusterIndex].offset : sc.slot * st.slotVertices);
+        const std::uint32_t dstTOff = st.pinnedTriangles + (st.compact ? st.compactTHandles[clusterIndex].offset : sc.slot * st.slotTriangles);
+        const std::uint32_t totalPoolV = st.pinnedVertices + (st.compact ? st.poolVertices : st.slotCount * st.slotVertices);
+        const std::uint32_t totalPoolT = st.pinnedTriangles + (st.compact ? st.poolTriangles : st.slotCount * st.slotTriangles);
+
+        const bool isBitstreamCluster = st.bitstream && assetIndex < st.assetBitstream.size() && st.assetBitstream[assetIndex] != 0u;
+        std::span<const std::uint32_t> bsRec;
+        if (isBitstreamCluster) {
+            if (payload && payload->bitstream && localClusterIndex + 1u < payload->clusterOffsets.size()) {
+                const std::uint32_t off = payload->clusterOffsets[localClusterIndex];
+                const std::uint32_t end = payload->clusterOffsets[localClusterIndex + 1u];
+                if (end >= off && end <= payload->words.size()) {
+                    bsRec = std::span<const std::uint32_t>(payload->words).subspan(off, end - off);
+                }
+            } else if (!payload && clusterIndex < st.bitstreamClusterOffset.size()) {
+                const std::uint32_t off = st.bitstreamClusterOffset[clusterIndex];
+                const std::uint32_t wc = st.bitstreamClusterWords[clusterIndex];
+                if (off != 0xFFFFFFFFu && static_cast<std::size_t>(off) + wc <= st.bitstreamWords.size()) {
+                    bsRec = std::span<const std::uint32_t>(st.bitstreamWords).subspan(off, wc);
+                }
+            }
+
+            const bool dstFits = (dstVOff <= totalPoolV && vc <= totalPoolV - dstVOff) &&
+                                 (dstTOff <= totalPoolT && tc <= totalPoolT - dstTOff);
+            const bool recFits = !bsRec.empty() && bsRec.size() <= st.uploadDataCapacityWords &&
+                                 bsRec.size() >= kBitstreamFixedClusterHeaderWords &&
+                                 (bsRec[0] & 0xFFu) == vc && ((bsRec[0] >> 8u) & 0xFFu) == tc &&
+                                 (bsRec[9] >> 16u) == bsRec.size();
+            if (!m_forceBitstreamCpuFallbackForTests && dstFits && recFits && m_csBitstreamDecode && m_streamBitstreamCmds.buffer) {
+                if (st.batchMode == UploadBatchMode::Scatter) {
+                    DispatchStreamUploads();
+                }
+                const auto recWords = static_cast<std::uint32_t>(bsRec.size());
+                if (st.batchCmds >= st.bitstreamUploadCmdCapacity || st.batchWords + recWords > st.uploadDataCapacityWords) {
+                    DispatchStreamUploads();
+                }
+                if (!st.mappedData) {
+                    D3D11_MAPPED_SUBRESOURCE md{}, mc{};
+                    if (SUCCEEDED(m_context->Map(m_streamUploadData.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &md))) {
+                        if (SUCCEEDED(m_context->Map(m_streamBitstreamCmds.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
+                            st.mappedData = static_cast<std::uint32_t*>(md.pData);
+                            st.mappedBitstreamCmds = static_cast<BitstreamDecodeCmdGpu*>(mc.pData);
+                            st.batchMode = UploadBatchMode::Bitstream;
+                            st.batchCmds = 0;
+                            st.batchWords = 0;
+                        } else {
+                            m_context->Unmap(m_streamUploadData.buffer.Get(), 0);
+                        }
+                    }
+                }
+                if (st.mappedData && st.mappedBitstreamCmds && st.batchMode == UploadBatchMode::Bitstream) {
+                    BitstreamDecodeCmdGpu cmd{};
+                    cmd.clusterIndex = clusterIndex;
+                    cmd.dstVertexOffset = dstVOff;
+                    cmd.dstTriangleOffset = dstTOff;
+                    cmd.srcWordOffset = st.batchWords;
+                    cmd.srcWordLimit = st.batchWords + recWords;
+                    cmd.dstVertexCapacity = totalPoolV;
+                    cmd.dstTriangleCapacity = totalPoolT;
+                    cmd.flags = kBitstreamDecodeFlagPatchCluster;
+                    if (assetIndex < st.canopies.size() && st.canopies[assetIndex].density > 0.f) {
+                        const TreeCanopy& cp = st.canopies[assetIndex];
+                        std::copy_n(cp.center, 3, cmd.canopyCenter);
+                        cmd.canopyDensity = cp.density;
+                        std::copy_n(cp.inverse, 3, cmd.canopyInverse);
+                    }
+                    st.mappedBitstreamCmds[st.batchCmds] = cmd;
+                    std::memcpy(st.mappedData + st.batchWords, bsRec.data(), static_cast<std::size_t>(recWords) * 4u);
+                    st.batchWords += recWords;
+                    ++st.batchCmds;
+
+                    m_streamStats.bitstreamCompressedUploadBytes += static_cast<std::uint64_t>(recWords) * 4ull + sizeof(BitstreamDecodeCmdGpu);
+                    m_streamStats.bitstreamUncompressedUploadBytes += static_cast<std::uint64_t>(vc) * sizeof(SnanGpuVertex) +
+                                                                      static_cast<std::uint64_t>(tc) * 4ull + 16ull;
+                    ++m_streamStats.bitstreamTranscodedClusters;
+                    m_streamStats.bitstreamTranscodedTriangles += tc;
+                    return true;
+                }
+            }
+            // Crack-free fallback for bitstream cluster: decode via CPU reference codec BEFORE mapping/writing any scatter command.
+            // If fallback decode fails (or record is missing), return false immediately so residency is withheld (fail-closed).
+            ++m_streamStats.bitstreamFallbackClusters;
+        }
+
+        std::vector<SnanGpuVertex> decodedFbV;
+        std::vector<std::uint32_t> decodedFbT;
+        const void* srcV = nullptr;
+        const void* srcT = nullptr;
+        if (isBitstreamCluster) {
+            if (bsRec.empty()) {
+                return false;
+            }
+            BitstreamCanopyParams cpParams{};
+            const BitstreamCanopyParams* cpPtr = nullptr;
+            if (assetIndex < st.canopies.size() && st.canopies[assetIndex].density > 0.f) {
+                std::copy_n(st.canopies[assetIndex].center, 3, cpParams.center);
+                std::copy_n(st.canopies[assetIndex].inverse, 3, cpParams.inverse);
+                cpParams.density = st.canopies[assetIndex].density;
+                cpPtr = &cpParams;
+            }
+            if (!DecodeClusterBitstream(bsRec, decodedFbV, decodedFbT, cpPtr) ||
+                decodedFbV.size() != vc || decodedFbT.size() != tc) {
+                return false;
+            }
+            srcV = decodedFbV.data();
+            srcT = decodedFbT.data();
+        } else if (payload && !payload->bitstream) {
+            srcV = payload->words.data() + static_cast<std::size_t>(sc.srcVertex - payload->vertexBegin) * 8u;
+            srcT = payload->words.data() + payload->vertexWords + (sc.srcTriangle - payload->triangleBegin);
+        } else if (static_cast<std::size_t>(sc.srcVertex) + vc <= st.vertices.size() && static_cast<std::size_t>(sc.srcTriangle) + tc <= st.triangles.size()) {
+            srcV = st.vertices.data() + sc.srcVertex;
+            srcT = st.triangles.data() + sc.srcTriangle;
+        } else {
+            return false;
+        }
+
+        // Uncompressed / fallback scatter path (StreamScatterCS).
+        if (st.batchMode == UploadBatchMode::Bitstream) {
+            DispatchStreamUploads();
+        }
+        if (!EnsureScatterCmdBuffer()) {
+            return false;
+        }
         const std::uint32_t words = vc * 8u + tc;
         if (st.batchCmds >= st.uploadCmdCapacity || st.batchWords + words > st.uploadDataCapacityWords) {
             DispatchStreamUploads();
@@ -8794,39 +12032,28 @@ namespace snan::viewer
         if (!st.mappedData) {
             D3D11_MAPPED_SUBRESOURCE md{}, mc{};
             if (FAILED(m_context->Map(m_streamUploadData.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &md))) {
-                return;
+                return false;
             }
             if (FAILED(m_context->Map(m_streamUploadCmds.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mc))) {
                 m_context->Unmap(m_streamUploadData.buffer.Get(), 0);
-                return;
+                return false;
             }
             st.mappedData = static_cast<std::uint32_t*>(md.pData);
             st.mappedCmds = static_cast<std::uint32_t*>(mc.pData);
+            st.batchMode = UploadBatchMode::Scatter;
             st.batchCmds = 0;
             st.batchWords = 0;
         }
         std::uint32_t* cmd = st.mappedCmds + static_cast<std::size_t>(st.batchCmds) * 4u;
         cmd[0] = clusterIndex;
-        cmd[1] = st.pinnedVertices + (st.compact ? st.compactVHandles[clusterIndex].offset : sc.slot * st.slotVertices);
-        cmd[2] = st.pinnedTriangles + (st.compact ? st.compactTHandles[clusterIndex].offset : sc.slot * st.slotTriangles);
+        cmd[1] = dstVOff;
+        cmd[2] = dstTOff;
         cmd[3] = st.batchWords;
-        const void* srcV = nullptr;
-        const void* srcT = nullptr;
-        if (payload) {
-            srcV = payload->words.data() + static_cast<std::size_t>(sc.srcVertex - payload->vertexBegin) * 8u;
-            srcT = payload->words.data() + payload->vertexWords + (sc.srcTriangle - payload->triangleBegin);
-        } else if (static_cast<std::size_t>(sc.srcVertex) + vc <= st.vertices.size() && static_cast<std::size_t>(sc.srcTriangle) + tc <= st.triangles.size()) {
-            srcV = st.vertices.data() + sc.srcVertex;
-            srcT = st.triangles.data() + sc.srcTriangle;
-        }
-        if (srcV && srcT) {
-            std::memcpy(st.mappedData + st.batchWords, srcV, static_cast<std::size_t>(vc) * sizeof(SnanGpuVertex));
-            std::memcpy(st.mappedData + st.batchWords + vc * 8u, srcT, static_cast<std::size_t>(tc) * 4u);
-        } else {
-            std::memset(st.mappedData + st.batchWords, 0, static_cast<std::size_t>(words) * 4u);   // never reached: disk groups upload only with a payload
-        }
+        std::memcpy(st.mappedData + st.batchWords, srcV, static_cast<std::size_t>(vc) * sizeof(SnanGpuVertex));
+        std::memcpy(st.mappedData + st.batchWords + vc * 8u, srcT, static_cast<std::size_t>(tc) * 4u);
         st.batchWords += words;
         ++st.batchCmds;
+        return true;
     }
 
     void D3D11NaniteRenderer::DispatchStreamUploads()
@@ -8835,27 +12062,99 @@ namespace snan::viewer
         if (!st.mappedData) {
             return;
         }
+        const UploadBatchMode mode = st.batchMode;
         m_context->Unmap(m_streamUploadData.buffer.Get(), 0);
-        m_context->Unmap(m_streamUploadCmds.buffer.Get(), 0);
+        if (mode == UploadBatchMode::Bitstream && st.mappedBitstreamCmds) {
+            m_context->Unmap(m_streamBitstreamCmds.buffer.Get(), 0);
+        } else if (st.mappedCmds) {
+            m_context->Unmap(m_streamUploadCmds.buffer.Get(), 0);
+        }
         st.mappedData = nullptr;
         st.mappedCmds = nullptr;
+        st.mappedBitstreamCmds = nullptr;
+        st.batchMode = UploadBatchMode::None;
         if (st.batchCmds == 0) {
             return;
         }
-        SetDispatchConstants(0u, { st.batchCmds });
-        ID3D11Buffer* cbs[2] = { m_frameCb.Get(), m_dispatchCb.Get() };
-        m_context->CSSetConstantBuffers(0, 2, cbs);
-        ID3D11ShaderResourceView* srvs[2] = { m_streamUploadCmds.srv.Get(), m_streamUploadData.srv.Get() };
-        m_context->CSSetShaderResources(0, 2, srvs);
-        ID3D11UnorderedAccessView* uavs[3] = { m_vertices.uav.Get(), m_triangles.uav.Get(), m_clusters.uav.Get() };
-        m_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
-        m_context->CSSetShader(m_csStreamScatter.Get(), nullptr, 0);
-        Dispatch2D(st.batchCmds);
-        ID3D11ShaderResourceView* nullSrvs[2] = {};
-        ID3D11UnorderedAccessView* nullUavs[3] = {};
-        m_context->CSSetShaderResources(0, 2, nullSrvs);
-        m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
-        m_context->CSSetShader(nullptr, nullptr, 0);
+
+        if (mode == UploadBatchMode::CompressedTier1) {
+            DecodedCacheConstants c{};
+            c.uploadCmdCount = st.batchCmds;
+            UpdateDecodedCacheCB(c);
+            ID3D11Buffer* dcCb = m_decodedCache.cb.Get();
+            m_context->CSSetConstantBuffers(4, 1, &dcCb);
+            ID3D11ShaderResourceView* srvs[2] = { m_streamUploadCmds.srv.Get(), m_streamUploadData.srv.Get() };
+            m_context->CSSetShaderResources(0, 2, srvs);
+            ID3D11UnorderedAccessView* uavs[2] = {
+                m_decodedCache.compressedVramWords.uav.Get(),
+                m_decodedCache.compressedClusterMeta.uav.Get()
+            };
+            m_context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+            m_context->CSSetShader(m_decodedCache.csCompressedUpload.Get(), nullptr, 0);
+            Dispatch2D(st.batchCmds);
+            ID3D11ShaderResourceView* nullSrvs[2] = {};
+            ID3D11UnorderedAccessView* nullUavs[2] = {};
+            m_context->CSSetShaderResources(0, 2, nullSrvs);
+            m_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+            m_context->CSSetShader(nullptr, nullptr, 0);
+            ID3D11Buffer* nullCb = nullptr;
+            m_context->CSSetConstantBuffers(4, 1, &nullCb);
+        } else if (mode == UploadBatchMode::Bitstream) {
+            ResolveBitstreamTimings(false);
+            BitstreamTimingSlot* ts = nullptr;
+            if (m_config.enableTimestamps) {
+                for (std::size_t k = 0; k < m_bitstreamTiming.size(); ++k) {
+                    auto& cand = m_bitstreamTiming[(m_bitstreamTimingCursor + k) % m_bitstreamTiming.size()];
+                    if (!cand.pending && cand.disjoint && cand.start && cand.end) {
+                        ts = &cand;
+                        m_bitstreamTimingCursor = static_cast<std::uint32_t>((m_bitstreamTimingCursor + k + 1u) % m_bitstreamTiming.size());
+                        break;
+                    }
+                }
+            }
+            if (ts) {
+                m_context->Begin(ts->disjoint.Get());
+                m_context->End(ts->start.Get());
+            } else if (m_config.enableTimestamps) {
+                ++m_streamStats.bitstreamTranscodeDroppedSamples;
+            }
+            SetDispatchConstants(0u, { st.batchCmds });
+            ID3D11Buffer* cbs[2] = { m_frameCb.Get(), m_dispatchCb.Get() };
+            m_context->CSSetConstantBuffers(0, 2, cbs);
+            ID3D11ShaderResourceView* srvs[2] = { m_streamBitstreamCmds.srv.Get(), m_streamUploadData.srv.Get() };
+            m_context->CSSetShaderResources(0, 2, srvs);
+            ID3D11UnorderedAccessView* uavs[3] = { m_vertices.uav.Get(), m_triangles.uav.Get(), m_clusters.uav.Get() };
+            m_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+            m_context->CSSetShader(m_csBitstreamDecode.Get(), nullptr, 0);
+            Dispatch2D(st.batchCmds);
+            ID3D11ShaderResourceView* nullSrvs[2] = {};
+            ID3D11UnorderedAccessView* nullUavs[3] = {};
+            m_context->CSSetShaderResources(0, 2, nullSrvs);
+            m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+            m_context->CSSetShader(nullptr, nullptr, 0);
+            if (ts) {
+                m_context->End(ts->end.Get());
+                m_context->End(ts->disjoint.Get());
+                ts->pending = true;
+                ts->retired = false;
+                ts->frameIndex = m_frameIndex;
+            }
+        } else {
+            SetDispatchConstants(0u, { st.batchCmds });
+            ID3D11Buffer* cbs[2] = { m_frameCb.Get(), m_dispatchCb.Get() };
+            m_context->CSSetConstantBuffers(0, 2, cbs);
+            ID3D11ShaderResourceView* srvs[2] = { m_streamUploadCmds.srv.Get(), m_streamUploadData.srv.Get() };
+            m_context->CSSetShaderResources(0, 2, srvs);
+            ID3D11UnorderedAccessView* uavs[3] = { m_vertices.uav.Get(), m_triangles.uav.Get(), m_clusters.uav.Get() };
+            m_context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+            m_context->CSSetShader(m_csStreamScatter.Get(), nullptr, 0);
+            Dispatch2D(st.batchCmds);
+            ID3D11ShaderResourceView* nullSrvs[2] = {};
+            ID3D11UnorderedAccessView* nullUavs[3] = {};
+            m_context->CSSetShaderResources(0, 2, nullSrvs);
+            m_context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+            m_context->CSSetShader(nullptr, nullptr, 0);
+        }
         st.batchCmds = 0;
         st.batchWords = 0;
     }
@@ -8926,6 +12225,14 @@ namespace snan::viewer
         GeometryStreamingStats& s = m_streamStats;
         const StreamingState& st = m_stream;
         s.enabled = st.enabled;
+        s.compressedVramPool = st.compressedVramPool;
+        if (st.compressedVramPool) {
+            s.compressedPinnedVramMB = static_cast<double>(m_decodedCache.tier1PinnedWords) * 4.0 / 1048576.0;
+            s.compressedPoolVramMB = static_cast<double>(m_decodedCache.tier1PoolWords) * 4.0 / 1048576.0;
+            s.decodedCacheVramMB = static_cast<double>(m_decodedCache.decodedCacheBytes) / 1048576.0;
+            s.decodedCacheSlotsTotal = m_decodedCache.usableSlots;
+            s.pinnedMB = s.compressedPinnedVramMB;
+        }
         if (!st.enabled) {
             return;
         }
@@ -8934,12 +12241,22 @@ namespace snan::viewer
         s.residentGroups = st.residentCount;
         s.pinnedRootGroups = st.pinnedCount;
         s.pendingRequests = static_cast<std::uint32_t>(st.pending.size());
-        s.poolSlotsTotal = st.compact ? 0u : st.slotCount;
-        s.poolSlotsUsed = st.compact ? st.vertexAlloc.LiveAllocations() : (st.slotCount - static_cast<std::uint32_t>(st.freeSlots.size()));
-        s.slotVertices = st.slotVertices;
-        s.slotTriangles = st.slotTriangles;
-        s.compactPool = st.compact;
-        if (st.compact) {
+        s.poolSlotsTotal = (st.compact || st.compressedVramPool) ? 0u : st.slotCount;
+        s.poolSlotsUsed = st.compressedVramPool ? st.tier1Alloc.LiveAllocations()
+                        : (st.compact ? st.vertexAlloc.LiveAllocations() : (st.slotCount - static_cast<std::uint32_t>(st.freeSlots.size())));
+        s.slotVertices = st.compressedVramPool ? m_decodedCache.slotVertices : st.slotVertices;
+        s.slotTriangles = st.compressedVramPool ? m_decodedCache.slotTriangles : st.slotTriangles;
+        s.compactPool = st.compact || st.compressedVramPool;
+        if (st.compressedVramPool) {
+            s.compactVertexPagesUsed = st.tier1Alloc.ActivePages();
+            s.compactVertexPagesTotal = st.tier1Alloc.TotalPages();
+            s.compactTrianglePagesUsed = 0u;
+            s.compactTrianglePagesTotal = 0u;
+            s.compactExactBytes = static_cast<std::uint64_t>(st.tier1Alloc.UsedExactUnits()) * kTier1BlockWords * 4ull;
+            s.compactSlottedBytes = static_cast<std::uint64_t>(st.tier1Alloc.UsedSlottedUnits()) * kTier1BlockWords * 4ull;
+            s.poolUsedMB = static_cast<double>(s.compactSlottedBytes) / 1048576.0;
+            s.poolBudgetMB = static_cast<double>(st.tier1PoolBytes) / 1048576.0;
+        } else if (st.compact) {
             s.compactVertexPagesUsed = st.vertexAlloc.ActivePages();
             s.compactVertexPagesTotal = st.vertexAlloc.TotalPages();
             s.compactTrianglePagesUsed = st.triangleAlloc.ActivePages();
@@ -8968,7 +12285,10 @@ namespace snan::viewer
         s.diskPayloadsReady = static_cast<std::uint32_t>(st.diskReady.size());
         s.diskReadyMB = static_cast<double>(st.diskReadyBytes) / 1048576.0;
         s.openFileHandles = m_diskLoader ? m_diskLoader->OpenHandles() : 0u;
-        s.cpuBackingStoreMB = (static_cast<double>(st.vertices.capacity()) * sizeof(SnanGpuVertex) + static_cast<double>(st.triangles.capacity()) * 4.0) /
+        s.bitstreamCompression = st.bitstream;
+        s.cpuBackingStoreMB = (static_cast<double>(st.vertices.capacity()) * sizeof(SnanGpuVertex) +
+                               static_cast<double>(st.triangles.capacity()) * 4.0 +
+                               static_cast<double>(st.bitstreamWords.capacity()) * 4.0) /
                               1048576.0;
     }
 
@@ -8990,9 +12310,10 @@ namespace snan::viewer
         std::vector<std::uint32_t> residentChildren(groupCount, 0u);
         std::uint64_t usedSlots = 0, speculativeSlots = 0, speculativeGroups = 0, speculativeBytes = 0;
         std::uint32_t resident = 0;
-        std::vector<std::uint8_t> slotSeen(st.compact ? 0u : st.slotCount, 0u);
+        std::vector<std::uint8_t> slotSeen((st.compact || st.compressedVramPool) ? 0u : st.slotCount, 0u);
         std::vector<std::pair<std::uint32_t, std::uint32_t>> vIntervals;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> tIntervals;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> tier1Intervals;
         for (std::uint32_t g = 0; g < groupCount; ++g) {
             const StreamGroup& gr = st.groups[g];
             const bool bit = ((st.residencyBits[g >> 5u] >> (g & 31u)) & 1u) != 0u;
@@ -9023,7 +12344,19 @@ namespace snan::viewer
             if (!gr.pinned) {
                 for (std::uint32_t c = gr.clusterOffset; c < gr.clusterOffset + gr.clusterCount; ++c) {
                     const StreamCluster& sc = st.clusters[c];
-                    if (st.compact) {
+                    if (st.compressedVramPool) {
+                        const CompactAllocHandle& h = st.tier1Handles[c];
+                        if (!h.Valid()) {
+                            return "compressed Tier-1 cluster " + std::to_string(c) + " holds invalid slab handle";
+                        }
+                        if (h.exactCount > 0u) {
+                            if (static_cast<std::uint64_t>(h.offset) + h.exactCount > st.tier1Alloc.CapacityUnits()) {
+                                return "compressed Tier-1 cluster " + std::to_string(c) + " block interval out of bounds";
+                            }
+                            tier1Intervals.emplace_back(h.offset, h.offset + h.exactCount);
+                        }
+                        ++usedSlots;
+                    } else if (st.compact) {
                         const std::uint32_t vc = UnpackClusterVertexCount(sc.packedCounts);
                         const std::uint32_t tc = UnpackClusterTriangleCount(sc.packedCounts);
                         const CompactAllocHandle& vh = st.compactVHandles[c];
@@ -9061,14 +12394,25 @@ namespace snan::viewer
             }
         }
         if (speculativeSlots != st.speculativeSlots ||
-            (st.compact && speculativeBytes != st.speculativeBytes) ||
+            ((st.compact || st.compressedVramPool) && speculativeBytes != st.speculativeBytes) ||
             speculativeGroups + m_streamStats.totalPrefetchHits + m_streamStats.prefetchDiscards != m_streamStats.totalPrefetched) {
             return "prefetch accounting mismatch";
         }
         if (resident != st.residentCount) {
             return "resident group count mismatch";
         }
-        if (st.compact) {
+        if (st.compressedVramPool) {
+            if (const std::string be = st.tier1Alloc.Validate(); !be.empty()) return be;
+            if (tier1Intervals.size() != st.tier1Alloc.LiveAllocations()) {
+                return "compressed Tier-1 live allocation count mismatch";
+            }
+            std::sort(tier1Intervals.begin(), tier1Intervals.end());
+            for (std::size_t i = 1; i < tier1Intervals.size(); ++i) {
+                if (tier1Intervals[i - 1].second > tier1Intervals[i].first) {
+                    return "compressed Tier-1 block interval overlap detected";
+                }
+            }
+        } else if (st.compact) {
             if (const std::string ve = st.vertexAlloc.Validate(); !ve.empty()) return ve;
             if (const std::string te = st.triangleAlloc.Validate(); !te.empty()) return te;
             if (vIntervals.size() != st.vertexAlloc.LiveAllocations() || tIntervals.size() != st.triangleAlloc.LiveAllocations()) {
@@ -9896,7 +13240,7 @@ namespace snan::viewer
         auto* cellMask = t.composite ? GrassCellMask(t.composite->grassCellVisibleBitmask) : m_cellMask.srv.Get();
         if (!cellMask) return;
         GrassConstants gc{};
-        gc.mipBiasRow = m_native.mipBiasRow;
+        gc.mipBiasIndex = m_native.mipBiasIndex;
         gc.brightnessScale = m_grassBrightness;
         gc.saturationScale = m_grassSaturation;
         gc.maxDistance = gs.maxDistance;
@@ -9911,7 +13255,8 @@ namespace snan::viewer
         gc.workgroupCount = gs.workgroupCount;
         gc.chunkCapacity = std::max(m_config.grassChunkCapacity, 1024u);
         // Only the private single-sample target with an exact pixel mapping can use center-sample bounds.
-        const bool centers = t.depthSrv == m_depthSrv.Get() && t.viewport.TopLeftX == 0 && t.viewport.TopLeftY == 0 &&
+        const bool centers = t.depthSrv == m_depthSrv.Get() && t.viewport.TopLeftX == std::floor(t.viewport.TopLeftX) &&
+            t.viewport.TopLeftY == std::floor(t.viewport.TopLeftY) &&
             t.viewport.Width == float(m_viewW) && t.viewport.Height == float(m_viewH);
         gc.hizValid = hizValid ? (1u | (m_grassYawBounds.srv ? 2u : 0u) | (centers ? 4u : 0u)) : 0u;
         // t13 belongs to the grass pass here. A missing field or optional allocation
@@ -9942,7 +13287,7 @@ namespace snan::viewer
         ID3D11Buffer* cbs[4] = { m_frameCb.Get(), nullptr, nullptr, m_grassCb.Get() };
         m_context->CSSetConstantBuffers(0, 4, cbs);
         ID3D11ShaderResourceView* srvs[9] = { m_grassInstances.srv.Get(), m_grassMeshes.srv.Get(), m_grassDescriptors.srv.Get(), m_grassYawBounds.srv.Get(), nullptr, nullptr,
-                                              nullptr, cellMask, m_hizSrvAll.Get() };
+                                              nullptr, cellMask, Hiz().srvAll.Get() };
         m_context->CSSetShaderResources(0, 9, srvs);
         ID3D11UnorderedAccessView* uavs[4] = { m_grassVisible.uav.Get(), m_grassStats.uav.Get(),
             m_grassArgs.uav.Get(), stableCards ? m_candidates.uav.Get() : nullptr };

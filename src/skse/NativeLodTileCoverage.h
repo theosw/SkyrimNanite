@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -179,6 +180,30 @@ namespace detail {
     return ParsedNativeLodTile{worldName, *fp};
 }
 
+// Keep the outer extent in world units as well as the conservative cell mask.
+// A cliff reaching partway into a cell doesn't replace everything in that cell.
+struct NativeLodExtent {
+    double left{std::numeric_limits<double>::max()}, bottom{std::numeric_limits<double>::max()};
+    double right{std::numeric_limits<double>::lowest()}, top{std::numeric_limits<double>::lowest()};
+
+    void Include(double x0, double y0, double x1, double y1) noexcept {
+        left = std::min(left, x0);
+        bottom = std::min(bottom, y0);
+        right = std::max(right, x1);
+        top = std::max(top, y1);
+    }
+    bool operator==(const NativeLodExtent&) const = default;
+};
+
+class NativeLodBorderCache;
+struct NativeLodBorder {
+    NativeLodTileFootprint tile;
+    NativeLodExtent extent;
+    // Only the render thread touches this member. Detach drops the registry's
+    // reference, while an in-flight draw keeps its own reference to the block.
+    std::shared_ptr<NativeLodBorderCache> cache;
+};
+
 // Compact, immutable-after-Finalize spatial occupancy index of cells touched by cooked
 // Nanite geometry in a loaded worldspace.
 //
@@ -200,6 +225,27 @@ class NativeLodTileCoverage {
     void MarkCell(std::int32_t cx, std::int32_t cy) {
         if (cx < -32768 || cx > 32767 || cy < -32768 || cy > 32767)
             return;
+        extent_.Include(cx * kCellSize, cy * kCellSize, (cx + 1) * kCellSize, (cy + 1) * kCellSize);
+        SetCellBit(cx, cy);
+    }
+
+    // Only mixed tiles straddling the outer edge by at least a full cell
+    // qualify. Sparse interior cells, lakes and holes are not native permits.
+    [[nodiscard]] std::optional<NativeLodExtent> BorderExtent(const NativeLodTileFootprint& tile) const noexcept {
+        if (!IsValid() || !tile.Valid())
+            return std::nullopt;
+        const auto step = static_cast<std::int32_t>(tile.level);
+        const bool straddles = extent_.left >= (tile.cellX + 1) * kCellSize ||
+                               extent_.bottom >= (tile.cellY + 1) * kCellSize ||
+                               extent_.right <= (tile.cellX + step - 1) * kCellSize ||
+                               extent_.top <= (tile.cellY + step - 1) * kCellSize;
+        if (straddles && OverlapsFootprint(tile))
+            return extent_;
+        return std::nullopt;
+    }
+
+  private:
+    void SetCellBit(std::int32_t cx, std::int32_t cy) {
         if (InDenseGrid(cx, cy)) {
             const std::size_t bx = static_cast<std::size_t>(cx + kGridHalf);
             const std::size_t by = static_cast<std::size_t>(cy + kGridHalf);
@@ -216,6 +262,7 @@ class NativeLodTileCoverage {
         finalized_ = false;
     }
 
+  public:
     // Marks every cell overlapping the world-space XY AABB [minX, maxX] x [minY, maxY].
     // Uses half-open cell intervals [cx*4096, (cx+1)*4096): a non-degenerate box ending
     // cleanly at an exact boundary (e.g. [0, 4096]) marks only cell 0, while [0, 4096.01]
@@ -442,6 +489,7 @@ class NativeLodTileCoverage {
 
         const auto [minCx, maxCx] = axisRange(minX, maxX);
         const auto [minCy, maxCy] = axisRange(minY, maxY);
+        extent_.Include(minX, minY, maxX, maxY);
         if ((maxCx - minCx) >= kMaxInstanceSpanCells || (maxCy - minCy) >= kMaxInstanceSpanCells) {
             const auto midCx = static_cast<std::int32_t>(std::clamp(std::floor(0.5 * (minX + maxX) / kCellSize), -32768.0, 32767.0));
             const auto midCy = static_cast<std::int32_t>(std::clamp(std::floor(0.5 * (minY + maxY) / kCellSize), -32768.0, 32767.0));
@@ -450,11 +498,12 @@ class NativeLodTileCoverage {
         }
         for (std::int32_t cy = minCy; cy <= maxCy; ++cy) {
             for (std::int32_t cx = minCx; cx <= maxCx; ++cx) {
-                MarkCell(cx, cy);
+                SetCellBit(cx, cy);
             }
         }
     }
 
+    NativeLodExtent extent_;
     std::uint32_t worldspaceFormId_{};
     std::string worldEditorId_;
     std::array<std::uint32_t, static_cast<std::size_t>(kGridSide * kGridSide / 32)> denseBits_{};
@@ -565,10 +614,8 @@ struct NativeObjectLodDrawQuery {
 // maintaining flat sorted pointer sets for fast Draw()-time lookup.
 //
 // - Never dereferences stored addresses (compares opaque uintptr_t values only).
-// - Zero lock & zero ancestor walk on densely populated worlds (e.g. Tamriel) where
-//   HasPreservedTiles() is false.
-// - Highest-to-lowest ancestor evaluation ensures a known occupied/mixed block root
-//   always suppresses its entire subtree.
+// - Zero lock & zero ancestor walk when there are no empty or border blocks.
+// - The highest registered ancestor owns the decision, including partial draws.
 class NativeLodTileRegistry {
   public:
     static constexpr std::size_t kMaxLoggedTilesPerDataset = 32u;
@@ -580,6 +627,7 @@ class NativeLodTileRegistry {
         std::uint32_t instances{};
         std::uint32_t attachedForWorld{};
         std::uint32_t preservedForWorld{};
+        std::uint32_t bordersForWorld{};
         std::vector<NativeLodTileFootprint> newlyPreservedTiles;
     };
 
@@ -596,10 +644,10 @@ class NativeLodTileRegistry {
             return std::nullopt;
         }
         const std::unique_lock lock(gate_);
-        const AttachedBlock next{worldspaceFormId, *footprint};
-        if (const auto it = attachedBlocks_.find(nodeAddr); it != attachedBlocks_.end() && it->second == next)
+        if (const auto it = attachedBlocks_.find(nodeAddr); it != attachedBlocks_.end() &&
+            it->second.worldspaceFormId == worldspaceFormId && it->second.footprint == *footprint)
             return std::nullopt;
-        attachedBlocks_[nodeAddr] = next;
+        attachedBlocks_[nodeAddr] = {worldspaceFormId, *footprint, {}};
         std::vector<NativeLodTileFootprint> newly;
         RebuildLocked(&newly);
         for (const auto& fp : newly) {
@@ -655,6 +703,7 @@ class NativeLodTileRegistry {
             report.instances = coverage_->InstanceCount();
         }
         RebuildLocked(&report.newlyPreservedTiles, &report.attachedForWorld, &report.preservedForWorld);
+        report.bordersForWorld = borderCount_;
         return report;
     }
 
@@ -662,21 +711,31 @@ class NativeLodTileRegistry {
         return hasPreserved_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] bool HasDrawCandidates() const noexcept {
+        return hasCandidates_.load(std::memory_order_acquire);
+    }
+
     // Evaluates an object LOD geometry's ancestor chain (ancestors[0] = geometry,
     // ancestors.back() = highest node below lodObjectRoot).
-    // Returns true ONLY if the draw belongs to a confirmed empty-footprint tile.
+    // True permits the whole draw. A false result with a border permits only
+    // independently verified components of this particular attached shape.
     [[nodiscard]] bool ShouldPreserveAncestors(std::span<const std::uintptr_t> ancestors,
                                                std::span<const std::string_view> ancestorNames = {},
-                                               bool allowNameFallback = false) const noexcept {
-        if (!allowNameFallback && !hasPreserved_.load(std::memory_order_acquire))
+                                               bool allowNameFallback = false,
+                                               std::shared_ptr<NativeLodBorder>* border = nullptr) const noexcept {
+        if (border) border->reset();
+        if (!allowNameFallback && !HasDrawCandidates())
             return false;
         const std::shared_lock lock(gate_);
         if (forceSuppress_ || !coverage_ || !coverage_->IsValid())
             return false;
         for (std::size_t i = ancestors.size(); i > 0u; --i) {
             const std::uintptr_t addr = ancestors[i - 1u];
-            if (detail::ContainsSortedAddr(suppressedRoots_, suppressedMin_, suppressedMax_, addr))
+            if (detail::ContainsSortedAddr(suppressedRoots_, suppressedMin_, suppressedMax_, addr)) {
+                if (border && borderCount_)
+                    *border = attachedBlocks_.find(addr)->second.border;
                 return false;
+            }
             if (detail::ContainsSortedAddr(preservedRoots_, preservedMin_, preservedMax_, addr))
                 return true;
         }
@@ -705,13 +764,15 @@ class NativeLodTileRegistry {
         preservedMin_ = suppressedMin_ = UINTPTR_MAX;
         preservedMax_ = suppressedMax_ = 0u;
         hasPreserved_.store(false, std::memory_order_release);
+        borderCount_ = 0;
+        hasCandidates_.store(false, std::memory_order_release);
     }
 
   private:
     struct AttachedBlock {
         std::uint32_t worldspaceFormId{};
         NativeLodTileFootprint footprint;
-        bool operator==(const AttachedBlock&) const = default;
+        std::shared_ptr<NativeLodBorder> border;
     };
 
     void RebuildLocked(std::vector<NativeLodTileFootprint>* outNewlyPreserved,
@@ -723,11 +784,13 @@ class NativeLodTileRegistry {
         preservedMax_ = suppressedMax_ = 0u;
         std::uint32_t attachedForWorld = 0u;
         std::uint32_t preservedForWorld = 0u;
+        borderCount_ = 0;
 
         if (!forceSuppress_ && coverage_ && coverage_->IsValid()) {
             const std::uint32_t activeWorld = coverage_->WorldspaceFormId();
-            for (const auto& [addr, info] : attachedBlocks_) {
+            for (auto& [addr, info] : attachedBlocks_) {
                 if (info.worldspaceFormId != activeWorld) {
+                    info.border.reset();
                     suppressedRoots_.push_back(addr);
                     continue;
                 }
@@ -739,6 +802,7 @@ class NativeLodTileRegistry {
                     .tile = info.footprint,
                 };
                 if (DecideNativeObjectLodDraw(coverage_.get(), q) == NativeObjectLodDecision::PreserveEmptyTile) {
+                    info.border.reset();
                     preservedRoots_.push_back(addr);
                     ++preservedForWorld;
                     if (outNewlyPreserved && loggedPreservedTiles_.size() < kMaxLoggedTilesPerDataset &&
@@ -748,12 +812,19 @@ class NativeLodTileRegistry {
                         outNewlyPreserved->push_back(info.footprint);
                     }
                 } else {
+                    if (auto extent = coverage_->BorderExtent(info.footprint)) {
+                        if (!info.border || info.border->extent != *extent)
+                            info.border = std::make_shared<NativeLodBorder>(info.footprint, *extent);
+                        ++borderCount_;
+                    } else {
+                        info.border.reset();
+                    }
                     suppressedRoots_.push_back(addr);
                 }
             }
         } else {
-            for (const auto& [addr, info] : attachedBlocks_) {
-                (void)info;
+            for (auto& [addr, info] : attachedBlocks_) {
+                info.border.reset();
                 suppressedRoots_.push_back(addr);
             }
         }
@@ -772,6 +843,7 @@ class NativeLodTileRegistry {
             suppressedMax_ = suppressedRoots_.back();
         }
         hasPreserved_.store(!preservedRoots_.empty(), std::memory_order_release);
+        hasCandidates_.store(!preservedRoots_.empty() || borderCount_ != 0, std::memory_order_release);
         if (outAttachedForWorld)
             *outAttachedForWorld = attachedForWorld;
         if (outPreservedForWorld)
@@ -789,6 +861,8 @@ class NativeLodTileRegistry {
     std::uintptr_t preservedMin_{UINTPTR_MAX}, preservedMax_{0u};
     std::uintptr_t suppressedMin_{UINTPTR_MAX}, suppressedMax_{0u};
     std::atomic<bool> hasPreserved_{false};
+    std::atomic<bool> hasCandidates_{false};
+    std::uint32_t borderCount_{};
     std::vector<NativeLodTileFootprint> loggedPreservedTiles_;
 };
 

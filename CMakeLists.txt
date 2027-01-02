@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.4.5
+    VERSION 0.5.0
     LANGUAGES C CXX
 )
 
@@ -16,6 +16,7 @@ option(SNAN_BUILD_STAGE1 "Build Stage 1 standalone D3D11 Nanite viewer" ON)
 option(SNAN_BUILD_WORLD "Build Stage 2a ESM/BSA world scanner" ON)
 option(SNAN_BUILD_PIPELINE "Build Stage 2c Tamriel cooker & distant texture atlas" ON)
 option(SNAN_BUILD_PLUGIN "Build Stage 2b SkyrimNanite SKSE plugin DLL (Steam and GOG)" ON)
+option(SNAN_VR "Also support Skyrim VR 1.4.15 in the SKSE plugin (experimental)" OFF)
 option(SNAN_BUILD_TESTS "Build Catch2 unit and GPU tests" ON)
 option(SNAN_HARDWARE_TESTS "Build and register standalone hardware D3D11 tests (includes debug devices)" OFF)
 
@@ -70,12 +71,16 @@ find_package(spdlog CONFIG REQUIRED)
 # Shared binary & GPU data format library (zero heavy deps)
 # ---------------------------------------------------------------------------
 add_library(SkyrimNaniteFormat STATIC
+    src/core/ClusterBitstreamCodec.h
+    src/core/ClusterBitstreamCodec.cpp
     src/core/Quantization.h
     src/core/SgrsFormat.h
     src/core/SgrsFormat.cpp
     src/core/ShadowBatchFormat.h
     src/core/SnanFormat.h
     src/core/SnanFormat.cpp
+    src/core/SnanV2Format.h
+    src/core/SnanV2Format.cpp
 )
 
 target_include_directories(SkyrimNaniteFormat
@@ -146,6 +151,14 @@ if(SNAN_BUILD_STAGE0 OR SNAN_BUILD_PIPELINE OR SNAN_BUILD_PLUGIN)
         target_link_libraries(snan_cook PRIVATE SkyrimNaniteCore)
         if(MSVC)
             target_compile_options(snan_cook PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
+        endif()
+
+        add_executable(snan_repack_v2
+            src/tools/snan_repack_v2/main.cpp
+        )
+        target_link_libraries(snan_repack_v2 PRIVATE SkyrimNaniteFormat)
+        if(MSVC)
+            target_compile_options(snan_repack_v2 PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
     endif()
 endif()
@@ -407,7 +420,7 @@ endif()
 if(SNAN_BUILD_PLUGIN)
     set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
     set(ENABLE_SKYRIM_AE ON CACHE BOOL "" FORCE)
-    set(ENABLE_SKYRIM_VR OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SKYRIM_VR ${SNAN_VR} CACHE BOOL "" FORCE)
     set(SKSE_SUPPORT_XBYAK OFF CACHE BOOL "" FORCE)
     set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 
@@ -462,6 +475,7 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/SettingsPanel.cpp
         src/skse/GroundNoiseSwap.h
         src/skse/GroundNoiseSwap.cpp
+        src/skse/OnVisibleHook.h
         src/skse/TerrainHandoff.h
         src/skse/TerrainHandoff.cpp
         src/skse/ActiveStaticShadowRegistry.h
@@ -555,7 +569,7 @@ if(SNAN_BUILD_TESTS)
     endfunction()
 
     if(SNAN_BUILD_STAGE0)
-        add_executable(SkyrimNaniteStage0Tests tests/DagBuilderTests.cpp tests/StaticMeshCutTests.cpp)
+        add_executable(SkyrimNaniteStage0Tests tests/DagBuilderTests.cpp tests/StaticMeshCutTests.cpp tests/ClusterBitstreamTests.cpp tests/SnanV2FormatTests.cpp)
         target_link_libraries(SkyrimNaniteStage0Tests PRIVATE SkyrimNaniteCore Catch2::Catch2WithMain)
         if(MSVC)
             target_compile_options(SkyrimNaniteStage0Tests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
@@ -566,7 +580,7 @@ if(SNAN_BUILD_TESTS)
     endif()
 
     if(SNAN_BUILD_STAGE1)
-        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/VirtualTerrainLightingTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp tests/UnifiedVisBufferTests.cpp tests/StreamedMaterialsTests.cpp tests/BvhAndCompactPoolTests.cpp)
+        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/VirtualTerrainLightingTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp tests/UnifiedVisBufferTests.cpp tests/StreamedMaterialsTests.cpp tests/BvhAndCompactPoolTests.cpp tests/BitstreamGpuDecodeTests.cpp tests/CompressedVramPoolTests.cpp)
         target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteStage1Tests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
@@ -626,7 +640,7 @@ if(SNAN_BUILD_TESTS)
             src/pipeline/MountainCasterTests.cpp
             src/pipeline/CityHouseTests.cpp
             src/autocook/AutoCookTests.cpp)
-        target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib nifly)
+        target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib SkyrimNaniteWorldCodecs nifly)
         target_compile_definitions(SkyrimNanitePipelineTests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
             target_compile_options(SkyrimNanitePipelineTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)

@@ -55,6 +55,9 @@ class SeasonTracker {
     }
 
     [[nodiscard]] bool Detected() const { return detected_; }
+    // Settings is published once at DataLoaded. Handoff need not read the
+    // mutable calendar or save state, or acquire the season lock per frame.
+    [[nodiscard]] bool CanSwapBases() const noexcept { return Detected() && mode_ >= 1 && mode_ <= 5; }
     [[nodiscard]] bool Forced() const { return forced_ >= Winter && forced_ <= Autumn && mode_ && mode_ <= 5; }
     // SoS 1.8.6 exports GetCurrentSeasonType under BOTH names. From 1.9.0
     // GetSeasonOverride returns the override itself (0 = none, 1..4 = season).

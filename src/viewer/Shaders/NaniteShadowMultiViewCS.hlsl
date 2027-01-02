@@ -19,9 +19,16 @@
 #define SHADOW_DAG_FLAG_DOUBLE_SIDED 2u
 #define SHADOW_DAG_FLAG_ALPHA_BLEND  64u
 
+#ifndef NANITE_SHADOW_WPO
+#define NANITE_SHADOW_WPO 0
+#endif
+
 #define SHADOW_DAG_INST_NON_UNIFORM  1u
 #define SHADOW_DAG_INST_DOUBLE_SIDED 2u
 #define SHADOW_DAG_INST_ALPHA_TEST   4u
+#if NANITE_SHADOW_WPO
+#define SHADOW_DAG_INST_TREE_SWAY    8u
+#endif
 
 #define MV_FLAG_PACKED_VIEW_MASK     1u  // ActiveShadowIndices[tid] = (viewMask << 24) | instIdx
 
@@ -119,7 +126,7 @@ struct ShadowDagMaterialGpu // 16 bytes
     uint  pad;
 };
 
-struct ShadowViewParams // 320 bytes (16-byte aligned; supports ortho cascades, persp spots, VR stereo eyes, paraboloid)
+struct ShadowViewParams // 320 bytes default (352 bytes with NANITE_SHADOW_WPO=1; 16-byte aligned)
 {
     row_major float4x4 ViewProjRel;
     float3 PosAdjust;
@@ -144,6 +151,10 @@ struct ShadowViewParams // 320 bytes (16-byte aligned; supports ortho cascades, 
     float  QuadHeight;
     uint   ViewPad0;
     uint   ViewPad1;
+#if NANITE_SHADOW_WPO
+    float4 TreeWind;            // xy = wind dir, z = sway amplitude (0 = off), w = time (s)
+    float4 WpoCameraAndCutoff;  // xy = camera XY, z = TreeSwayDisableDistance (0 = no cutoff), w = 0
+#endif
 };
 
 cbuffer ShadowDagSceneCB : register(b0)
@@ -207,6 +218,28 @@ float3 TransformDagPoint(ShadowDagInstanceGpu inst, float3 p)
     const float4 p1 = float4(p, 1.0f);
     return float3(dot(inst.worldRow0, p1), dot(inst.worldRow1, p1), dot(inst.worldRow2, p1));
 }
+
+#if NANITE_SHADOW_WPO
+float ShadowSwayPadInView(uint v, ShadowDagInstanceGpu inst)
+{
+    if ((inst.flags & SHADOW_DAG_INST_TREE_SWAY) == 0u || Views[v].TreeWind.z <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float fade = 1.0f;
+    if (Views[v].WpoCameraAndCutoff.z > 1e-3f)
+    {
+        const float2 originXY = float2(inst.worldRow0.w, inst.worldRow1.w);
+        fade = 1.0f - smoothstep(Views[v].WpoCameraAndCutoff.z * 0.80f, Views[v].WpoCameraAndCutoff.z,
+                                 length(originXY - Views[v].WpoCameraAndCutoff.xy));
+        if (fade <= 0.0f)
+        {
+            return 0.0f;
+        }
+    }
+    return 1.6f * Views[v].TreeWind.z * fade;
+}
+#endif
 
 float3 TransformDagDir(ShadowDagInstanceGpu inst, float3 d)
 {
@@ -402,8 +435,14 @@ void CSMultiViewInstanceCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                         continue;
                     }
                     const bool skipInstSphere = (Views[v0].ViewFlags & MV_VIEW_FLAG_SKIP_INST_CULL) != 0u;
+#if NANITE_SHADOW_WPO
+                    const float swayPad0 = ShadowSwayPadInView(v0, inst);
+                    if ((skipInstSphere || SphereInView(v0, inst.worldSphere.xyz, inst.worldSphere.w + swayPad0)) &&
+                        OrthoSphereTouchesDirtyView(v0, inst.worldSphere.xyz, inst.worldSphere.w + swayPad0))
+#else
                     if ((skipInstSphere || SphereInView(v0, inst.worldSphere.xyz, inst.worldSphere.w)) &&
                         OrthoSphereTouchesDirtyView(v0, inst.worldSphere.xyz, inst.worldSphere.w))
+#endif
                     {
                         candViews |= 1u << v0;
                         if (Views[v0].OrthoErrorWorld <= 0.0f)
@@ -624,8 +663,13 @@ void CSMultiViewGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                     continue;
                 }
                 if (GroupExceedsErrorInView(vg, grp.error, grpCenterW, grpRadiusW, inst.maxScale) &&
+#if NANITE_SHADOW_WPO
+                    SphereInView(vg, grpCenterW, grpRadiusW + ShadowSwayPadInView(vg, inst)) &&
+                    OrthoSphereTouchesDirtyView(vg, grpCenterW, grpRadiusW + ShadowSwayPadInView(vg, inst)))
+#else
                     SphereInView(vg, grpCenterW, grpRadiusW) &&
                     OrthoSphereTouchesDirtyView(vg, grpCenterW, grpRadiusW))
+#endif
                 {
                     grpViewMask |= 1u << vg;
                 }
@@ -703,7 +747,12 @@ void CSMultiViewGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                         {
                             continue;
                         }
+#if NANITE_SHADOW_WPO
+                        const float swayPadV = ShadowSwayPadInView(v, inst);
+                        if (!SphereInView(v, clCenterW, clRadiusW + swayPadV))
+#else
                         if (!SphereInView(v, clCenterW, clRadiusW))
+#endif
                         {
                             continue;
                         }
@@ -719,7 +768,15 @@ void CSMultiViewGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                             const float3 localE = 0.5f * (cl.aabbMax - cl.aabbMin);
                             const float3 worldC = TransformDagPoint(inst, localC);
                             const float3 ndcC = mul(float4(worldC - Views[v].PosAdjust, 1.0f), vp).xyz * invW;
+#if NANITE_SHADOW_WPO
+                            float3 ndcE = abs(ax0) * localE.x + abs(ax1) * localE.y + abs(ax2) * localE.z;
+                            if (swayPadV > 0.0f)
+                            {
+                                ndcE += swayPadV * float3(length(vp._11_21_31), length(vp._12_22_32), length(vp._13_23_33)) * abs(invW);
+                            }
+#else
                             const float3 ndcE = abs(ax0) * localE.x + abs(ax1) * localE.y + abs(ax2) * localE.z;
+#endif
                             const float3 ndcMin = ndcC - ndcE;
                             const float3 ndcMax = ndcC + ndcE;
                             const float pxMin = (ndcMin.x * 0.5f + 0.5f) * Views[v].QuadWidth;
@@ -733,7 +790,11 @@ void CSMultiViewGroupClusterCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex
                                 continue;
                             }
                         }
+#if NANITE_SHADOW_WPO
+                        if (hasCone && swayPadV == 0.0f && Views[v].EnableConeCull != 0u)
+#else
                         if (hasCone && Views[v].EnableConeCull != 0u)
+#endif
                         {
                             const float3 viewDir = Views[v].OrthoErrorWorld > 0.0f
                                 ? Views[v].LightRayDir
@@ -997,8 +1058,14 @@ void CSMultiViewCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             continue;
         }
         const bool skipInstSphere = (Views[vi].ViewFlags & MV_VIEW_FLAG_SKIP_INST_CULL) != 0u;
+#if NANITE_SHADOW_WPO
+        const float swayPadI = ShadowSwayPadInView(vi, inst);
+        if ((skipInstSphere || SphereInView(vi, inst.worldSphere.xyz, inst.worldSphere.w + swayPadI)) &&
+            OrthoSphereTouchesDirtyView(vi, inst.worldSphere.xyz, inst.worldSphere.w + swayPadI))
+#else
         if ((skipInstSphere || SphereInView(vi, inst.worldSphere.xyz, inst.worldSphere.w)) &&
             OrthoSphereTouchesDirtyView(vi, inst.worldSphere.xyz, inst.worldSphere.w))
+#endif
         {
             instViews |= 1u << vi;
         }
@@ -1024,8 +1091,13 @@ void CSMultiViewCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         for (uint vg = 0u; vg < MV_MAX_VIEWS; ++vg)
         {
             if ((instViews & (1u << vg)) != 0u &&
+#if NANITE_SHADOW_WPO
+                SphereInView(vg, grpCenterW, grpRadiusW + ShadowSwayPadInView(vg, inst)) &&
+                OrthoSphereTouchesDirtyView(vg, grpCenterW, grpRadiusW + ShadowSwayPadInView(vg, inst)))
+#else
                 SphereInView(vg, grpCenterW, grpRadiusW) &&
                 OrthoSphereTouchesDirtyView(vg, grpCenterW, grpRadiusW))
+#endif
             {
                 grpViews |= 1u << vg;
             }
@@ -1083,11 +1155,20 @@ void CSMultiViewCoarseFallback(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             {
                 const uint v = firstbitlow(vm);
                 vm &= vm - 1u;
+#if NANITE_SHADOW_WPO
+                const float swayPadV = ShadowSwayPadInView(v, inst);
+                if (!SphereInView(v, clCenterW, clRadiusW + swayPadV))
+#else
                 if (!SphereInView(v, clCenterW, clRadiusW))
+#endif
                 {
                     continue;
                 }
+#if NANITE_SHADOW_WPO
+                if (hasCone && swayPadV == 0.0f && Views[v].EnableConeCull != 0u)
+#else
                 if (hasCone && Views[v].EnableConeCull != 0u)
+#endif
                 {
                     const float3 viewDir = Views[v].OrthoErrorWorld > 0.0f
                         ? Views[v].LightRayDir

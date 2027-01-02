@@ -43,11 +43,8 @@ float TerrainLight(float3 worldPos)
 }
 #endif
 
-float4 SampleDiffuseAtlas(float2 uv, uint slice, float footprint = 1.0f)
+float4 SampleDiffuseAtlasGrad(float2 uv, uint slice, float2 dx, float2 dy)
 {
-    // Adjacent pixels can use different arrays. Compute gradients before branching.
-    const float2 dx = ddx(uv) * footprint;
-    const float2 dy = ddy(uv) * footprint;
     float4 texel;
     [branch]
     if (slice >= 2048u)
@@ -55,4 +52,10 @@ float4 SampleDiffuseAtlas(float2 uv, uint slice, float footprint = 1.0f)
     else
         texel = DiffuseAtlas.SampleGrad(LinearWrap, float3(uv, slice), dx, dy);
     return texel;
+}
+
+float4 SampleDiffuseAtlas(float2 uv, uint slice, float footprint = 1.0f)
+{
+    // Adjacent pixels can use different arrays. Compute gradients before branching.
+    return SampleDiffuseAtlasGrad(uv, slice, ddx(uv) * footprint, ddy(uv) * footprint);
 }

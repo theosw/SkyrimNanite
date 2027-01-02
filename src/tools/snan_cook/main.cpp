@@ -1,4 +1,5 @@
 #include "core/NifLoader.h"
+#include "core/SnanV2Format.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,7 +40,7 @@ size_t positive(const fs::path &arg)
         throw std::invalid_argument("Expected a positive integer, got " + str);
     return value;
 }
-Stats cook(const Job &job)
+Stats cook(const Job &job, bool emitV2)
 {
     std::vector<RawSubmeshInput> meshes;
     SnanAsset asset;
@@ -61,7 +62,14 @@ Stats cook(const Job &job)
     temp += L"." + std::to_wstring(std::random_device{}()) + L".tmp";
     try
     {
-        if (!SaveSnanFile(temp, asset, &error))
+        if (emitV2)
+        {
+            SnanV2EncodedAsset v2;
+            if (!BuildSnanV2FromAsset(asset, v2, SnanV2CookOptions{}, nullptr, nullptr, &error) ||
+                !SaveSnanV2File(temp, v2, &error))
+                throw std::runtime_error(error);
+        }
+        else if (!SaveSnanFile(temp, asset, &error))
             throw std::runtime_error(error);
         result.outputBytes = fs::file_size(temp);
         fs::rename(temp, job.output);
@@ -78,41 +86,54 @@ int run(const std::vector<fs::path> &args)
 {
     std::vector<Job> jobs;
     size_t threads = std::max(1u, std::thread::hardware_concurrency());
-    if (args.size() == 2 && args[0] != L"--dir")
+    bool emitV2 = false;
+    std::vector<fs::path> filtered;
+    filtered.reserve(args.size());
+    for (const auto &a : args)
     {
-        if (extension(args[1]) != L".snan")
-            throw std::invalid_argument("Output must have .snan extension");
-        jobs.push_back({args[0], args[1]});
+        if (a == L"--v2")
+            emitV2 = true;
+        else
+            filtered.push_back(a);
     }
-    else if (args.size() >= 4 && args[0] == L"--dir" && args[2] == L"--out")
+    const std::wstring targetExt = emitV2 ? L".snan2" : L".snan";
+    if (filtered.size() == 2 && filtered[0] != L"--dir")
+    {
+        const auto ext = extension(filtered[1]);
+        if (ext != targetExt)
+            throw std::invalid_argument(emitV2 ? "Output must have .snan2 extension when --v2 is specified"
+                                               : "Output must have .snan extension");
+        jobs.push_back({filtered[0], filtered[1]});
+    }
+    else if (filtered.size() >= 4 && filtered[0] == L"--dir" && filtered[2] == L"--out")
     {
         size_t limit = SIZE_MAX;
-        for (size_t i = 4; i < args.size(); i += 2)
+        for (size_t i = 4; i < filtered.size(); i += 2)
         {
-            if (i + 1 == args.size())
+            if (i + 1 == filtered.size())
                 throw std::invalid_argument("Missing option value");
-            if (args[i] == L"--limit")
-                limit = positive(args[i + 1]);
-            else if (args[i] == L"--threads")
-                threads = positive(args[i + 1]);
+            if (filtered[i] == L"--limit")
+                limit = positive(filtered[i + 1]);
+            else if (filtered[i] == L"--threads")
+                threads = positive(filtered[i + 1]);
             else
-                throw std::invalid_argument("Unknown option " + args[i].string());
+                throw std::invalid_argument("Unknown option " + filtered[i].string());
         }
         for (const auto &entry :
-             fs::recursive_directory_iterator(args[1], fs::directory_options::skip_permission_denied))
+             fs::recursive_directory_iterator(filtered[1], fs::directory_options::skip_permission_denied))
         {
             if (!entry.is_regular_file() || extension(entry.path()) != L".nif")
                 continue;
-            auto output = args[3] / entry.path().lexically_relative(args[1]);
-            jobs.push_back({entry.path(), output.replace_extension(".snan")});
+            auto output = filtered[3] / entry.path().lexically_relative(filtered[1]);
+            jobs.push_back({entry.path(), output.replace_extension(targetExt)});
             if (jobs.size() == limit)
                 break;
         }
     }
     else
     {
-        std::cerr << "snan_cook <input.nif> <output.snan>\nsnan_cook --dir <input_dir> --out <output_dir> "
-                     "[--limit N] [--threads T]\n";
+        std::cerr << "snan_cook <input.nif> <output.snan> [--v2]\nsnan_cook --dir <input_dir> --out <output_dir> "
+                     "[--limit N] [--threads T] [--v2]\n";
         return 2;
     }
     if (jobs.empty())
@@ -133,7 +154,7 @@ int run(const std::vector<fs::path> &args)
                         break;
                     try
                     {
-                        auto s = cook(jobs[i]);
+                        auto s = cook(jobs[i], emitV2);
                         std::lock_guard lock(mutex);
                         ++total.files;
                         total.inputBytes += s.inputBytes;

@@ -20,6 +20,8 @@
 #include "pipeline/ReadAhead.h"
 #include "pipeline/StaticLightCache.h"
 #include "pipeline/LandscapeMaterials.h"
+#include "../../tests/WorldManifestFixture.h"
+#include <xxhash.h>
 #include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
@@ -4768,6 +4770,37 @@ void writeTestGrassNif(const fs::path &path, bool mixed, float opacity = 1.f)
     REQUIRE(nif.Save(path) == 0);
 }
 
+// A legacy NiTriShape with no regular triangles. An optional rigid trunk
+// makes the old loader return a valid but incomplete model instead of a skip.
+void writePartitionPlant(const fs::path &path, bool trunk)
+{
+    nifly::NifFile nif;
+    nif.Create(nifly::NiVersion::getSK());
+    const std::vector<nifly::Vector3> vertices{{0,0,0}, {4,0,0}, {0,0,8}};
+    const std::vector<nifly::Vector2> uv{{0,0}, {1,0}, {0,1}};
+    const std::vector<nifly::Triangle> empty, faces{{0,1,2}};
+    if (trunk) REQUIRE(nif.CreateShapeFromData("Trunk", &vertices, &faces, &uv));
+    auto *leaves = nif.CreateShapeFromData("Leaves", &vertices, &empty, &uv);
+    REQUIRE(leaves);
+    std::string texture = "Textures/Test/Leaves.dds";
+    nif.SetTextureSlot(leaves, texture);
+    nif.CreateSkinning(leaves);
+    auto &header = nif.GetHeader();
+    auto *skin = header.GetBlock<nifly::NiSkinInstance>(leaves->SkinInstanceRef());
+    REQUIRE(skin);
+    auto *parts = header.GetBlock(skin->skinPartitionRef);
+    REQUIRE(parts);
+    parts->numPartitions = 1;
+    parts->partitions.assign(1, {});
+    auto &part = parts->partitions.front();
+    part.hasVertexMap = part.hasFaces = true;
+    part.numVertices = 3;
+    part.vertexMap = {0,1,2};
+    part.numTriangles = 1;
+    part.triangles = faces;
+    REQUIRE(nif.Save(path, {.optimize = false, .sortBlocks = false}) == 0);
+}
+
 void writeTestCell(const fs::path &path, uint32_t count, const std::string &mesh = "grass/Test.nif")
 {
     std::ofstream f(path, std::ios::binary);
@@ -5413,6 +5446,129 @@ TEST_CASE("Seasonal grass shares only identical cell selections and can detach f
     replacement.publish();
     CHECK_FALSE(fs::equivalent(base / "grass.sgrs", season / "grass.sgrs"));
     CHECK(read(base / "grass.sgrs") == original);
+}
+
+TEST_CASE("A warm tree upgrade retries partition-only skips and replaces partial hard links",
+          "[synthetic][cache-upgrade][tree-partitions]")
+{
+    Scratch scratch;
+    const auto data = scratch.path / "data", old = scratch.path / "old", warm = scratch.path / "warm";
+    const auto fresh = scratch.path / "fresh", again = scratch.path / "again";
+    fs::create_directory(data);
+    writePartitionPlant(data / "leaves.nif", false);
+    writePartitionPlant(data / "tree.nif", true);
+    writeTestGrassNif(data / "rigid.nif", false);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(data);
+    SwldWorldData scene;
+    scene.meshes = {{"leaves.nif", world::FormType::Static}, {"tree.nif", world::FormType::Static},
+                    {"rigid.nif", world::FormType::Static}};
+    CookWorldOptions opts;
+    opts.threads = 1;
+    opts.package = opts.writeReuseIndex = opts.fastSources = true;
+    opts.started = ProfileTimestamp() + 36'000'000'000;
+    WorldCookManifest prior, corrected, reference, repeat;
+    // Filtering the skinned shapes reproduces the old geometry from exactly the same NIFs.
+    REQUIRE(CookWorld(scene, vfs, old, opts, prior).skippedNonRenderable == 1);
+    REQUIRE(prior.meshes[0].status == CookStatus::SkippedNonRenderable);
+    auto &partial = prior.meshes[1];
+    REQUIRE(partial.totalTris == 1);
+    const auto rest = std::format("meshes/{:016x}-rest.snan", partial.sourceHash);
+    fs::rename(old / partial.snanRelPath, old / rest);
+    partial.snanRelPath = rest;
+    const auto before = read(old / rest);
+    const uint32_t fields[]{9, 1, 64, 128, 16, 0x3f000000, 0x3f000000, 0x3f800000, 0};
+    prior.meshes[0].recipe = partial.recipe = ComputeFnv1a64(fields, sizeof(fields));
+    test::WriteTestWorldManifest(old / "world.sman", prior);
+    const auto manifest = read(old / "world.sman");
+    const uint64_t digest = XXH64(manifest.data(), manifest.size(), 0);
+    // The source and payload digests are still valid. Bind the index to this recipe-9 SMAN.
+    std::fstream(old / "geometry.sidx", std::ios::binary | std::ios::in | std::ios::out)
+        .seekp(8).write(reinterpret_cast<const char *>(&digest), sizeof(digest));
+    scene.meshes[0].type = scene.meshes[1].type = world::FormType::Tree;
+    REQUIRE(CookWorld(scene, vfs, fresh, opts, reference).cooked == 3);
+    opts.reuseDirectory = old;
+    opts.linkReuse = true;
+    const auto upgraded = CookWorld(scene, vfs, warm, opts, corrected);
+    CHECK(upgraded.cooked == 2);
+    CHECK(upgraded.cacheHits == 1);
+    CHECK(upgraded.skippedNonRenderable == 0);
+    REQUIRE(corrected.meshes[0].totalTris == 1);
+    REQUIRE(corrected.meshes[1].totalTris == 2);
+    CHECK(corrected.meshes[0].recipe != partial.recipe);
+    CHECK(corrected.meshes[2].recipe == prior.meshes[2].recipe);
+    CHECK(fs::equivalent(old / prior.meshes[2].snanRelPath, warm / prior.meshes[2].snanRelPath));
+    CHECK_FALSE(fs::equivalent(old / rest, warm / rest));
+    CHECK(read(old / rest) == before);
+    CHECK(read(old / "world.sman") == manifest);
+    for (const auto &m : reference.meshes)
+        CHECK(read(warm / m.snanRelPath) == read(fresh / m.snanRelPath));
+    fs::rename(warm / "tamriel.sman", warm / "world.sman");
+    opts.reuseDirectory = warm;
+    REQUIRE(CookWorld(scene, vfs, again, opts, repeat).cacheHits == 3);
+}
+
+TEST_CASE("An old grass index cannot retain a skipped partition-only plant", "[synthetic][cache-upgrade][grass]")
+{
+    Scratch scratch;
+    const auto data = scratch.path / "data", old = scratch.path / "old", warm = scratch.path / "warm";
+    const auto fresh = scratch.path / "fresh", again = scratch.path / "again";
+    for (const auto &dir : {data / "meshes/grass", data / "grass", old, warm, fresh, again})
+        fs::create_directories(dir);
+    writeTestGrassNif(data / "meshes/grass/test.nif", false);
+    writeTestCell(data / "grass/Tamrielx12y0.cgid", 6);
+    writeTestCell(data / "grass/Tamrielx13y0.cgid", 6, "grass/Leaves.nif");
+    const auto mount = [&] {
+        world::VirtualFileSystem vfs;
+        vfs.MountIndexedLooseRoots(std::array{data}, std::array<std::string_view, 2>{"grass", "meshes"});
+        return vfs;
+    };
+    GrassCookOptions opts;
+    opts.threads = 1;
+    SgrsGrassCache prior, corrected, reference, repeat;
+    GrassCookStats stats;
+    // Build the earlier payload without the plant, then bind it to the same
+    // files as the new cook, including the previously skipped model.
+    BuildDistantGrassCache({}, "Tamriel", mount(), opts, prior, stats);
+    REQUIRE(stats.skippedMeshes.size() == 1);
+    REQUIRE(SaveSgrsFile(old / "grass.sgrs", prior));
+    writePartitionPlant(data / "meshes/grass/leaves.nif", false);
+    const auto vfs = mount();
+    REQUIRE(vfs.Exists("meshes\\grass\\leaves.nif"));
+    const auto started = ProfileTimestamp() + 36'000'000'000;
+    SaveGrassIndex(old, "Tamriel", vfs, opts, prior, stats, started);
+    // Recreate recipe 2 with a valid checksum, so this cannot pass on corruption alone.
+    const auto index = read(old / "grass.sidx");
+    REQUIRE(index.size() >= 24);
+    uint64_t size{};
+    std::memcpy(&size, index.data() + 16, sizeof(size));
+    REQUIRE(size <= index.size() - 24);
+    const auto key = std::format("2|tamriel|{}|{}|0|", opts.thinningStride, std::bit_cast<uint32_t>(opts.scaleBoost));
+    const uint64_t n = key.size();
+    std::string body(reinterpret_cast<const char *>(&n), sizeof(n));
+    body += key;
+    body.append(reinterpret_cast<const char *>(index.data() + 24 + size), index.size() - 24 - size);
+    io::Writer writer(old / "grass.sidx");
+    writer.bytes(index.data(), 8);
+    writer.number(uint64_t(XXH64(body.data(), body.size(), 0)));
+    writer.bytes(body.data(), body.size());
+    writer.finish();
+    const auto before = read(old / "grass.sgrs");
+    REQUIRE_FALSE(ReuseGrassCache(old, warm, "Tamriel", vfs, opts, true, corrected, stats));
+    CHECK_FALSE(fs::exists(warm / "grass.sgrs"));
+    BuildDistantGrassCache({}, "Tamriel", vfs, opts, corrected, stats);
+    CHECK(stats.skippedMeshes.empty());
+    REQUIRE(corrected.meshes.size() == 2);
+    CHECK(corrected.instances.size() > prior.instances.size());
+    REQUIRE(SaveSgrsFile(warm / "grass.sgrs", corrected));
+    SaveGrassIndex(warm, "Tamriel", vfs, opts, corrected, stats, started);
+    BuildDistantGrassCache({}, "Tamriel", vfs, opts, reference, stats);
+    REQUIRE(SaveSgrsFile(fresh / "grass.sgrs", reference));
+    CHECK(read(old / "grass.sgrs") == before);
+    CHECK(read(warm / "grass.sgrs") == read(fresh / "grass.sgrs"));
+    CHECK(ReuseGrassCache(warm, again, "Tamriel", vfs, opts, true, repeat, stats, true));
+    CHECK(fs::equivalent(warm / "grass.sgrs", again / "grass.sgrs"));
+    CHECK(repeat.instances.size() == corrected.instances.size());
 }
 
 TEST_CASE("Distant grass is taken from an earlier build until one of its inputs changes", "[synthetic][grass]")

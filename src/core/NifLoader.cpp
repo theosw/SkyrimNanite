@@ -174,7 +174,29 @@ void extract(NifFile &file, NiShape *shape, const MatTransform &world, const Nif
         return;
     std::vector<Triangle> tris;
     if (!shape->GetTriangles(tris) || tris.empty())
-        return;
+    {
+        // Some Skyrim trees keep the selected NiTriShape's vertices in the shape
+        // and its faces only in skin partitions. SSE BSTriShape is handled by nifly.
+        auto &header = file.GetHeader();
+        if (opts.skipSkinned || !header.GetVersion().IsSK() || !dynamic_cast<NiTriShape *>(shape))
+            return;
+        auto *skin = header.GetBlock<NiSkinInstance>(shape->SkinInstanceRef());
+        auto *parts = skin ? header.GetBlock(skin->skinPartitionRef) : nullptr;
+        if (!parts)
+            return;
+        // nifly maps partition-local indices and discards invalid faces. Reject
+        // incomplete mappings just like out-of-range shape indices below.
+        size_t expected = 0;
+        for (const auto &part : parts->partitions)
+            expected += part.numTriangles;
+        if (!expected)
+            return;
+        parts->PrepareTrueTriangles();
+        for (const auto &part : parts->partitions)
+            tris.insert(tris.end(), part.trueTriangles.begin(), part.trueTriangles.end());
+        if (tris.size() != expected)
+            throw std::runtime_error("Invalid skin partition on " + shape->name.get());
+    }
     const auto *positions = file.GetVertsForShape(shape);
     if (!positions || positions->empty())
         throw std::runtime_error("Missing positions on " + shape->name.get());

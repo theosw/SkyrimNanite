@@ -30,9 +30,15 @@ bool highReset{}; // The driver reset while a High build was drawn
 bool chosenAllWorlds{};
 bool inheritedAllWorlds{};
 bool chosenInGameCook{true};
+bool chosenBitstream{};
+bool chosenCompressedVramPool{};
 bool readChoices{};
 bool cachePreviewOpen{};
 std::uint64_t cachePreviewToken{};
+bool readExperimentalChoices{};
+bool chosenGpuBvh{};
+bool chosenCompactPool{};
+int draftMinClusters{64};
 
 ImGuiKey Translate(std::uint32_t scan) {
     switch (scan) {
@@ -361,6 +367,15 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
                     if (ImGui::IsItemDeactivatedAfterEdit())
                         r.changes.push_back({"SkyrimNanite", "TreeSwayStrength", std::format("{:.2f}", sway)});
                     Hint("Scale how much distant 3D trees bend and flutter in the wind.");
+
+                    float swayDisable = s.treeSwayDisableDistance;
+                    ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Sway disable distance  ").x);
+                    const char* swayDistFmt = swayDisable <= 0.f ? "Off (0)" : "%.0f u";
+                    ImGui::SliderFloat("Sway disable distance", &swayDisable, 0.f, 80000.f, swayDistFmt, ImGuiSliderFlags_AlwaysClamp);
+                    if (ImGui::IsItemActive()) r.preview.treeSwayDisableDistance = swayDisable;
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        r.changes.push_back({"SkyrimNanite", "TreeSwayDisableDistance", std::format("{:.0f}", swayDisable)});
+                    Hint("Smoothly fade distant 3D Nanite tree wind sway to 100% static past this distance (0 = off; sway ends at 80000 u).");
                 }
                 {
                     float treeBright = s.treeBrightness;
@@ -619,10 +634,71 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
             if (ImGui::BeginChild("##TabExperimental", {0.f, 0.f}, ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NavFlattened)) {
                 ImGui::SeparatorText("Experimental (opt-in)");
                 Note("Off by default. Enable to test upcoming performance and visibility features.");
+                if (!readExperimentalChoices) {
+                    if (const auto saved = Config::Load(v.startup.ini, v.startup.own, v.startup.environment)) {
+                        chosenGpuBvh = saved->gpuBvhCull;
+                        chosenCompactPool = saved->compactStreamingPool;
+                        draftMinClusters = static_cast<int>(std::clamp(saved->gpuBvhMinClusters, 0u, 4096u));
+                        chosenBitstream = saved->naniteBitstreamCompression;
+                        chosenCompressedVramPool = saved->compressedVramPool;
+                    } else {
+                        chosenGpuBvh = s.gpuBvhCull;
+                        chosenCompactPool = s.compactStreamingPool;
+                        draftMinClusters = static_cast<int>(std::clamp(s.gpuBvhMinClusters, 0u, 4096u));
+                        chosenBitstream = s.naniteBitstreamCompression;
+                        chosenCompressedVramPool = s.compressedVramPool;
+                    }
+                    readExperimentalChoices = true;
+                }
+                if (ImGui::Checkbox("GPU BVH culling (restart to enable)", &chosenGpuBvh))
+                    r.changes.push_back({"SkyrimNanite", "GpuBvhCull", OnOff(chosenGpuBvh)});
+                Hint("Hierarchical GPU BVH culling for large multi-cluster assets. Restart required to enable; threshold can be raised live.");
+                if (chosenGpuBvh && !s.gpuBvhCull)
+                    Note("GPU BVH culling will enable at the next launch (uncheck to cancel).");
+                ImGui::Indent();
+                ImGui::BeginDisabled(!chosenGpuBvh);
+                ImGui::SetNextItemWidth(ImGui::CalcTextSize("4096 clusters  ").x * 1.8f);
+                ImGui::SliderInt("BVH min clusters", &draftMinClusters, 0, 4096, "%d clusters",
+                                 ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp);
+                if (ImGui::IsItemDeactivatedAfterEdit())
+                    r.changes.push_back({"SkyrimNanite", "GpuBvhMinClusters", std::to_string(draftMinClusters)});
+                Hint("Assets with fewer clusters stay on the zero-overhead flat group cull path (default 64; 0 forces BVH on all assets; 0..4096).");
+                if (chosenGpuBvh && s.gpuBvhCull && static_cast<std::uint32_t>(draftMinClusters) < s.gpuBvhMinClusters)
+                    Note("Lowering BVH min clusters below the startup threshold takes effect at the next launch.");
+                ImGui::EndDisabled();
+                ImGui::Unindent();
+                if (ImGui::Checkbox("Compact geometry streaming pool (restart)", &chosenCompactPool))
+                    r.changes.push_back({"SkyrimNanite", "CompactStreamingPool", OnOff(chosenCompactPool)});
+                Hint("Variable-size segregated slab allocator for streamed geometry clusters (reduces pool waste vs fixed worst-case slots). Restart required.");
+                if (chosenCompactPool != s.compactStreamingPool)
+                    Note(chosenCompactPool ? "Compact streaming pool will enable at the next launch (uncheck to cancel)."
+                                           : "Compact streaming pool will disable at the next launch (re-check to cancel).");
                 toggle("Active-cell static whitelist", s.activeCellWhitelist, "ActiveCellWhitelist",
                        "Replace eligible rocks, cliffs and buildings in nearby cells. The player cell is excluded by default.");
+                ImGui::Indent();
+                ImGui::BeginDisabled(!s.activeCellWhitelist);
+                toggle("Early pre-batch suppression", s.activeCellEarlySuppress, "ActiveCellEarlySuppress",
+                       "Skip whitelisted static-opaque shapes before BSBatchRenderer pass sorting on the main world camera (shadows/reflections stay native).");
+                toggle("Near-range cascade shadows (MinRing=0)", s.activeCellNearShadows, "ActiveCellNearShadows",
+                       "Sample Skyrim's live directional shadow cascades on near-range whitelisted surfaces and cap foreground ENB composite cost.");
+                ImGui::EndDisabled();
+                ImGui::Unindent();
                 toggle("Tight city exterior footprint", s.tightCityExteriorFootprint, "TightCityExteriorFootprint",
                        "Skip empty runtime placeholder cells outside a walled city's authored footprint so outskirts overhauls stay visible closer to the walls. Keeps cells with authored content, land, or navmesh; never changes Markarth.");
+                if (ImGui::Checkbox("Bitstream cluster compression (restart)", &chosenBitstream))
+                    r.changes.push_back({"SkyrimNanite", "NaniteBitstreamCompression", OnOff(chosenBitstream)});
+                Hint("Opt-in variable-bit-rate cluster bitstream compression + SM5.0 GPU compute transcode-on-stream into CompactStreamingPool.\n"
+                     "Cuts PCIe streaming upload bandwidth (~2.6x) and in-memory CPU backing (DiskBackedStreaming=false) while leaving .snan v1 files unchanged. Restart required.");
+                if (chosenBitstream != s.naniteBitstreamCompression)
+                    Note(chosenBitstream ? "Saved for next launch (activates GPU bitstream transcode on restart)."
+                                         : "Will disable on next launch.");
+                if (ImGui::Checkbox("2-tier compressed VRAM pool (restart)", &chosenCompressedVramPool))
+                    r.changes.push_back({"SkyrimNanite", "CompressedVramPool", OnOff(chosenCompressedVramPool)});
+                Hint("Opt-in 2-tier compressed GPU VRAM pool storing both pinned roots and resident pages compressed in VRAM, decoding active clusters into DecodedCacheMB.\n"
+                     "Allocates 0 B extra VRAM when off. Restart required.");
+                if (chosenCompressedVramPool != s.compressedVramPool)
+                    Note(chosenCompressedVramPool ? "Saved for next launch (activates 2-tier compressed VRAM pool on restart)."
+                                                  : "Will disable on next launch.");
                 toggle("Nanite Shadow LOD", s.naniteShadowLod, "NaniteShadowLod",
                        "Choose shadow detail for distant sunlight and batched shadows based on projected size (requires Community Shaders DistantSunShadows for distant sunlight).");
                 toggle("Batch directional shadows", s.enableShadowCascadeBatching, "EnableShadowCascadeBatching",
@@ -641,6 +717,12 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
                 ImGui::SeparatorText("Rasterizer & Debug");
                 toggle("SoftwareRaster", s.softwareRaster, "SoftwareRaster",
                        "Experimental. Draw small opaque clusters in compute. Large objects and foliage stay on hardware.");
+                ImGui::Indent();
+                ImGui::BeginDisabled(!s.softwareRaster);
+                toggle("SoftwareRasterMasked (foliage cutouts)", s.softwareRasterMasked, "SoftwareRasterMasked",
+                       "Experimental. Also route small alpha-tested foliage clusters through software rasterization.");
+                ImGui::EndDisabled();
+                ImGui::Unindent();
                 using Mode = RasterStatus::Mode;
                 if (!enabled || !v.ready || !v.fallback.empty()) ImGui::TextDisabled("Inactive");
                 else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
@@ -693,6 +775,7 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r, float maxW
     if (ImGui::Button("Undo my changes")) {
         r.reset = true;
         readChoices = false;
+        readExperimentalChoices = false;
         cachePreviewOpen = false;
         cachePreviewToken = 0;
     }
@@ -728,6 +811,7 @@ void SettingsPanel::Toggle() {
     input.x = input.y = input.wheel = 0;
     pointer = {-1, -1};
     readChoices = false;
+    readExperimentalChoices = false;
     cachePreviewOpen = false;
     cachePreviewToken = 0;
     open.store(!open.load());
@@ -784,6 +868,10 @@ void SettingsPanel::DrawToast(ID3D11Device* device, ID3D11DeviceContext* context
 
 void SettingsPanel::Shutdown() {
     open.store(false);
+    readChoices = false;
+    readExperimentalChoices = false;
+    cachePreviewOpen = false;
+    cachePreviewToken = 0;
     if (!gui) return;
     ImGui::SetCurrentContext(gui);
     if (guiDevice) ImGui_ImplDX11_Shutdown();
